@@ -8,11 +8,12 @@
 //! next   u64   the LPID of the chain's next page; 0 on its last page
 //! index  u32   the page's place in its chain, from 0
 //! used   u32   the payload bytes the page holds
-//! data         page_size − 40 bytes: `used` bytes of the value, then zeros
+//! owner  u64   the LPID of the chain's first page
+//! check  u32   the CRC32C of the chain's `len` bytes
+//! data         page_size − 52 bytes: `used` bytes of the value, then zeros
 //! ```
 //!
-//! S-STORE §6.7 says only "a list of Overflow pages", so the layout is card
-//! A-5's ruling 1, and this text states it until the spec does.
+//! The entry that names the chain holds a [`Reference`] to it (§7.3).
 //!
 //! Invariants owned here:
 //! - **O1, the shape follows from the length.** Every page but the last is
@@ -28,12 +29,20 @@
 //! - **O3, the tail is zero**: [`write()`] clears the bytes past `used`, so what
 //!   the frame held before never reaches the file. [`read`] serves no byte
 //!   of the tail and does not look at it.
+//! - **O4, a page says whose it is** (§6.7 "Whose page it is", I-CHAIN-OWNER;
+//!   card A-5-OWNER): [`write()`] puts the reference's first LPID and check into
+//!   every page, the first included, and [`read`] compares both with the
+//!   reference of the entry it was asked for, never with another page. It does
+//!   not sum the bytes: that needs the whole chain, and is `chain`'s.
 //!
 //! Tests `overflow_page_bodies`, `overflow_page_refusals`
-//! (`tests/btree_chain.rs`); mutants INDEX-UNCHECKED, USED-UNCHECKED,
-//! LAST-UNCHECKED, TAIL-KEPT, PAGES-TRUNCATED, LENGTH-ZERO.
+//! (`tests/btree_chain.rs`), `t_chain_owner` (`tests/chain_owner.rs`); mutants
+//! INDEX-UNCHECKED, USED-UNCHECKED, LAST-UNCHECKED, TAIL-KEPT,
+//! PAGES-TRUNCATED, LENGTH-ZERO, OWNER-NOT-WRITTEN, OWNER-UNCHECKED,
+//! VALUE-CHECK-NOT-WRITTEN, VALUE-CHECK-UNCHECKED.
 
 use crate::codec;
+use crate::crc::crc32c;
 use crate::page::PAGE_HEADER;
 use crate::store::StoreError;
 
@@ -43,12 +52,85 @@ const NEXT_AT: usize = PAGE_HEADER;
 const INDEX_AT: usize = PAGE_HEADER + 8;
 /// Where the body's `used` field is (§6.7).
 const USED_AT: usize = PAGE_HEADER + 12;
+/// Where the body's `owner` field is (§6.7).
+const OWNER_AT: usize = PAGE_HEADER + 16;
+/// Where the body's `value_check` field is (§6.7).
+const CHECK_AT: usize = PAGE_HEADER + 24;
 /// Where an Overflow page's payload starts (S-STORE §6.7): after the page
-/// header (§3.1) and the body's three fields.
-pub const PAYLOAD_AT: usize = PAGE_HEADER + 16;
+/// header (§3.1) and the body's five fields.
+pub const PAYLOAD_AT: usize = PAGE_HEADER + 28;
+
+/// The bytes of a [`Reference`] (S-STORE §6.7, §7.3).
+pub const REFERENCE: usize = 20;
+
+/// A chain as the entry that names it says it is (S-STORE §6.7, §7.3): `len
+/// u64, first LPID u64, value_check u32`, little-endian, the end of the body
+/// of tags 4, 5 and 8. As decoded it is a claim: every page is compared with
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reference {
+    /// The bytes the chain holds: [`pages`] refuses a length no chain has, 0
+    /// among them.
+    pub len: u64,
+    /// The LPID of the chain's first page, which every page has as its
+    /// `owner`; 0 before the chain is built.
+    pub first: u64,
+    /// The CRC32C of the chain's `len` bytes, which every page has as its
+    /// `value_check`.
+    pub check: u32,
+}
+
+impl Reference {
+    /// The reference to a chain of `data` that is still to be built: its
+    /// length and its check, and no first page.
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] for data past a `u64`.
+    pub fn to_build(data: &[u8]) -> Result<Reference, StoreError> {
+        let len = u64::try_from(data.len())
+            .map_err(|_| StoreError::Invalid("overflow chain: a length past u64".into()))?;
+        Ok(Reference {
+            len,
+            first: 0,
+            check: crc32c(0, data),
+        })
+    }
+
+    /// The reference at the end of `body`, a chain-bearing entry value's body
+    /// (§7.3).
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] (XX001) for a body shorter than a reference.
+    pub fn at_end(body: &[u8]) -> Result<Reference, StoreError> {
+        let at = body
+            .len()
+            .checked_sub(REFERENCE)
+            .ok_or_else(|| corrupt("an entry value shorter than a reference"))?;
+        Ok(Reference {
+            len: codec::get_u64(body, at)?,
+            first: codec::get_u64(body, at.saturating_add(8))?,
+            check: codec::get_u32(body, at.saturating_add(16))?,
+        })
+    }
+
+    /// The reference's bytes (§7.3).
+    pub fn to_bytes(self) -> [u8; REFERENCE] {
+        let mut out = [0; REFERENCE];
+        let fields = self
+            .len
+            .to_le_bytes()
+            .into_iter()
+            .chain(self.first.to_le_bytes())
+            .chain(self.check.to_le_bytes());
+        for (to, from) in out.iter_mut().zip(fields) {
+            *to = from;
+        }
+        out
+    }
+}
 
 /// The payload bytes an Overflow page of `page_size` bytes has room for
-/// (S-STORE §6.7): `page_size − 40`, and 0 for a size below that.
+/// (S-STORE §6.7): `page_size − 52`, and 0 for a size below that.
 pub fn payload(page_size: usize) -> usize {
     page_size.saturating_sub(PAYLOAD_AT)
 }
@@ -100,22 +182,32 @@ fn next_fits(n: u32, index: u32, next: u64) -> bool {
     last == (next == 0)
 }
 
-/// Write the body of page `index` of the chain that holds `data`, naming
-/// `next` as the chain's next page (S-STORE §6.7). The page header is left
+/// Write the body of page `index` of the chain that holds `data` and that
+/// `chain` refers to, naming `next` as the chain's next page (S-STORE §6.7). The page header is left
 /// as it is: the pool's creation writes it (§3.1). Every byte of the body is
 /// written, the bytes past the payload with zeros (O3).
 ///
 /// # Errors
 /// [`StoreError::Invalid`], each a caller's mistake, the page then being
 /// unchanged: no data, more than a chain holds, a page past the data's last,
-/// a `next` of 0 before the last page or another on it, or a buffer with no
-/// room for a payload.
-pub fn write(page: &mut [u8], data: &[u8], index: u32, next: u64) -> Result<(), StoreError> {
+/// a `next` of 0 before the last page or another on it, a reference of another
+/// length or with no first page, or a buffer with no room for a payload. That
+/// `chain.check` is the data's is not checked again.
+pub fn write(
+    page: &mut [u8],
+    chain: Reference,
+    data: &[u8],
+    index: u32,
+    next: u64,
+) -> Result<(), StoreError> {
     let invalid = |what: &str| StoreError::Invalid(format!("overflow page {index}: {what}"));
     let size = page.len();
     let len = u64::try_from(data.len()).map_err(|_| invalid("a length past u64"))?;
     let n = pages(len, size).map_err(|_| invalid("no chain holds its data"))?;
     let used = used_at(len, index, size).map_err(|_| invalid("it is past the data"))?;
+    if chain.len != len || chain.first == 0 {
+        return Err(invalid("the reference is not to a chain of its data"));
+    }
     if !next_fits(n, index, next) {
         return Err(invalid("only the last page names no next page"));
     }
@@ -128,6 +220,8 @@ pub fn write(page: &mut [u8], data: &[u8], index: u32, next: u64) -> Result<(), 
     codec::put_u64(page, NEXT_AT, next)?;
     codec::put_u32(page, INDEX_AT, index)?;
     codec::put_u32(page, USED_AT, used_field)?;
+    codec::put_u64(page, OWNER_AT, chain.first)?;
+    codec::put_u32(page, CHECK_AT, chain.check)?;
     let (head, tail) = page
         .get_mut(PAYLOAD_AT..)
         .and_then(|body| body.split_at_mut_checked(used))
@@ -137,21 +231,24 @@ pub fn write(page: &mut [u8], data: &[u8], index: u32, next: u64) -> Result<(), 
     Ok(())
 }
 
-/// Read the body of page `index` of a chain of `len` bytes (S-STORE §6.7):
-/// the LPID of its next page, 0 on the last, and its payload. The page's
+/// Read the body of page `index` of the chain that `chain`, an entry's
+/// reference, names (S-STORE §6.7): the LPID of its next page, 0 on the last, and its payload. The page's
 /// kind and id are the caller's to check (§3.1).
 ///
 /// # Errors
 /// [`StoreError::Corrupt`] (XX001) for a length no chain has, a page past
-/// the chain's end, and an `index`, a `used` or a `next` other than `len`
-/// and `index` say (O1).
-pub fn read(page: &[u8], len: u64, index: u32) -> Result<(u64, &[u8]), StoreError> {
+/// the chain's end, an `index`, a `used` or a `next` other than the length
+/// and `index` say (O1), and an `owner` or a `value_check` other than the
+/// reference's (O4).
+pub fn read(page: &[u8], chain: Reference, index: u32) -> Result<(u64, &[u8]), StoreError> {
     let size = page.len();
-    let n = pages(len, size)?;
-    let due = used_at(len, index, size)?;
+    let n = pages(chain.len, size)?;
+    let due = used_at(chain.len, index, size)?;
     let next = codec::get_u64(page, NEXT_AT)?;
     let at = codec::get_u32(page, INDEX_AT)?;
     let used = codec::get_u32(page, USED_AT)?;
+    let owner = codec::get_u64(page, OWNER_AT)?;
+    let check = codec::get_u32(page, CHECK_AT)?;
     if at != index {
         return Err(corrupt(&format!(
             "a page says it is page {at} where page {index} was due"
@@ -165,6 +262,19 @@ pub fn read(page: &[u8], len: u64, index: u32) -> Result<(u64, &[u8]), StoreErro
     if !next_fits(n, index, next) {
         return Err(corrupt(&format!(
             "page {index} of {n} names LPID {next} as its next page"
+        )));
+    }
+    if owner != chain.first {
+        return Err(corrupt(&format!(
+            "page {index} says its chain begins at LPID {owner} (owner) where its entry says {}",
+            chain.first
+        )));
+    }
+    if check != chain.check {
+        return Err(corrupt(&format!(
+            "page {index} says its value's CRC32C is {check:#010x} (value_check) where its entry \
+             says {:#010x}",
+            chain.check
         )));
     }
     let bytes = page

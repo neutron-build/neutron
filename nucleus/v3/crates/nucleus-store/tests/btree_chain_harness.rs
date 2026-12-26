@@ -23,7 +23,7 @@ use wb_support::WbFile;
 use wb_support::ckpt::s1_checkpoint;
 use wb_support::drive::s1_flip;
 
-const ROOM: usize = 4056;
+const ROOM: usize = 4044;
 
 fn value(n: usize, seed: u8) -> Result<Vec<u8>, String> {
     let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8 ^ seed).collect();

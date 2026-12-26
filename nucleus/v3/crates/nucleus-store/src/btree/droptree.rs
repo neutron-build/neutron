@@ -46,11 +46,12 @@
 //!   DROP-CHAIN-UNDER-P, DROP-CHAIN-MAPLEAF-UNPINNED.
 //! - **A chain page is proved before it is freed** (§6.7 "Format"; `chain.rs`
 //!   F-C): one that is not the page its place in the chain says ends the step with
-//!   XX001 and the mark, so no image shows anything of that step. One case stays
-//!   open: a page of another chain that lies at the same place and has the same
-//!   `used`, with a `next` or without one as this chain's would, looks like this
-//!   chain's own. It is then freed, and the other chain's own read or free meets
-//!   it as damage. Test `a_damaged_chain_marks`.
+//!   XX001 and the mark, so no image shows anything of that step. A page of
+//!   another chain is refused by its `owner` or its `value_check` (§6.7 "Whose
+//!   page it is"; card A-5-OWNER), but for what §6.7 leaves open: an entry that
+//!   names a chain of the same bytes, or holds another entry's whole reference,
+//!   has that chain freed, and the other entry's own read or free meets it as
+//!   damage. Tests `a_damaged_chain_marks`, `t_chain_owner`.
 //!
 //! The caller drops a tree only when no registered snapshot can read it (§10.5
 //! "Drops"). That is what keeps a chain under a reader that has left its leaf

@@ -29,7 +29,7 @@ use btree_wb_support::{
     evict_everything, evict_out, geometry, invalid, pin, rewrite, s2_tree_pages, store_at_floor,
 };
 use drop_support::{
-    DROPPING, FANOUT, LIVE, Pages, Seen, Whole, even, exact, leaf, lengthen, long, make, plant,
+    DROPPING, FANOUT, LIVE, NEXT, Pages, Seen, Whole, even, exact, leaf, lengthen, make, plant,
     thin, used, whole,
 };
 use nucleus_store::StoreError;
@@ -668,12 +668,12 @@ fn a_cold_walk_restarts_before_it_changes() {
         }
     }
     // More pages than the pool has frames, over many MapLeafs.
-    let long = 4056 * (f_min(1, 4) as usize + 9);
+    let long = 4044 * (f_min(1, 4) as usize + 9);
     let n = &mut 1;
     let shapes = [
         (thin(3, leaf(n, 2).unwrap()), 4, [(1, 9000), (2, long)]),
-        (even(n, 3, 2).unwrap(), 4, [(4, long), (9, 4057)]),
-        (leaf(n, 2).unwrap(), 3, [(11, 4056 * 3), (12, long)]),
+        (even(n, 3, 2).unwrap(), 4, [(4, long), (9, 4045)]),
+        (leaf(n, 2).unwrap(), 3, [(11, 4044 * 3), (12, long)]),
     ];
     for (shape, h, long) in &shapes {
         for maps in [false, true] {
@@ -955,18 +955,17 @@ fn poke(pool: &StdPool, x: u64, at: usize, with: &[u8]) -> Res {
 /// own leaf, a page before it, itself, one this free has freed already, one of
 /// another chain at another place, a free one or none. The step ends in XX001 and
 /// the mark; it has freed no page but the chain's own before the damage; the image
-/// from before is whole. A page of another chain at the same place is not told
-/// from its own (S-STORE §5.3 "One case is left open"): the other chain's own free
-/// then finds it gone.
+/// from before is whole. So it is for a page of another chain at the same place
+/// whose value has the same bytes, which only its `owner` tells from this one's
+/// (§6.7 "Whose page it is"). The value has the tags 4, 5 and 8 by turns.
 #[test]
 fn a_damaged_chain_marks() {
     const Z: u64 = 9;
-    const NEXT: usize = 24;
-    let run = |what: &str| -> Res {
-        let w = World::new(200, 2, 4, &even(&mut 1, 2, 2)?)?;
+    let run = |what: &str, u: u64| -> Res {
+        let w = World::new(200, 2, 4, &even(&mut { u }, 2, 2)?)?;
         let z = make(&w.pool, &w.dir, Z)?;
         for root in [w.root(X)?, z] {
-            lengthen(&w.pool, root, &[1], 4056 * 4)?;
+            lengthen(&w.pool, root, &[u], 4044 * 4)?;
         }
         let was = w.exact()?;
         let chain = |id: u64| -> Res<Vec<u64>> {
@@ -1003,21 +1002,11 @@ fn a_damaged_chain_marks() {
         let got = walk.step(&w.pool);
         let after = used(&w.pool)?;
         let gone: Pages = before.difference(&after).copied().collect();
-        let mut proved: Pages = own[..freed].iter().copied().collect();
-        if what == "another's, the same place" {
-            assert_eq!(got?, Walked::Step);
-            proved.extend(&other[2..]);
-            assert_eq!(gone, proved);
-            drop(walk);
-            w.dir.drop_tree(&w.pool, Z, 0)?;
-            let got = w.walk(Z)?.step(&w.pool);
-            assert!(matches!(got, Err(StoreError::Corrupt(_))), "{got:?}");
-        } else {
-            assert!(matches!(got, Err(StoreError::Corrupt(_))), "{got:?}");
-            // The page that names the wrong one may be refused by its own fields.
-            assert!(gone.is_subset(&proved), "{gone:?}, not {proved:?}");
-            assert!(matches!(walk.step(&w.pool), Err(StoreError::Stopped(_))));
-        }
+        let proved: Pages = own[..freed].iter().copied().collect();
+        assert!(matches!(got, Err(StoreError::Corrupt(_))), "{got:?}");
+        // The page that names the wrong one may be refused by its own fields.
+        assert!(gone.is_subset(&proved), "{gone:?}, not {proved:?}");
+        assert!(matches!(walk.step(&w.pool), Err(StoreError::Stopped(_))));
         assert_eq!(w.pool.poison().class(), Some(Sqlstate::DataCorrupted));
         let pages = s2_tree_pages(&w.file, at, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
         let image = whole(w.dir.root(), |x| match pages.get(&x) {
@@ -1038,7 +1027,9 @@ fn a_damaged_chain_marks() {
         "none",
         "another's, the same place",
     ] {
-        run(what).unwrap_or_else(|e| panic!("{what}: {e}"));
+        for u in 1..=3 {
+            run(what, u).unwrap_or_else(|e| panic!("{what}, {u}: {e}"));
+        }
     }
 }
 
@@ -1051,8 +1042,8 @@ fn a_drop_of_long_values() {
         let mut w = World::new(300, 2, 4, &leaf(&mut 1, 0)?)?;
         let x = w.root(X)?;
         for u in 1..=60 {
-            let len = [40, 4056, 4057, 30_000][u as usize % 4];
-            BTree::at(&w.pool, x).insert(&ek(u, 5), &live(&long(u, len))?, 0)?;
+            let len = [40, 4044, 4045, 30_000][u as usize % 4];
+            lengthen(&w.pool, x, &[u], len)?;
         }
         let all = w.exact()?.trees.remove(&X).ok_or_else(|| invalid("no X"))?;
         assert_eq!(all.chains.len(), 45);

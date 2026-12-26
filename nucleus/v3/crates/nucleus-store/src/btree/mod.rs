@@ -334,11 +334,12 @@
 //!   pin with its shared latch on a page, and takes no gate; the caller's
 //!   registered snapshot is what keeps the chain. Every damage is XX001 and
 //!   poisons nothing: a page unmapped, freed, of another kind or id, or past
-//!   every map position, and a field other than the entry's length and the
-//!   page's place say. The walk is bounded by the length's page count, a page
+//!   every map position, and a field other than the entry's reference and the
+//!   page's place say, the chain's first LPID and its value's check among them
+//!   (§6.7 "Whose page it is"; card A-5-OWNER: `t_chain_owner`). The walk is bounded by the length's page count, a page
 //!   out of its place ends it, and memory grows by the pages read, never by
-//!   the length. [`BTree::check`] and [`BTree::pages`] walk every chain and
-//!   refuse a page reached twice. Tests `overflow_page_bodies`,
+//!   the length. [`BTree::check`] and [`BTree::pages`] walk every chain, sum
+//!   its bytes and refuse a page reached twice. Tests `overflow_page_bodies`,
 //!   `overflow_page_refusals`, `chain_read_and_check`, `chain_damage_reads`,
 //!   `chain_walks_hold_one_page` (card A-5-B); mutants INDEX-UNCHECKED,
 //!   USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
@@ -1082,14 +1083,15 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// The caller holds, from before it read `value` until this returns, the
     /// registration of the snapshot `S ≥ W` that reads the entry: that alone
     /// keeps the chain from being freed (§6.7, I-GC-READEQ), and the store
-    /// cannot check it. Without it a freed page is XX001, or another
-    /// chain's bytes where the LPID was taken again.
+    /// cannot check it. Without it a page that was freed, or that another
+    /// value's chain has taken since, is XX001.
     ///
     /// # Errors
     ///
     /// [`StoreError::Corrupt`] (XX001) for a value that does not decode, and
     /// for a chain that is not whole: a page unmapped, freed or of another
-    /// kind or id, or one that disagrees with the value's length;
+    /// kind or id, or one whose fields are not those the value's reference
+    /// gives;
     /// [`StoreError::Env`] (58030) for a failed read;
     /// [`StoreError::OutOfMemory`] (53200) when the data does not fit in
     /// memory; [`StoreError::Invalid`] (XX000), which poisons the store

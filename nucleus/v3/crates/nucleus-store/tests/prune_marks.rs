@@ -4,7 +4,7 @@
 //! `prune_marks_exhaustive`: `w = 10`, and every global entry list of one
 //! or two user keys `a < b`, each key's group one of 64 shapes (a subset of
 //! the versions ts {15, 10, 4}, newest first, each with a tag from {0 live,
-//! 1 tombstone, 4 chain}; a chain's body is 16 bytes), with every contiguous
+//! 1 tombstone, 4 chain}; a chain's body is 20 bytes), with every contiguous
 //! window of the list taken as the leaf. For each leaf: (i) `marks` equals
 //! an independent implementation of §10.3 written here from the text of
 //! P2–P4; (ii) no marked entry has tag 4, 5 or 8, or is provisional; (iii)
@@ -85,10 +85,10 @@ fn body_of(v: &Ver) -> Vec<u8> {
     match v.tag {
         Tag::Live | Tag::LiveKeyChanged => head.to_vec(),
         Tag::Tombstone | Tag::MovedTombstone => Vec::new(),
-        Tag::Chain | Tag::ChainKeyChanged => vec![v.key; 16],
+        Tag::Chain | Tag::ChainKeyChanged => vec![v.key; 20],
         Tag::ProvLive => vec![v.key; 24],
         Tag::ProvTombstone => vec![v.key; 21],
-        Tag::ProvChain => vec![v.key; 37],
+        Tag::ProvChain => vec![v.key; 41],
     }
 }
 

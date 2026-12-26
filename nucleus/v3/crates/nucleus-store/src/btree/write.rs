@@ -93,10 +93,10 @@
 //!   no error: its data goes into a chain (below). Tests `tree_size_checks_every_page_size`
 //!   (G4-TREE-KMAX-PLUS1), `insert_validates_entries` (VALIDATE-OFF).
 //! - **I-LINK-ATOMIC's chain half** (§6.7 "Building"; card A-5-B): a value
-//!   past `V_INLINE` runs L1–L9 with the 17- or 38-byte cell of its
-//!   reference, whose first LPID is 0. Then [`settle_chains`] releases
+//!   past `V_INLINE` runs L1–L9 with the 21- or 42-byte value of its
+//!   reference, whose first LPID is still 0. Then [`settle_chains`] releases
 //!   everything but the page that holds the cell, builds the chain and writes
-//!   its first LPID into the cell, under the latch and the gate held since
+//!   the reference with its first LPID into the cell, under the latch and the gate held since
 //!   the cell was placed. So every restart lies before the chain's first
 //!   page, no inner page is latched while a MapLeaf is read, and no reader
 //!   and no image meets the 0, not even after an error, whose mark precedes
@@ -106,9 +106,10 @@
 //!   CHAIN-BUILD-UNDER-P, PINS-KEPT, PATCH-SKIPPED, PATCH-LEFT-LEAF,
 //!   LEAF-RELEASED.
 //! - **An entry that is there with its chain** (§6.7 "Comparing", §9.1; card
-//!   A-5-E): L1 mutates nothing. A cell that differs in its tag, provisional
-//!   header or length is XX001 at once. Otherwise every ancestor is released
-//!   and [`chain::same`] compares the data under the leaf's latch alone.
+//!   A-5-E, A-5-OWNER): L1 mutates nothing. A cell that differs in its tag,
+//!   provisional header, length or check is XX001 at once ([`chain::alike`]).
+//!   Otherwise every ancestor is released and [`chain::same`] compares the data
+//!   under the leaf's latch alone.
 //!   Tests `chain_identical_and_different`,
 //!   `chain_compare_stops_at_a_difference`, `t_chain_build_shape`; mutants
 //!   IDENTICAL-UNCOMPARED, IDENTICAL-LEN-ONLY, NO-EARLY-STOP,
@@ -483,9 +484,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
                 Over::Nothing => {
                     // §9.1: for tags 4, 5 and 8 the chain's bytes are compared,
                     // not its LPID, holding only the leaf.
-                    let refs = held.len().saturating_sub(8);
-                    let alike = held.len() == args.value.len()
-                        && held.get(..refs) == args.value.get(..refs);
+                    let alike = chain::alike(held, args.value);
                     if let (Some(old), Some(data), true) = (old, args.data, alike) {
                         release_above_child(op);
                         if chain::same(op, old, data)? {
@@ -843,7 +842,7 @@ pub(super) fn place<H: File, P: Primitives>(
 /// nothing otherwise. It releases everything but the page that holds the
 /// cell: `P` and every other page once, before both. Then it frees the old
 /// chain, builds the new one ("it frees the old chain before it builds the
-/// new one") and patches its first LPID into the cell. The cell's latch is
+/// new one") and writes the reference to it into the cell. The cell's latch is
 /// not released from the cell's placing to the operation's end.
 fn settle_chains<H: File, P: Primitives>(
     op: &mut Op<'_, H, P>,
@@ -893,7 +892,10 @@ fn settle_chains<H: File, P: Primitives>(
     let Some(data) = args.data else {
         return Ok(());
     };
-    let first = chain::build(op, events, e, data)?;
+    // The cell's reference, with the check that was computed before the gate.
+    let chain = chain::of(args.value)?
+        .ok_or_else(|| internal("the cell of a value in a chain names no chain"))?;
+    let chain = chain::build(op, events, e, chain, data)?;
     let page: &mut [u8] = match (op.new_pages.first_mut(), op.path.last_mut()) {
         (Some(page), _) => page,
         (None, Some(leaf)) => &mut leaf.page,
@@ -901,7 +903,7 @@ fn settle_chains<H: File, P: Primitives>(
     };
     let i = page::leaf_find(page, args.key)?
         .map_err(|_| internal("the leaf lost the cell the insert placed"))?;
-    page::leaf_patch_tail(page, i, &first.to_le_bytes())
+    page::leaf_patch_tail(page, i, &chain.to_bytes())
 }
 
 /// What a put that placed its cell answers: `gone` holds the slot it

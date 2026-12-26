@@ -270,16 +270,21 @@ pub fn image(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
             let view = decode_value(&v).map_err(said)?;
             let mut value = view.body.to_vec();
             if view.holds_chain() {
-                let (len, mut next) = (u64_at(view.body, 0), u64_at(view.body, 8));
+                // The reference is the end of the body, behind a tag 8's header.
+                let named = view.body.last_chunk::<20>().ok_or("a short reference")?;
+                let (len, mut next) = (u64_at(named, 0), u64_at(named, 8));
                 value.clear();
                 chains += 1;
                 for index in 0.. {
                     let bytes = reach(next)?;
                     let used = u32_at(bytes, 36) as usize;
-                    if (bytes[4], u32_at(bytes, 32)) != (5, index) || used > ps - 40 {
+                    if (bytes[4], u32_at(bytes, 32)) != (5, index) || used > ps - 52 {
                         return Err(format!("page {next} is no page {index} of a chain"));
                     }
-                    value.extend(&bytes[40..40 + used]);
+                    if bytes[40..52] != named[8..] {
+                        return Err(format!("page {next} is another value's"));
+                    }
+                    value.extend(&bytes[52..52 + used]);
                     next = u64_at(bytes, 24);
                     if value.len() as u64 >= len {
                         break;

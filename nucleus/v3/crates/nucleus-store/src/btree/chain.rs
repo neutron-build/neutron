@@ -1,4 +1,4 @@
-//! Overflow chains (S-STORE §6.7; cards A-5, A-5-B, A-5-E and A-5-C): the
+//! Overflow chains (S-STORE §6.7; cards A-5, A-5-B, A-5-E, A-5-C and A-5-OWNER): the
 //! chain an entry names, the one walk along its pages, and, inside a writer's
 //! gated operation that holds only the entry's leaf, the compare, the build
 //! and the free. The page body is [`crate::overflow`]'s.
@@ -11,7 +11,7 @@
 //!   pages is the caller's registered snapshot `S ≥ W` ("a version that a
 //!   registered snapshot reads cannot lose its chain while the reader holds
 //!   that registration"). The store cannot check that. A caller without one
-//!   may find a page freed, which is XX001, or taken by another chain.
+//!   may find a page freed or taken by another chain, which is XX001 (C2, C6).
 //! - **C2, every damage is XX001 and ends the walk** (§9.2; §3.1; §5.4 "What
 //!   a pin finds"): a page that is unmapped, freed, or of another kind or id;
 //!   a field [`overflow::read`] refuses; a length no chain has. An
@@ -37,6 +37,19 @@
 //!   Tests `chain_compare_waits_for_no_tree_page`,
 //!   `chain_compare_sees_a_page_freed_after_the_look`; mutants
 //!   CHAIN-KIND-AFTER-LATCH, LOOK-UNMARKED, PART-UNMARKED (C4).
+//! - **C6, whose page it is** (§6.7 "Whose page it is", I-CHAIN-OWNER): `owner`
+//!   and `value_check` of every page are the entry's reference's, compared under
+//!   the page's latch by the one check every walk and the free share ([`part`]),
+//!   before a byte is served or compared, `next` followed or the page freed. The
+//!   check itself is of the data alone, computed once in [`Stored::of`], before
+//!   the gate and any latch. A read does not sum the bytes; [`walk`] sums every
+//!   value, and [`same`] one that has the stored check and other bytes. What
+//!   stays open: a reference to another chain of the same bytes, one copied
+//!   whole, two values of one length and one CRC32C. Test `t_chain_owner`
+//!   (`tests/chain_owner.rs`); mutants OWNER-NOT-WRITTEN, OWNER-UNCHECKED,
+//!   OWNER-AFTER-FREE, VALUE-CHECK-NOT-WRITTEN, VALUE-CHECK-UNCHECKED,
+//!   VALUE-CHECK-PAGE-ONLY, VALUE-CHECK-WITH-HEAD, AMCHECK-UNSUMMED,
+//!   COMPARE-EQUAL-BY-CHECK, COMPARE-DIFF-UNSUMMED.
 //!
 //! Tests `chain_read_and_check`, `chain_damage_reads`
 //! (`tests/btree_chain.rs`); mutants KIND-UNCHECKED, WILD-LPID-XX000,
@@ -111,29 +124,17 @@ use super::op::{Op, internal};
 use super::{Events, fire};
 use super::{alloc, free, lpid, read};
 use crate::buf::{CreateOutcome, Hold, LpidAlloc, PageKey, Pin, PinOutcome, Pool};
-use crate::codec;
+use crate::crc::crc32c;
 use crate::entry::{self, Tag};
-use crate::overflow;
+use crate::overflow::{self, Reference};
 use crate::page::{self, Kind};
 use crate::poison::Context;
 use crate::store::StoreError;
 use crate::sync::Primitives;
 
-/// A chain as its entry names it (S-STORE §7.3, tags 4, 5 and 8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ChainRef {
-    /// The bytes the chain holds, as the entry says: [`overflow::pages`]
-    /// refuses a length no chain has, 0 among them.
-    len: u64,
-    /// The LPID of its first page, as the entry says: unchecked until
-    /// [`lpid::key`] takes it.
-    first: u64,
-}
-
-/// The bytes of a chain's reference in an entry value (§7.3): `len u64,
-/// first LPID u64`, the end of the body of tags 4, 5 and 8. Tag 8's
-/// provisional header stands before them.
-const REFERENCE: usize = 16;
+/// A chain as its entry names it (S-STORE §7.3, tags 4, 5 and 8). Its first
+/// LPID is unchecked until [`lpid::key`] takes it.
+pub(super) type ChainRef = Reference;
 
 /// The chain the entry value `value` names (§7.3), or `None` for a value
 /// that names none.
@@ -147,12 +148,22 @@ pub(super) fn of(value: &[u8]) -> Result<Option<ChainRef>, StoreError> {
     if !view.holds_chain() {
         return Ok(None);
     }
-    // `decode_value` checked the body's length by its tag; were it short,
-    // the reads below would answer `Corrupt`.
-    let at = view.body.len().saturating_sub(REFERENCE);
-    let len = codec::get_u64(view.body, at)?;
-    let first = codec::get_u64(view.body, at.saturating_add(8))?;
-    Ok(Some(ChainRef { len, first }))
+    // Tag 8's provisional header stands before the reference.
+    Reference::at_end(view.body).map(Some)
+}
+
+/// Whether `held`, a stored entry value that names a chain, may be the entry
+/// value `new` with its chain built: the tag, the provisional header, the
+/// length and the check are the same, and only the first LPID, which `new` has
+/// not, is not compared. If not, the two values differ, and no page need be
+/// read to say so (§6.7 "Comparing").
+pub(super) fn alike(held: &[u8], new: &[u8]) -> bool {
+    fn parts(v: &[u8]) -> Option<(&[u8], u64, u32)> {
+        let (head, reference) = v.split_last_chunk::<{ overflow::REFERENCE }>()?;
+        let chain = Reference::at_end(reference).ok()?;
+        Some((head, chain.len, chain.check))
+    }
+    parts(held).is_some_and(|held| parts(new) == Some(held))
 }
 
 /// The chain that `value`, an entry of the page `named` on `op`'s path, names,
@@ -184,8 +195,8 @@ pub(super) enum Stored<'v> {
     /// The value's data goes into a chain.
     Chained {
         /// The entry value the leaf's cell takes: tag 4, 5 or 8, the
-        /// provisional header of a tag 8, the data's length, and 0 where the
-        /// chain's first LPID goes.
+        /// provisional header of a tag 8, and the reference: the data's length,
+        /// 0 where the chain's first LPID goes, and the data's check.
         cell: Vec<u8>,
         /// The data, borrowed from the caller's value.
         data: &'v [u8],
@@ -195,7 +206,9 @@ pub(super) enum Stored<'v> {
 impl<'v> Stored<'v> {
     /// The form `value`, which [`entry::validate_entry`] has admitted, takes
     /// on a page whose `V_INLINE` is `v_inline`: inline up to it, and past it
-    /// tag 0, 2 or 6 becomes 4, 5 or 8 (§7.3).
+    /// tag 0, 2 or 6 becomes 4, 5 or 8 (§7.3). The data's check is computed
+    /// here, once, before the operation has a gate or a latch, and over the data
+    /// alone: one value has one check under all three tags (C6).
     ///
     /// # Errors
     /// `Invalid` for a value past `V_INLINE` whose tag holds no data.
@@ -221,10 +234,8 @@ impl<'v> Stored<'v> {
             .body
             .split_at_checked(head)
             .ok_or_else(|| internal("a provisional value shorter than its header"))?;
-        let len = u64::try_from(data.len()).map_err(|_| internal("a value past u64"))?;
         let mut body = head.to_vec();
-        body.extend_from_slice(&len.to_le_bytes());
-        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&Reference::to_build(data)?.to_bytes());
         Ok(Stored::Chained {
             cell: entry::encode_value(tag, &body)?,
             data,
@@ -242,15 +253,14 @@ impl<'v> Stored<'v> {
 
 /// The one walk along a chain (C1–C5): each page of `chain` in order is
 /// pinned under `hold`, looked at (C5), latched shared and checked, and its
-/// LPID and payload go to `take`, which says whether the walk goes on and
-/// whose error ends it. Latch and pin are released before the next page is
-/// pinned. Answers whether `take` saw every page.
+/// LPID and payload go to `take`, whose error ends the walk. Latch and pin are
+/// released before the next page is pinned.
 fn follow<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     chain: ChainRef,
     hold: &Hold<'_, '_, H, P>,
-    mut take: impl FnMut(u64, &[u8]) -> Result<bool, StoreError>,
-) -> Result<bool, StoreError> {
+    mut take: impl FnMut(u64, &[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let size = usize::try_from(pool.page_size())
         .map_err(|_| pool.raise_own(internal("a page size past usize (S-STORE §2.1)")))?;
     // C4: the context of every error raised under a page's latch.
@@ -263,13 +273,11 @@ fn follow<H: File, P: Primitives>(
         let pin = reach(pool, key, index, hold)?;
         let g = pin.latch_shared()?;
         let (next, bytes) =
-            part(&g, g.is_freed(), key, chain.len, index).map_err(|e| pool.raise(e, context))?;
-        if !take(x, bytes).map_err(|e| pool.raise(e, context))? {
-            return Ok(false);
-        }
+            part(&g, g.is_freed(), key, chain, index).map_err(|e| pool.raise(e, context))?;
+        take(x, bytes).map_err(|e| pool.raise(e, context))?;
         x = next;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Pin page `key`, number `index` of a chain. To a caller that holds the
@@ -296,14 +304,14 @@ fn reach<'p, H: File, P: Primitives>(
     Ok(pin)
 }
 
-/// What the latched page `key`, number `index` of a chain of `len` bytes,
-/// says once it is checked (C2): its successor and its payload. A load
+/// What the latched page `key`, number `index` of `chain`, says once it is
+/// checked (C2, C6): its successor and its payload. A load
 /// checked the page's id (§3.3); a resident page is checked here.
 fn part(
     page: &[u8],
     freed: bool,
     key: PageKey,
-    len: u64,
+    chain: ChainRef,
     index: u32,
 ) -> Result<(u64, &[u8]), StoreError> {
     if freed {
@@ -314,7 +322,7 @@ fn part(
     if h.kind != Kind::Overflow || PageKey::Lpid(h.id) != key {
         return Err(crossed(key, index, h.kind));
     }
-    overflow::read(page, len, index).map_err(|e| read::damaged(key, e))
+    overflow::read(page, chain, index).map_err(|e| read::damaged(key, e))
 }
 
 /// C2, C5: the XX001 of a chain page that is another page.
@@ -332,8 +340,18 @@ fn unmapped(key: PageKey, index: u32) -> StoreError {
     ))
 }
 
+/// C6: the XX001 of a chain whose bytes are not those its entry's check is of.
+fn not_the_value(chain: ChainRef, sum: u32) -> StoreError {
+    StoreError::Corrupt(format!(
+        "the {} bytes of the overflow chain at LPID {} have the CRC32C {sum:#010x} where the \
+         entry's value_check is {:#010x} (S-STORE §6.7)",
+        chain.len, chain.first, chain.check
+    ))
+}
+
 /// The data of `chain`, for a caller that holds no latch, no pin and no gate
-/// and has registered the snapshot that reads the entry (C1).
+/// and has registered the snapshot that reads the entry (C1). Its bytes are not
+/// summed (C6).
 pub(super) fn data<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     chain: ChainRef,
@@ -343,27 +361,37 @@ pub(super) fn data<H: File, P: Primitives>(
         out.try_reserve(bytes.len())
             .map_err(|e| StoreError::OutOfMemory(format!("an overflow chain's data: {e}")))?;
         out.extend_from_slice(bytes);
-        Ok(true)
+        Ok(())
     })?;
     Ok(out)
 }
 
 /// Give the LPID of each page of `chain`, once the page is checked, to
-/// `visit`, for a caller that holds nothing (`check.rs`).
+/// `visit`, for a caller that holds nothing (`check.rs`), and sum the chain's
+/// bytes: XX001 if they are not those of the reference's check (C6).
 pub(super) fn walk<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     chain: ChainRef,
     mut visit: impl FnMut(u64) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    follow(pool, chain, &Hold::nothing(), |x, _| {
-        visit(x).map(|()| true)
+    let mut sum = 0;
+    follow(pool, chain, &Hold::nothing(), |x, bytes| {
+        sum = crc32c(sum, bytes);
+        visit(x)
     })?;
+    if sum != chain.check {
+        return Err(not_the_value(chain, sum));
+    }
     Ok(())
 }
 
 /// Whether `chain` holds exactly `data` (§9.1: for tags 4, 5 and 8 "the
 /// chain is compared, not its LPID"), for an operation that holds only the
-/// leaf whose entry names the chain. The first difference ends it.
+/// leaf whose entry names the chain, and that has found the reference's length
+/// and check to be `data`'s ([`alike`]). So a byte that differs is damage, or one
+/// of the rare pairs of values with one CRC32C: the walk goes on to the chain's
+/// end and sums what the chain holds, and only the reference's own check makes
+/// the answer "different" (§6.7 "Comparing").
 pub(super) fn same<H: File, P: Primitives>(
     op: &Op<'_, H, P>,
     chain: ChainRef,
@@ -372,24 +400,32 @@ pub(super) fn same<H: File, P: Primitives>(
     if u64::try_from(data.len()).ok() != Some(chain.len) {
         return Ok(false);
     }
-    let mut rest = data;
-    follow(
-        op.pool,
-        chain,
-        &Hold::mutated(op.gate()?),
-        |_, bytes| match rest.split_at_checked(bytes.len()) {
-            Some((head, tail)) if head == bytes => {
-                rest = tail;
-                Ok(true)
+    // What the pages read so far have in common with `data`, and from the first
+    // page that differs on, the sum of all of them.
+    let (mut rest, mut sum) = (data, None);
+    follow(op.pool, chain, &Hold::mutated(op.gate()?), |_, bytes| {
+        let same = rest.strip_prefix(bytes);
+        match (sum, same) {
+            (None, Some(tail)) => rest = tail,
+            (None, None) => {
+                let met = data.strip_suffix(rest).unwrap_or_default();
+                sum = Some(crc32c(crc32c(0, met), bytes));
             }
-            _ => Ok(false),
-        },
-    )
+            (Some(before), _) => sum = Some(crc32c(before, bytes)),
+        }
+        Ok(())
+    })?;
+    match sum {
+        None => Ok(true),
+        Some(sum) if sum == chain.check => Ok(false),
+        Some(sum) => Err(not_the_value(chain, sum)),
+    }
 }
 
 /// Build the chain that holds `data` (S-STORE §6.7 "Building"; B1–B5), front
-/// to back, at the gate's epoch `e`, and answer its first LPID. The operation
-/// holds only its leaf and is past its first mutation.
+/// to back, at the gate's epoch `e`, and answer the reference to it: `chain`,
+/// the one its cell was placed with, and the first LPID. The operation holds
+/// only its leaf and is past its first mutation.
 ///
 /// # Errors
 /// What the pool raises, and [`StoreError::Corrupt`] (XX001) for a frame that
@@ -399,14 +435,16 @@ pub(super) fn build<H: File, P: Primitives>(
     op: &mut Op<'_, H, P>,
     events: Events<'_>,
     e: u32,
+    chain: ChainRef,
     data: &[u8],
-) -> Result<u64, StoreError> {
+) -> Result<ChainRef, StoreError> {
     let pool = op.pool;
     let fanout = pool.cmap()?.fanout();
     let size = usize::try_from(pool.page_size()).map_err(|_| internal("a page size past usize"))?;
-    let len = u64::try_from(data.len()).map_err(|_| internal("a value past u64"))?;
-    let n = overflow::pages(len, size)?;
+    let n = overflow::pages(chain.len, size)?;
+    // Before the first page is made: every page names it (C6).
     let first = allocate(op, None)?;
+    let chain = ChainRef { first, ..chain };
     let mut x = first;
     for index in 0..n {
         let next = if index.saturating_add(1) < n {
@@ -420,13 +458,13 @@ pub(super) fn build<H: File, P: Primitives>(
             .made
             .as_mut()
             .ok_or_else(|| internal("the build made no page"))?;
-        overflow::write(page, data, index, next)?;
+        overflow::write(page, chain, data, index, next)?;
         op.chain.made = None;
         x = next;
     }
     op.chain.maps.clear();
     fire!(events, ChainBuilt { first, pages: n });
-    Ok(first)
+    Ok(chain)
 }
 
 /// Take one LPID, its MapLeaf pinned in `op.chain.maps` (§5.6 "Restart": an
@@ -546,7 +584,7 @@ pub(super) fn free<H: File, P: Primitives>(
             .ok_or_else(|| internal("the free holds no gate"))?;
         // From here the page's guard is the operation's (C4).
         let page = held.freeing.insert(pin.into_exclusive()?);
-        let (next, _) = part(page, page.is_freed(), key, chain.len, index)?;
+        let (next, _) = part(page, page.is_freed(), key, chain, index)?;
         free::page(pool, gate, mutated, events, e, page, x)?;
         held.freeing = None;
         x = next;

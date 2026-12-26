@@ -1,5 +1,6 @@
-//! What the drop's tests share (cards A-7b-C and A-7b-D): the model that judges
-//! it, and trees of a given shape under a directory entry.
+//! What the drop's tests share (cards A-7b-C, A-7b-D and A-5-OWNER): the model
+//! that judges it, trees of a given shape under a directory entry, and the tests'
+//! own reading of an overflow chain by S-STORE §6.7 and §7.3.
 //!
 //! The model is one sentence: the pages in use are the directory's, those of
 //! the `live` trees and those a walk has not freed yet, each reached once from
@@ -11,6 +12,7 @@
 // Each test binary uses a part.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use nucleus_env::File;
 use nucleus_store::btree::{BTree, Directory, TreeKind};
@@ -59,11 +61,103 @@ pub struct Whole {
 }
 
 /// Eight bytes at `at`, little-endian.
-fn word(b: &[u8], at: usize) -> Result<u64, StoreError> {
+pub fn word(b: &[u8], at: usize) -> Result<u64, StoreError> {
     let w = b.get(at..).and_then(|b| b.first_chunk());
     Ok(u64::from_le_bytes(
         *w.ok_or_else(|| invalid("a short page"))?,
     ))
+}
+
+/// Four bytes at `at`, little-endian.
+fn half(b: &[u8], at: usize) -> Result<u32, StoreError> {
+    let w = b.get(at..).and_then(|b| b.first_chunk());
+    Ok(u32::from_le_bytes(
+        *w.ok_or_else(|| invalid("a short page"))?,
+    ))
+}
+
+/// The CRC32C of `bytes`, by the tests' own table.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    static TABLE: OnceLock<Vec<u32>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let by_bit = |c: u32, _| (c >> 1) ^ (0x82F6_3B78 * (c & 1));
+        (0..256).map(|b| (0..8).fold(b, by_bit)).collect()
+    });
+    !bytes
+        .iter()
+        .fold(!0, |c: u32, b| table[usize::from(c as u8 ^ b)] ^ (c >> 8))
+}
+
+/// Where an overflow page's fields and its payload are (§3.1, §6.7).
+pub const NEXT: usize = 24;
+pub const INDEX: usize = 32;
+pub const USED: usize = 36;
+pub const OWNER: usize = 40;
+pub const CHECK: usize = 48;
+pub const DATA: usize = 52;
+
+/// What an entry value says of its chain (§7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The tag the value would have in the leaf, 0, 2 or 6, and the provisional
+    /// header of a 6.
+    pub head: Vec<u8>,
+    pub len: u64,
+    pub first: u64,
+    pub check: u32,
+}
+
+impl Named {
+    /// `None` for a value that names no chain.
+    pub fn of(v: &[u8]) -> Result<Option<Named>, StoreError> {
+        let (head, r) = match v {
+            [4, r @ ..] if r.len() == 20 => (vec![0], r),
+            [5, r @ ..] if r.len() == 20 => (vec![2], r),
+            [8, r @ ..] if r.len() == 41 => ([&[6], &r[..21]].concat(), &r[21..]),
+            [4 | 5 | 8, ..] => return Err(invalid("a reference of another length")),
+            _ => return Ok(None),
+        };
+        let (len, first, check) = (word(r, 0)?, word(r, 8)?, half(r, 16)?);
+        Ok(Some(Named {
+            head,
+            len,
+            first,
+            check,
+        }))
+    }
+
+    /// §6.7's walk by the pages' bytes, each page compared with what the entry
+    /// says and nothing summed: the pages it accepts in order and their data, and
+    /// whether it reaches the end.
+    pub fn walk(&self, bytes: &impl Fn(u64) -> Option<Vec<u8>>) -> (Vec<u64>, Vec<u8>, bool) {
+        let (mut pages, mut data, mut x) = (Vec::new(), Vec::new(), self.first);
+        while (data.len() as u64) < self.len {
+            let index = pages.len() as u32;
+            let part = bytes(x).and_then(|b| {
+                let h = page::read_header(&b).ok()?;
+                let room = b.len() - DATA;
+                let due = usize::try_from(self.len).map_or(room, |n| room.min(n - data.len()));
+                let next = word(&b, NEXT).ok()?;
+                let ends = data.len() as u64 + due as u64 == self.len;
+                let fits = self.len.div_ceil(room as u64) <= u64::from(u32::MAX)
+                    && h.kind == page::Kind::Overflow
+                    && h.id == x
+                    && half(&b, INDEX).ok()? == index
+                    && half(&b, USED).ok()? as usize == due
+                    && (next == 0) == ends
+                    && word(&b, OWNER).ok()? == self.first
+                    && half(&b, CHECK).ok()? == self.check;
+                fits.then(|| (next, b[DATA..DATA + due].to_vec()))
+            });
+            let Some((next, part)) = part else {
+                return (pages, data, false);
+            };
+            pages.push(x);
+            data.extend(part);
+            x = next;
+        }
+        (pages, data, self.len > 0)
+    }
 }
 
 /// The pages of a chain in order, and the value as it would stand in the leaf.
@@ -75,34 +169,24 @@ fn chain(
     v: &[u8],
     bytes: &impl Fn(u64) -> Result<Vec<u8>, StoreError>,
 ) -> Result<Option<Chained>, StoreError> {
-    // Tag 4, a live value: its length and its first page.
-    let [4, reference @ ..] = v else {
+    let Some(named) = Named::of(v)? else {
         return Ok(None);
     };
-    let (len, mut x) = (word(reference, 0)?, word(reference, 8)?);
-    let (mut data, mut pages) = (Vec::new(), Vec::new());
-    while (data.len() as u64) < len {
-        let b = bytes(x)?;
-        let h = page::read_header(&b)?;
-        let (next, place) = (word(&b, 24)?, word(&b, 32)?);
-        let (index, used) = (place & u64::from(u32::MAX), (place >> 32) as usize);
-        if h.kind != page::Kind::Overflow || h.id != x || index != pages.len() as u64 {
-            return Err(invalid(&format!("page {x} is not chain page {index}")));
-        }
-        data.extend_from_slice(b.get(40..40 + used).ok_or_else(|| invalid("used"))?);
-        pages.push(x);
-        x = next;
+    let (pages, data, whole) = named.walk(&|x| bytes(x).ok());
+    if !whole {
+        return Err(invalid(&format!("{named:?} ends after {pages:?}")));
     }
-    if data.len() as u64 != len || x != 0 {
-        return Err(invalid("a chain that does not end with its length"));
+    if crc32c(&data) != named.check {
+        return Err(invalid(&format!("the bytes of {named:?} are others")));
     }
-    Ok(Some((pages, entry::encode_value(Tag::Live, &data)?)))
+    Ok(Some((pages, [named.head, data].concat())))
 }
 
-/// What is below `root`, in key order; `all` takes the pages too and refuses one
-/// it has.
+/// What is below `root`, in key order, the values of its chains with it if it is no
+/// directory; `all` takes the pages too and refuses one it has.
 fn below(
     root: u64,
+    directory: bool,
     bytes: &impl Fn(u64) -> Result<Vec<u8>, StoreError>,
     all: &mut Pages,
 ) -> Result<Seen, StoreError> {
@@ -121,7 +205,7 @@ fn below(
         }
     }
     let mut chains = Vec::new();
-    for (key, value) in &mut entries {
+    for (key, value) in entries.iter_mut().filter(|_| !directory) {
         if let Some((own, whole)) = chain(value, bytes)? {
             for x in &own {
                 if !all.insert(*x) {
@@ -149,14 +233,14 @@ pub fn whole(
     bytes: impl Fn(u64) -> Result<Vec<u8>, StoreError>,
 ) -> Result<Whole, StoreError> {
     let mut out = Whole::default();
-    for (k, v) in below(dir_root, &bytes, &mut out.pages)?.entries {
+    for (k, v) in below(dir_root, true, &bytes, &mut out.pages)?.entries {
         let id = <[u8; 8]>::try_from(&k[..]).map_err(|_| invalid("a directory key"))?;
         let v = <[u8; 10]>::try_from(&v[..]).map_err(|_| invalid("a directory value"))?;
         let [root @ .., _kind, state] = v;
         let root = u64::from_le_bytes(root);
         let seen = Seen {
             state,
-            ..below(root, &bytes, &mut out.pages)?
+            ..below(root, false, &bytes, &mut out.pages)?
         };
         out.trees.insert(u64::from_be_bytes(id), seen);
     }
@@ -287,6 +371,19 @@ pub fn long(u: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// The entry that holds `data` as user key `u`'s long value, the tag by turns 0, 2
+/// and 6, whose chains have the tags 4, 5 and 8 (§7.3).
+pub fn long_entry(u: u64, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    Ok(match u % 3 {
+        1 => (ek(u, 4), live(data)?),
+        2 => (ek(u, 4), entry::encode_value(Tag::LiveKeyChanged, data)?),
+        _ => {
+            let body = [&[0x11; entry::PROV_HEAD], data].concat();
+            (ek(u, u64::MAX), entry::encode_value(Tag::ProvLive, &body)?)
+        }
+    })
+}
+
 /// Give each user key of `keys` a long value of `len` bytes beside its entry, in
 /// the same leaf: a cell with a reference and a chain.
 pub fn lengthen<H: File, P: Primitives>(
@@ -296,7 +393,8 @@ pub fn lengthen<H: File, P: Primitives>(
     len: usize,
 ) -> Result<(), StoreError> {
     for u in keys {
-        BTree::at(pool, root).insert(&ek(*u, 4), &live(&long(*u, len))?, 0)?;
+        let (key, value) = long_entry(*u, &long(*u, len))?;
+        BTree::at(pool, root).insert(&key, &value, 0)?;
     }
     Ok(())
 }

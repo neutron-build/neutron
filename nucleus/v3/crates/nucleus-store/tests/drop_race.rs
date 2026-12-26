@@ -44,7 +44,8 @@ use btree_wb_support::{
     shuttle_tag, store_at_floor,
 };
 use drop_support::{
-    DROPPING, FANOUT, LIVE, Pages, even, exact, leaf, lengthen, long, make, plant, whole,
+    DROPPING, FANOUT, LIVE, Pages, even, exact, leaf, lengthen, long, long_entry, make, plant,
+    whole,
 };
 use harness::{
     Bounds, Explore, FLOOR_EXECUTIONS, FLOOR_PCT_DEPTH, Harness, Shuttle, at_yield, check,
@@ -410,14 +411,14 @@ const Z: u64 = 9;
 
 /// The data of a long value of `pages` pages, the last not full.
 fn data(u: u64, pages: usize) -> Vec<u8> {
-    long(u, 4056 * pages - 100)
+    long(u, 4044 * pages - 100)
 }
 
-/// [`store`], in `frames` frames, where X has three long values of two pages
-/// and Z two of three.
+/// [`store`], in `frames` frames, where X has three long values of two pages, one
+/// for each of the tags 4, 5 and 8, and Z two of three.
 fn chained<H: Harness>(callers: u32, frames: u32) -> Result<Store<H>, StoreError> {
     let s = store_in::<H>(callers, frames)?;
-    for u in [1, 2, 5] {
+    for u in [1, 2, 6] {
         lengthen(&s.pool, s.x, &[u], data(u, 2).len())?;
     }
     let z = make(&s.pool, &s.dir, Z)?;
@@ -448,7 +449,7 @@ fn read_long<H: Harness>(
         return Ok(Rooted::Gone);
     };
     let t = LiveTree::new(&s.pool, &tree);
-    match t.get(&ek(u, 4)).map_err(said)? {
+    match t.get(&long_entry(u, &[]).map_err(said)?.0).map_err(said)? {
         Rooted::Gone => Ok(Rooted::Gone),
         Rooted::Live(None) => Err(format!("tree {id} has no long value {u}")),
         Rooted::Live(Some(v)) => {
@@ -489,7 +490,7 @@ fn long_race<H: Harness>(cold: bool, met: &Met) -> Result<(), String> {
     let stranger = {
         let (s, tracker, met) = (Arc::clone(&s), tracker.clone(), Arc::clone(met));
         H::spawn(move || -> Result<(), String> {
-            for u in [5, 2] {
+            for u in [6, 2] {
                 match read_long(&s, X, u)? {
                     Rooted::Live(Ok(v)) if v == data(u, 2) => {}
                     Rooted::Live(Err(StoreError::Corrupt(_))) => {
@@ -520,12 +521,12 @@ fn long_race<H: Harness>(cold: bool, met: &Met) -> Result<(), String> {
         let (s, tracker) = (Arc::clone(&s), tracker.clone());
         H::spawn(move || -> Result<(), String> {
             // X's own long value, before or after the mark; then Z's, twice.
-            for (id, u, new) in [(X, 5, data(5, 2)), (Z, 1, data(7, 3)), (Z, 1, data(8, 3))] {
+            for (id, u, new) in [(X, 6, data(6, 2)), (Z, 1, data(7, 3)), (Z, 1, data(8, 3))] {
                 let Some(tree) = s.dir.tree(id).map_err(said)? else {
                     continue;
                 };
-                let v = live(&new).map_err(said)?;
-                let got = LiveTree::new(&s.pool, &tree).put(&ek(u, 4), &v, 0, Over::Any);
+                let (key, v) = long_entry(u, &new).map_err(said)?;
+                let got = LiveTree::new(&s.pool, &tree).put(&key, &v, 0, Over::Any);
                 tracker.returned(0);
                 match got.map_err(said)? {
                     Rooted::Live(Put::Replaced) => {}
@@ -558,7 +559,7 @@ fn long_race<H: Harness>(cold: bool, met: &Met) -> Result<(), String> {
     }
     let mut want = Vec::new();
     for (u, v) in [(1, data(8, 3)), (2, data(2, 3))] {
-        want.push((ek(u, 4), live(&v).map_err(said)?));
+        want.push(long_entry(u, &v).map_err(said)?);
     }
     match got.trees.get(&Z) {
         Some(z) if z.entries == want => Ok(()),

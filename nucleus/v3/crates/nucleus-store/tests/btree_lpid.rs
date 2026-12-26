@@ -28,7 +28,7 @@ use nucleus_store::buf::{
 use nucleus_store::entry::{self, Tag};
 use nucleus_store::map::max_fanout;
 use nucleus_store::meta::PAGE_SIZES;
-use nucleus_store::overflow;
+use nucleus_store::overflow::{self, Reference};
 use nucleus_store::page::{self, Kind};
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::store::PageId;
@@ -131,6 +131,12 @@ fn forge(pool: &WbPool, x: u64, at: usize, lpid: u64) -> Result<(), StoreError> 
     })
 }
 
+/// The reference to a chain of the five bytes `chain` whose one page is LPID `x`.
+fn alone(x: u64) -> Result<Reference, StoreError> {
+    let built = Reference::to_build(b"chain")?;
+    Ok(Reference { first: x, ..built })
+}
+
 /// Make LPID `x`, free with its frame resident, an overflow page.
 fn make_overflow(pool: &WbPool, x: u64, fanout: u64) -> Result<(), StoreError> {
     let gate = pool.gate_shared()?;
@@ -141,7 +147,7 @@ fn make_overflow(pool: &WbPool, x: u64, fanout: u64) -> Result<(), StoreError> {
     else {
         return Err(invalid("the page is there"));
     };
-    overflow::write(&mut page, b"chain", 0, 0)
+    overflow::write(&mut page, alone(x)?, b"chain", 0, 0)
 }
 
 /// The map fanout of a one-page test.
@@ -610,7 +616,7 @@ fn frame_kind_follows_the_page() {
     let CreateOutcome::Created(mut page) = made else {
         panic!("the freed page was not remade");
     };
-    overflow::write(&mut page, b"chain", 0, 0).unwrap();
+    overflow::write(&mut page, alone(x).unwrap(), b"chain", 0, 0).unwrap();
     drop(page);
     assert_eq!(pool.frame_of(PageKey::Lpid(x)).unwrap(), frame);
     assert_eq!(kind(x).unwrap(), Some(Kind::Overflow), "remade");
@@ -631,7 +637,8 @@ fn a_chain_reference_is_checked_by_its_writers() {
     let len = 9000u64;
     let given = live(&vec![7; len as usize]).unwrap();
     let leaf = |first: u64| {
-        let body = [len.to_le_bytes(), first.to_le_bytes()].concat();
+        let data = Reference::to_build(&given[1..]).unwrap();
+        let body = Reference { first, ..data }.to_bytes();
         Shape::leaf(vec![Cell {
             key: ek(1, 9),
             value: entry::encode_value(Tag::Chain, &body).unwrap(),
