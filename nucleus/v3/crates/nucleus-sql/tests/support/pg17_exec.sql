@@ -88,3 +88,19 @@ SELECT 1/x FROM (SELECT s::int - 1 AS x, id FROM z OFFSET 0) q WHERE id = 1;
 -- Texts of values.
 SELECT id::text, a::text, s::text FROM z;
 SELECT s::text::int FROM z WHERE id <> 2;
+-- An operand that is held below an AND or OR with others beside it.
+SELECT id FROM z WHERE b = 1 AND id BETWEEN a AND 3;
+SELECT id FROM z WHERE b = 1 OR id BETWEEN a AND 3;
+SELECT b = 1 AND id BETWEEN a AND 3, b = 1 OR id NOT BETWEEN a AND 3 FROM z;
+SELECT b = 0 OR id IN (a, b, 4), b = 0 AND id NOT IN (a, b, 4) FROM z;
+SELECT eb('A',b = 0) AND e('B',id) BETWEEN e('C',2) AND e('D',4) FROM z;
+SELECT eb('A',b = 1) OR e('B',id) NOT BETWEEN e('C',2) AND e('D',4) OR eb('E',a = 0) FROM z;
+SELECT eb('A',b = 0) AND e('B',id) NOT IN (e('C',a), e('D',b), 4) FROM z;
+SELECT id FROM z WHERE (id BETWEEN a AND 3) IS TRUE AND (a = 1 OR id IN (b, 5) OR b = 1);
+-- A literal whose type nothing ever says.
+SELECT 'x', id, NULL FROM z;
+SELECT 'x' IS NULL, 'x' IS NOT NULL, NULL IS NULL, id FROM z;
+-- A WHERE and outputs that only the rows it leaves can bear.
+SELECT 1/a, 1/(b - 1) FROM z WHERE a <> 0 AND b = 0;
+SELECT 1/a, 1/b FROM z WHERE (a IS NOT NULL AND id > 1) IS TRUE;
+SELECT e('O',id) FROM z WHERE (eb('W',b = 0) AND id < 5) IS TRUE;

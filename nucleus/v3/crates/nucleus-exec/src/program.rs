@@ -160,8 +160,8 @@ pub struct Builder {
     volatile: bool,
     outputs: List<(Reg, Shape)>,
     broken: bool,
-    /// The first refusal of memory. What was pushed since is lost, and [`Builder::finish`]
-    /// gives this.
+    /// The first refusal of memory. What was pushed since is lost, and [`Builder::refused`] and
+    /// [`Builder::finish`] give this.
     refused: Option<ExecError>,
 }
 
@@ -429,11 +429,19 @@ impl Builder {
         self.granted(done);
     }
 
+    /// The first refusal of memory there was. Whoever builds from a statement asks after each
+    /// step and stops: a short text can be a program without an end, for the operand of each
+    /// BETWEEN inside another is in it twice.
+    pub fn refused(&self) -> Result<(), ExecError> {
+        match &self.refused {
+            Some(refused) => Err(refused.clone()),
+            None => Ok(()),
+        }
+    }
+
     /// The program, or the first refusal of memory there was.
     pub fn finish(self) -> Result<Program, ExecError> {
-        if let Some(refused) = self.refused {
-            return Err(refused);
-        }
+        self.refused()?;
         if self.broken || !self.open.is_empty() {
             return Err(ExecError::Internal(
                 "an expression program that is not well formed",
