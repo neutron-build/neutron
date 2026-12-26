@@ -318,3 +318,61 @@ fn any_error_stops_the_store() {
         }
     }
 }
+
+/// The places of meta 1's copies at 4096-byte pages (§2.2, §2.4).
+const META_1: [u64; 2] = [8192, 1_052_672];
+
+/// §9.2 item 4: a checkpoint that fails with nothing held broadcasts once its
+/// guards are dropped, or a thread that waits for the gate or a frame sleeps for
+/// ever. Mutant G-ERROR-NO-BROADCAST.
+#[test]
+fn a_failed_checkpoint_wakes_the_waiters() {
+    for place in META_1 {
+        let (file, pool) = wb_pool::<StdPrimitives>(min_f(1), 4, 300, 1, H_MIN_TEST).unwrap();
+        drop(s3_new_page(&pool, 1).unwrap());
+        let pool = Arc::new(pool);
+        let ckpt = Checkpointer::new(Arc::clone(&pool), Idle, &meta_0(), 0);
+        file.fail_write_at(Some(place));
+        let before = pool.broadcast_count();
+        let e = ckpt.checkpoint().expect_err("the write fails");
+        assert_eq!(e.sqlstate(), Sqlstate::IoError, "{place}: {e:?}");
+        assert!(pool.broadcast_count() > before, "the write at {place}");
+    }
+    for at in 0..4 {
+        let (_, pool) = wb_pool::<StdPrimitives>(min_f(1), 4, 300, 1, H_MIN_TEST).unwrap();
+        drop(s3_new_page(&pool, 1).unwrap());
+        let pool = Arc::new(pool);
+        let error = || StoreError::Corrupt("x".into());
+        let ckpt = Checkpointer::new(Arc::clone(&pool), Odd { at, error }, &meta_0(), 0);
+        let before = pool.broadcast_count();
+        ckpt.checkpoint().expect_err("the side fails");
+        assert!(pool.broadcast_count() > before, "the side's call {at}");
+    }
+}
+
+/// §9.2 item 5: the mark is looked at before each of step 4's two writes. A
+/// failure elsewhere that marks the store during the first leaves the second
+/// unmade. Mutant G-MARK-ONE-COPY.
+#[test]
+fn a_mark_between_the_copies_stops_the_second() {
+    let (file, pool) = wb_pool::<StdPrimitives>(min_f(1), 4, 300, 1, H_MIN_TEST).unwrap();
+    drop(s3_new_page(&pool, 1).unwrap());
+    let pool = Arc::new(pool);
+    let ckpt = Checkpointer::new(Arc::clone(&pool), Idle, &meta_0(), 0);
+    let made = Arc::new(Mutex::new(Vec::new()));
+    let (to, poison) = (Arc::clone(&made), Arc::clone(pool.poison()));
+    file.set_on_write(Some(Arc::new(move |slot, _| {
+        let off = slot * 4096;
+        if META_1.contains(&off) {
+            lock(&to).push(off);
+            poison.mark(Sqlstate::IoError);
+        }
+        Ok(())
+    })));
+    let out = ckpt.checkpoint();
+    assert!(
+        matches!(out, Err(StoreError::Stopped(Sqlstate::IoError))),
+        "{out:?}"
+    );
+    assert_eq!(*lock(&made), [META_1[0]]);
+}
