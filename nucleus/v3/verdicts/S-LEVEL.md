@@ -2,14 +2,16 @@ Card: S-LEVEL
 Class: spec
 Card-gate: P
 Verdict: MERGE-WITH-FOLLOWUPS
-Gate-tier: R
+Gate-tier: P
 Gate-model: claude-opus-5-6
 Gate-session: claude-code session 9f384425-df5e-434d-bb2e-427396d6b7b4 (T3 Code review sub-agent, Opus 5.6) launched by T3 thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor any commit of the branch, but it gated S-OMEGA-7 and wrote S-OMEGA-7-F1 to F3, which this card closes
 Date: 2026-12-26
 Gate-exit: GATE EXIT=0
-Commit: 229f0335a16278ad3ad75e26ed6aa7248357d641
+Commit: 3c22cec6a9cd33f06ac06d5df5ea04556c7039f3
 Mutants: n/a (words only; the 17 new mutants are judged by argument, those of the rings also by a small model; none was run in the store's code)
 Followups: S-LEVEL-F1, S-LEVEL-F2, S-LEVEL-F3, S-LEVEL-F4
+
+The official check ran on 229f0335a16278ad3ad75e26ed6aa7248357d641; 3c22cec6 is that commit plus this verdict file only. The header (Gate-tier, Commit) was corrected on 2026-12-26; the judgement is unchanged.
 
 ## Verdict in brief
 
