@@ -4,10 +4,12 @@
 //! compared as values, the recorded text read by its column's type.
 //!
 //! How an operator card proves itself: a file of statements, the recording of the pinned
-//! image, and [`check`]. The table is the double's (`nucleus-exec-testkit`), so this
+//! image, and [`oracle::check`]. The table is the double's (`nucleus-exec-testkit`), so this
 //! counts towards no phase criterion.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/oracle.rs"]
+mod oracle;
 mod support;
 
 use std::cell::RefCell;
@@ -16,81 +18,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nucleus_exec::context::{Cause, Interrupt};
 use nucleus_exec::eval::Evaluator;
-use nucleus_exec::functions::{Call, Function, Stop, Volatility};
+use nucleus_exec::functions::{Call, Function, Stop};
 use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::ops::{filter::Filter, project::Project};
 use nucleus_exec::pipeline::{Operator, Pipeline};
 use nucleus_exec::program::Program;
 use nucleus_exec::scan::{Source, Storage};
 use nucleus_exec::vector::Num;
-use nucleus_exec::{Context, ExecError, Form, Kind, Vector};
-use nucleus_exec_testkit::table::{Limit, MemStorage, Table};
-use nucleus_exec_testkit::values::{self, Got, Value, context, read, text, vector};
+use nucleus_exec::{Context, ExecError, Form, Kind};
+use nucleus_exec_testkit::table::Limit;
+use nucleus_exec_testkit::values::{self, Got, Value, context, read, vector};
 use nucleus_sql::lower::{Lowering, lower};
 use nucleus_sql::{BoundQuery, BoundSelect, BoundStatement, Expr, Head, RteKind, SetExpr};
+use oracle::{
+    Answer, Asked, Way, another, answer, catalog, check, drain, function, is_of, recording,
+    storage, values_of,
+};
 use support::MemCatalog;
-
-thread_local!(static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
-
-/// `e`, `es` and `eb`: RAISE NOTICE '% %', t, x; RETURN x.
-fn traced(call: &mut Call<'_>) -> Result<(), Stop> {
-    for row in call.rows.iter().map(|row| usize::from(*row)) {
-        let value = match text(&call.args[1], row).as_str() {
-            "NULL" => "<NULL>".to_owned(),
-            value => value.to_owned(),
-        };
-        CALLS.with_borrow_mut(|calls| calls.push(format!("{} {value}", text(&call.args[0], row))));
-        call.out.copy(row, &call.args[1], row)?;
-    }
-    Ok(())
-}
-
-static TRACED: [Function; 3] = [
-    Function::nullable(90_001, "e", 2, traced).with(Volatility::Volatile),
-    Function::strict(90_002, "es", 2, traced).with(Volatility::Volatile),
-    Function::nullable(90_003, "eb", 2, traced).with(Volatility::Volatile),
-];
-
-fn function(oid: u32) -> Option<&'static Function> {
-    TRACED
-        .iter()
-        .find(|f| f.oid == oid)
-        .or_else(|| nucleus_exec::functions::function(oid))
-}
-
-const Z: [(i32, Option<i32>, i32, &str); 5] = [
-    (1, Some(1), 1, "1"),
-    (2, Some(1), 0, "x"),
-    (3, Some(0), 1, "3"),
-    (4, None, 0, "4"),
-    (5, Some(0), 0, "y"),
-];
-
-fn catalog() -> MemCatalog {
-    let mut catalog = MemCatalog::new();
-    catalog.add_table("z", &[("id", 23), ("a", 23), ("b", 23), ("s", 25)]);
-    catalog.add_function(90_001, "e", &[25, 23], 23);
-    catalog.add_function(90_002, "es", &[25, 23], 23);
-    catalog.add_function(90_003, "eb", &[25, 16], 16);
-    catalog
-}
-
-/// Rows that are not visible lie between `z`'s: each would raise in most statements.
-fn storage(relation: u64, hidden: usize) -> MemStorage {
-    let int = |value: Option<i32>| value.map_or(Value::Null, Value::Int);
-    let row = |(id, a, b, s): &(i32, Option<i32>, i32, &'static str)| {
-        vec![Value::Int(*id), int(*a), Value::Int(*b), Value::Text(s)]
-    };
-    let table = Table {
-        kinds: vec![Kind::Int4, Kind::Int4, Kind::Int4, Kind::Bytes],
-        rows: Z.iter().map(row).collect(),
-        hidden: (hidden > 0).then(|| (row(&(0, Some(0), 0, "poison")), hidden)),
-        broken: false,
-    };
-    MemStorage {
-        tables: [(relation, table)].into(),
-    }
-}
 
 struct Plan {
     relation: u64,
@@ -99,8 +43,6 @@ struct Plan {
     /// The types of the output's columns.
     outputs: Vec<u32>,
 }
-
-type Rows = Vec<Vec<Got>>;
 
 /// The plan as the statement is written: one item in each FROM, no sort, no aggregate. `one`
 /// puts a WHERE and the outputs above it into one program, else each has its own.
@@ -179,59 +121,6 @@ fn query(
     Ok(())
 }
 
-fn kind(oid: u32) -> Kind {
-    match oid {
-        16 => Kind::Bool,
-        23 => Kind::Int4,
-        // An `unknown` literal is text.
-        25 | 705 => Kind::Bytes,
-        other => panic!("no recorded values of the type with OID {other}"),
-    }
-}
-
-/// The rows that `psql -At` printed as these lines. A text that holds a `|` or is `NULL`
-/// cannot be told from other rows in them; read so, it differs from what it was.
-fn values_of(types: &[u32], lines: &[impl AsRef<str>]) -> Rows {
-    let (_, account) = context(1 << 20, 1);
-    let account: Arc<dyn Account> = account;
-    let value = |(oid, text): (&u32, &str)| {
-        let kind = kind(*oid);
-        let mut cell = Vector::new(kind, 1, &account).unwrap();
-        match (kind, text) {
-            (_, "NULL") => cell.set_null(0, true).unwrap(),
-            (Kind::Bool, "t" | "f") => cell.cells_mut::<bool>().unwrap()[0] = text == "t",
-            (Kind::Int4, _) => cell.cells_mut::<i32>().unwrap()[0] = text.parse().unwrap(),
-            (Kind::Bytes, _) => cell.set_bytes(0, text.as_bytes()).unwrap(),
-            _ => panic!("{text} as a {kind:?}"),
-        }
-        read(&cell, 0)
-    };
-    let row = |line: &str| {
-        let texts: Vec<&str> = line.split('|').collect();
-        assert_eq!(texts.len(), types.len(), "the columns of {line}");
-        types.iter().zip(texts).map(value).collect()
-    };
-    lines.iter().map(|line| row(line.as_ref())).collect()
-}
-
-/// Every row a pipeline gives and the error it ends with.
-fn drain(pipeline: &mut Pipeline, cx: &Context) -> (Rows, Option<ExecError>) {
-    let mut rows = Vec::new();
-    loop {
-        match pipeline.next(cx) {
-            Ok(None) => return (rows, None),
-            Err(error) => return (rows, Some(error)),
-            Ok(Some(batch)) => {
-                assert!(batch.count() <= cx.batch_rows && !batch.is_empty());
-                rows.extend(batch.rows().map(|row| {
-                    let columns = batch.columns().iter();
-                    columns.map(|c| read(c, usize::from(row))).collect()
-                }));
-            }
-        }
-    }
-}
-
 fn number(expr: Option<&Expr>) -> Option<usize> {
     let mut expr = expr?;
     while let Some(arg) = expr.args().first() {
@@ -244,7 +133,7 @@ fn number(expr: Option<&Expr>) -> Option<usize> {
 }
 
 /// A run: the calls, the rows and the error, as the recording has them.
-fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Rows, String) {
+fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> Answer {
     let volatile = plan
         .programs
         .iter()
@@ -262,127 +151,44 @@ fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Row
         }
     }
     let scan = storage(plan.relation, hidden).scan(&cx, plan.relation, &[1, 2, 3, 4]);
-    let (rows, error) = match scan {
+    let run = match scan {
         Ok(scan) => {
             let mut pipeline = Pipeline::new(scan, operators);
-            let run = drain(&mut pipeline, &cx);
+            let run = drain(&cx, || pipeline.next(&cx));
             if !volatile && cap >= 1 << 20 {
                 // Put back to its start it gives the same once more.
                 pipeline.reset();
-                assert_eq!(drain(&mut pipeline, &cx), run);
+                assert_eq!(drain(&cx, || pipeline.next(&cx)), run);
             }
             run
         }
         Err(error) => (Vec::new(), Some(error)),
     };
-    let error = error.map_or(String::new(), |error| {
-        let parts = error.parts();
-        format!("{}: {}", parts.sqlstate, parts.message)
-    });
-    // An error holds the charge of its text, so it goes first.
-    assert_eq!(account.used(), 0);
-    (CALLS.take(), rows, error)
+    answer(&account, run)
 }
 
-/// The recording: each statement as `psql -e` echoes it, and what came of it. What is neither
-/// is no recording that can be compared: a statement that this does not know would be read as
-/// a row of the one before it, or be missed.
-fn recording(text: &str) -> Vec<(&str, Vec<String>, Vec<String>, String)> {
-    let mut all: Vec<(&str, Vec<String>, Vec<String>, String)> = Vec::new();
-    for line in text.lines() {
-        if line.starts_with("SELECT ") || (!all.is_empty() && line.ends_with(';')) {
-            assert!(
-                line.starts_with("SELECT ") && line.ends_with(';'),
-                "no SELECT on a line of its own: {line}"
-            );
-            all.push((line, Vec::new(), Vec::new(), String::new()));
-        } else if let Some((_, calls, rows, error)) = all.last_mut() {
-            if let Some((_, call)) = line.split_once("NOTICE:  00000: ") {
-                calls.push(call.to_owned());
-            } else if let Some((_, message)) = line.split_once("ERROR:  ") {
-                message.clone_into(error);
-            } else if !["LOCATION:  ", "CONTEXT:  "]
-                .iter()
-                .any(|head| line.starts_with(head))
-            {
-                assert!(
-                    !line.starts_with("psql:"),
-                    "neither a call nor an error: {line}"
-                );
-                rows.push(line.to_owned());
-            }
-        } else {
-            let setup = ["Null display is ", "CREATE ", "INSERT ", "VACUUM"];
-            assert!(
-                setup.iter().any(|head| line.starts_with(head)),
-                "before the first SELECT: {line}"
-            );
-        }
-    }
-    all
-}
-
-/// Every statement of a recording, with a program for its WHERE and with one for all, at every
-/// batch size, with rows that are not visible and without, and with less and less memory: how
-/// many there are, and what differs.
-fn check(recorded: &str) -> (usize, Vec<String>) {
-    let catalog = catalog();
-    let statements = recording(recorded);
-    let mut differ = Vec::new();
-    for (sql, calls, rows, error) in &statements {
-        let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        assert!(
-            rows.is_empty() || error.is_empty(),
-            "{sql}: rows and an error"
-        );
-        let (cx, _) = context(1 << 20, 1);
-        let plans = [false, true]
-            .map(|one| plan(&catalog, &bound, &cx, one).unwrap_or_else(|e| panic!("{sql}: {e}")));
-        let types = &plans[0].outputs;
-        let wanted = (calls.clone(), values_of(types, rows), error.clone());
-        let sizes = [(1, 0), (2, 1), (3, 0), (1024, 0), (1024, 5)];
-        // A plan without a WHERE is the same twice.
-        let plans = &plans[..1 + usize::from(plans[0].programs.len() > plans[1].programs.len())];
-        for (plan, (size, hidden)) in plans.iter().flat_map(|p| sizes.map(|size| (p, size))) {
-            // `psql` shows no row of a statement that failed.
-            let (calls, rows, error) = run(plan, size, 1 << 20, hidden);
-            let got = (
-                calls,
-                if error.is_empty() { rows } else { Vec::new() },
-                error,
-            );
-            if got != wanted {
-                differ.push(format!(
-                    "{sql} in {} programs, batches of {size}, {hidden} hidden\n  17.11 {wanted:?}\n  here  {got:?}",
-                    plan.programs.len()
-                ));
-            }
-        }
-        for cap in (4..13).map(|n| 1 << n) {
-            let (_, rows, error) = run(&plans[0], 1024, cap, 1);
-            let refused = error == "53200: out of memory";
-            if !refused && (error != wanted.2 || (error.is_empty() && rows != wanted.1)) {
-                differ.push(format!(
-                    "{sql} in {cap} bytes\n  17.11 {wanted:?}\n  here  {rows:?} {error}"
-                ));
-            }
-        }
-    }
-    (statements.len(), differ)
+/// With a program for its WHERE, and with one for all when that is another plan.
+fn ways(_: &Asked<'_>, bound: BoundStatement) -> Vec<Way> {
+    let (cx, _) = context(1 << 20, 1);
+    let plans = [false, true].map(|one| plan(&catalog(), &bound, &cx, one).unwrap());
+    let same = plans[0].programs.len() == plans[1].programs.len();
+    let way = |plan: Plan| -> Way {
+        let name = format!("{} programs", plan.programs.len());
+        (
+            name,
+            Box::new(move |size, cap, hidden| run(&plan, size, cap, hidden)),
+        )
+    };
+    let plans = plans.into_iter().take(if same { 1 } else { 2 });
+    plans.map(way).collect()
 }
 
 #[test]
 fn the_recorded_statements() {
-    let (count, differ) = check(include_str!("support/pg17_exec.out"));
+    let out = include_str!("support/pg17_exec.out");
+    is_of(out, include_str!("support/pg17_exec.sql"), 84);
+    let (_, differ) = check(out, &ways);
     assert!(differ.is_empty(), "{}", differ.join("\n"));
-    let asked = include_str!("support/pg17_exec.sql").lines();
-    let asked: Vec<&str> = asked.filter(|line| line.starts_with("SELECT ")).collect();
-    let recorded = recording(include_str!("support/pg17_exec.out"));
-    let recorded: Vec<&str> = recorded.iter().map(|(sql, ..)| *sql).collect();
-    assert_eq!(asked, recorded, "the recording is not of this file");
-    assert_eq!(count, asked.len());
-    assert_eq!(count, 84);
 }
 
 /// A file that is no recording from its first line to its last fails, and is not read as a
@@ -402,18 +208,9 @@ fn what_is_no_recording_is_refused() {
     }
 }
 
-/// A recording outside the repository: how a generated set is compared. It is written so that
-/// no planner folds it (`id - id` for 0): what 17.11 folds is card C-3's, and differs here.
-/// Whoever gives one says how many statements it has: one cut short would agree as well.
 #[test]
 fn another_recording() {
-    if let Ok(path) = std::env::var("NUCLEUS_EXEC_RECORDING") {
-        let (count, differ) = check(&std::fs::read_to_string(path).unwrap());
-        println!("{count} statements, {} differences", differ.len());
-        let wanted = std::env::var("NUCLEUS_EXEC_STATEMENTS").expect("NUCLEUS_EXEC_STATEMENTS");
-        assert_eq!(count.to_string(), wanted, "statements in the recording");
-        assert!(differ.is_empty(), "{}", differ.join("\n"));
-    }
+    another(&ways);
 }
 
 #[test]
