@@ -1,7 +1,7 @@
-//! Overflow chains (S-STORE §6.7; cards A-5 and A-5-B): the chain an entry
-//! names, the one walk along its pages, and the build, inside an insert's
-//! gated operation that holds only the entry's leaf. The compare is card
-//! A-5-E's and the free card A-5-C's. The page body is [`crate::overflow`]'s.
+//! Overflow chains (S-STORE §6.7; cards A-5, A-5-B and A-5-E): the chain an
+//! entry names, the one walk along its pages, and, inside a writer's gated
+//! operation that holds only the entry's leaf, the compare and the build. The
+//! free is card A-5-C's. The page body is [`crate::overflow`]'s.
 //!
 //! Invariants owned here, the walk's:
 //! - **C1, what a walk holds** (§6.7 "Reading without the leaf latch"; §5.3):
@@ -26,6 +26,17 @@
 //!   under a page's latch goes through [`Pool::raise`] with the hold's
 //!   context while the latch is held. A read's context marks for XX000 only
 //!   ("Client reads never poison").
+//! - **C5, a page is looked at before it is waited for** (§6.7 "Format";
+//!   §5.3): while the caller holds the entry's leaf, the page's kind in the
+//!   page table ([`Pin::seen`]) is Overflow before its latch is asked for. A
+//!   damaged reference may name a tree page, and waiting for one under the
+//!   leaf's latch may never end. A first LPID that names a page the
+//!   operation holds, its own leaf above all, was refused before
+//!   ([`of_held`]); a later page's link to that leaf is the look's to refuse.
+//!   A read holds nothing while it waits, so it does not look.
+//!   Tests `chain_compare_waits_for_no_tree_page`,
+//!   `chain_compare_sees_a_page_freed_after_the_look`; mutants
+//!   CHAIN-KIND-AFTER-LATCH, LOOK-UNMARKED, PART-UNMARKED (C4).
 //!
 //! Tests `chain_read_and_check`, `chain_damage_reads`
 //! (`tests/btree_chain.rs`); mutants KIND-UNCHECKED, WILD-LPID-XX000,
@@ -76,12 +87,10 @@ use core::iter;
 
 use nucleus_env::File;
 
-use super::alloc;
-use super::lpid;
 use super::op::{Op, internal};
-use super::read;
 use super::{Events, fire};
-use crate::buf::{CreateOutcome, Hold, LpidAlloc, PageKey, PinOutcome, Pool};
+use super::{alloc, lpid, read};
+use crate::buf::{CreateOutcome, Hold, LpidAlloc, PageKey, Pin, PinOutcome, Pool};
 use crate::codec;
 use crate::entry::{self, Tag};
 use crate::overflow;
@@ -211,61 +220,95 @@ impl<'v> Stored<'v> {
     }
 }
 
-/// The one walk along a chain (C1–C4): each page of `chain` in order is
-/// pinned under `hold`, latched shared and checked, and its LPID and payload
-/// go to `take`, whose error ends the walk. Latch and pin are released
-/// before the next page is pinned.
+/// The one walk along a chain (C1–C5): each page of `chain` in order is
+/// pinned under `hold`, looked at (C5), latched shared and checked, and its
+/// LPID and payload go to `take`, which says whether the walk goes on and
+/// whose error ends it. Latch and pin are released before the next page is
+/// pinned. Answers whether `take` saw every page.
 fn follow<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     chain: ChainRef,
     hold: &Hold<'_, '_, H, P>,
-    mut take: impl FnMut(u64, &[u8]) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
+    mut take: impl FnMut(u64, &[u8]) -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
     let size = usize::try_from(pool.page_size())
         .map_err(|_| pool.raise_own(internal("a page size past usize (S-STORE §2.1)")))?;
     // C4: the context of every error raised under a page's latch.
-    let raise = |e: StoreError| pool.raise(e, Context::from(hold));
+    let context = Context::from(hold);
     let mut x = chain.first;
     for index in 0..overflow::pages(chain.len, size)? {
         let key = lpid::key(pool, x, iter::empty(), || {
             format!("page {index} of a chain")
         })?;
-        let pin = match pool.pin_page(key, hold)? {
-            PinOutcome::Pinned(pin) => pin,
-            PinOutcome::Unmapped => return Err(unmapped(x, index)),
-        };
+        let pin = reach(pool, key, index, hold)?;
         let g = pin.latch_shared()?;
-        if g.is_freed() {
-            // Freed between the pin and the latch: C1's caller without a
-            // registered snapshot.
-            return Err(raise(unmapped(x, index)));
-        }
-        named_overflow(&g, x).map_err(|e| raise(read::damaged(key, e)))?;
         let (next, bytes) =
-            overflow::read(&g, chain.len, index).map_err(|e| raise(read::damaged(key, e)))?;
-        take(x, bytes).map_err(raise)?;
+            part(&g, g.is_freed(), key, chain.len, index).map_err(|e| pool.raise(e, context))?;
+        if !take(x, bytes).map_err(|e| pool.raise(e, context))? {
+            return Ok(false);
+        }
         x = next;
     }
-    Ok(())
+    Ok(true)
 }
 
-/// C2: page `x`'s header says Overflow and `x` (§3.1). A load checked the
-/// id (§3.3); a resident page is checked here.
-fn named_overflow(page: &[u8], x: u64) -> Result<(), StoreError> {
-    let h = page::read_header(page)?;
-    if h.kind != Kind::Overflow || h.id != x {
-        return Err(StoreError::Corrupt(format!(
-            "an overflow chain names it, and its header says {:?} with id {} (S-STORE §3.1, §6.7)",
-            h.kind, h.id
-        )));
+/// Pin page `key`, number `index` of a chain. To a caller that holds the
+/// entry's leaf it is an Overflow page by the page table, or XX001, raised
+/// under the pin, before anything waits for its latch (C5).
+fn reach<'p, H: File, P: Primitives>(
+    pool: &'p Pool<H, P>,
+    key: PageKey,
+    index: u32,
+    hold: &Hold<'_, 'p, H, P>,
+) -> Result<Pin<'p, H, P>, StoreError> {
+    let pin = match pool.pin_page(key, hold)? {
+        PinOutcome::Pinned(pin) => pin,
+        PinOutcome::Unmapped => return Err(unmapped(key, index)),
+    };
+    if !hold.is_nothing() {
+        let found = match pin.seen().kind {
+            Some(Kind::Overflow) => return Ok(pin),
+            Some(kind) => crossed(key, index, kind),
+            None => unmapped(key, index),
+        };
+        return Err(pool.raise(found, Context::from(hold)));
     }
-    Ok(())
+    Ok(pin)
+}
+
+/// What the latched page `key`, number `index` of a chain of `len` bytes,
+/// says once it is checked (C2): its successor and its payload. A load
+/// checked the page's id (§3.3); a resident page is checked here.
+fn part(
+    page: &[u8],
+    freed: bool,
+    key: PageKey,
+    len: u64,
+    index: u32,
+) -> Result<(u64, &[u8]), StoreError> {
+    if freed {
+        // Freed between the pin and the latch.
+        return Err(unmapped(key, index));
+    }
+    let h = page::read_header(page).map_err(|e| read::damaged(key, e))?;
+    if h.kind != Kind::Overflow || PageKey::Lpid(h.id) != key {
+        return Err(crossed(key, index, h.kind));
+    }
+    overflow::read(page, len, index).map_err(|e| read::damaged(key, e))
+}
+
+/// C2, C5: the XX001 of a chain page that is another page.
+fn crossed(key: PageKey, index: u32, kind: Kind) -> StoreError {
+    StoreError::Corrupt(format!(
+        "page {index} of an overflow chain, {key:?}, is a {kind:?} page or another page's image \
+         (S-STORE §3.1, §6.7)"
+    ))
 }
 
 /// C2: the XX001 of a chain page that is not there.
-fn unmapped(x: u64, index: u32) -> StoreError {
+fn unmapped(key: PageKey, index: u32) -> StoreError {
     StoreError::Corrupt(format!(
-        "page {index} of an overflow chain, LPID {x}, is unmapped or freed (S-STORE §5.4, §6.7)"
+        "page {index} of an overflow chain, {key:?}, is unmapped or freed (S-STORE §5.4, §6.7)"
     ))
 }
 
@@ -280,7 +323,7 @@ pub(super) fn data<H: File, P: Primitives>(
         out.try_reserve(bytes.len())
             .map_err(|e| StoreError::OutOfMemory(format!("an overflow chain's data: {e}")))?;
         out.extend_from_slice(bytes);
-        Ok(())
+        Ok(true)
     })?;
     Ok(out)
 }
@@ -292,7 +335,36 @@ pub(super) fn walk<H: File, P: Primitives>(
     chain: ChainRef,
     mut visit: impl FnMut(u64) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    follow(pool, chain, &Hold::nothing(), |x, _| visit(x))
+    follow(pool, chain, &Hold::nothing(), |x, _| {
+        visit(x).map(|()| true)
+    })?;
+    Ok(())
+}
+
+/// Whether `chain` holds exactly `data` (§9.1: for tags 4, 5 and 8 "the
+/// chain is compared, not its LPID"), for an operation that holds only the
+/// leaf whose entry names the chain. The first difference ends it.
+pub(super) fn same<H: File, P: Primitives>(
+    op: &Op<'_, H, P>,
+    chain: ChainRef,
+    data: &[u8],
+) -> Result<bool, StoreError> {
+    if u64::try_from(data.len()).ok() != Some(chain.len) {
+        return Ok(false);
+    }
+    let mut rest = data;
+    follow(
+        op.pool,
+        chain,
+        &Hold::mutated(op.gate()?),
+        |_, bytes| match rest.split_at_checked(bytes.len()) {
+            Some((head, tail)) if head == bytes => {
+                rest = tail;
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+    )
 }
 
 /// Build the chain that holds `data` (S-STORE §6.7 "Building"; B1–B5), front

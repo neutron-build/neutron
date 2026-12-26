@@ -1,12 +1,14 @@
-//! The writer's side of overflow chains (S-STORE §6.7; card A-5-B): the
-//! build inside an insert.
+//! The writer's side of overflow chains (S-STORE §6.7): the build inside an
+//! insert (card A-5-B), the compare of an entry that is there already, and
+//! what it does with a damaged reference while it holds the entry's leaf
+//! (card A-5-E).
 
 mod btree_support;
 mod btree_wb_support;
 mod wb_support;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
 use btree_support::{Cell, FANOUT, Shape, ek};
@@ -164,10 +166,10 @@ fn chain_round_trip() {
     leak_check(&w.1, &[tree.root()]).unwrap();
 }
 
-/// Until card A-5-E compares it, the entry again whose chain is there is
-/// refused before a mutation (XX000), and one that differs in the length,
-/// the tag, the provisional header or the form is XX001 (§9.1). Last, a new
-/// entry whose chain meets a live page under a free LPID is XX001 too.
+/// An entry that is there and differs in the length, the tag, the
+/// provisional header or the form is XX001 before its chain is read (§9.1).
+/// Last, a new entry whose chain meets a live page under a free LPID is XX001
+/// too.
 #[test]
 fn chain_reinsert_is_refused() {
     let d = bytes(9000, 1);
@@ -177,7 +179,6 @@ fn chain_reinsert_is_refused() {
     let (key, own) = (ek(1, 9), owner());
     let bad = Sqlstate::DataCorrupted;
     for (name, key, old, new, class) in [
-        ("the same", &key, &old, old.clone(), Sqlstate::InternalError),
         (
             "the length",
             &key,
@@ -187,7 +188,6 @@ fn chain_reinsert_is_refused() {
         ),
         ("the form", &key, &old, live(&bytes(10, 1)).unwrap(), bad),
         ("the tag", &key, &old, changed, bad),
-        ("mine", &own, &mine, mine.clone(), Sqlstate::InternalError),
         ("the header", &own, &mine, prov(1, 3, &d).unwrap(), bad),
     ] {
         let w = wb(FANOUT).unwrap();
@@ -203,6 +203,276 @@ fn chain_reinsert_is_refused() {
         assert!(!lock(&events).contains(&TreeEvent::FirstMutation), "{name}");
     }
     build_meets_a_live_page().unwrap();
+}
+
+/// §9.1: the identical entry is compared by its chain's bytes, cold, and
+/// changes nothing, under tags 4, 5 and 8; one byte of the last page
+/// different is XX001.
+#[test]
+fn chain_identical_and_different() {
+    let (d, mut other) = (bytes(9000, 1), bytes(9000, 1));
+    other[8999] ^= 1;
+    let moved = |data: &[u8]| entry::encode_value(Tag::LiveKeyChanged, data);
+    for (key, value, different) in [
+        (ek(1, 9), live(&d).unwrap(), live(&other).unwrap()),
+        (ek(1, 9), moved(&d).unwrap(), moved(&other).unwrap()),
+        (
+            owner(),
+            prov(1, 2, &d).unwrap(),
+            prov(1, 2, &other).unwrap(),
+        ),
+    ] {
+        let w = wb(FANOUT).unwrap();
+        let tree = BTree::create(&w.1).unwrap();
+        tree.insert(&key, &value, 0).unwrap();
+        evict_everything(&w.1).unwrap();
+        let before = w.1.lpid_stats().unwrap();
+        assert_eq!(tree.insert(&key, &value, 0).unwrap(), Inserted::Identical);
+        assert_eq!(w.1.lpid_stats().unwrap(), before);
+        assert_eq!(w.1.poison().class(), None);
+        tree.insert(&key, &different, 0).unwrap_err();
+        assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
+        assert_eq!(w.1.lpid_stats().unwrap(), before);
+    }
+}
+
+/// §9.1's "early stop": over a cold chain of five pages, a difference in page
+/// `at` ends the compare there, with `at + 1` chain pages read.
+#[test]
+fn chain_compare_stops_at_a_difference() {
+    let d = bytes(5 * 4056, 1);
+    for at in [0usize, 2, 4] {
+        let w = wb(FANOUT).unwrap();
+        let tree = BTree::create(&w.1).unwrap();
+        let key = ek(1, 9);
+        tree.insert(&key, &live(&d).unwrap(), 0).unwrap();
+        assert_eq!(pages_of(&w.1, tree.root()).unwrap().len(), 6);
+        evict_everything(&w.1).unwrap();
+        let read = Arc::new(AtomicUsize::new(0));
+        let (sum, root) = (Arc::clone(&read), tree.root());
+        w.1.set_hook(Some(Arc::new(move |point, key, _| {
+            if point == HookPoint::LoadPublished && matches!(key, PageKey::Lpid(x) if x != root) {
+                sum.fetch_add(1, Relaxed);
+            }
+        })));
+        let mut other = d.clone();
+        other[at * 4056] ^= 1;
+        let e = tree.insert(&key, &live(&other).unwrap(), 0).unwrap_err();
+        w.1.set_hook(None);
+        assert!(matches!(e, StoreError::Corrupt(_)), "{at}: {e:?}");
+        assert_eq!(read.load(Relaxed), at + 1, "a difference in page {at}");
+        assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
+    }
+}
+
+/// Run `op` on this thread. At its pin number `nth` of LPID `x` another
+/// thread latches that page exclusively and keeps it until `op` has
+/// returned; `nth` 0 is no such thread. `own` is how many pins of `x`, each
+/// with a request for its latch, the descent makes: one request more ends the
+/// test, before it can wait, and one pin more is let go only once the store
+/// is marked (§9.2 item 1).
+fn against_holder(
+    pool: &Arc<Pool<WbFile, StdPrimitives>>,
+    x: u64,
+    nth: usize,
+    own: usize,
+    op: impl FnOnce(),
+) -> Result<(), StoreError> {
+    let me = std::thread::current().id();
+    let (go, start) = mpsc::channel::<()>();
+    let (held, ready) = mpsc::channel::<()>();
+    let (done, ended) = mpsc::channel::<()>();
+    let (go, ready) = (Mutex::new(go), Mutex::new(ready));
+    let (pins, latches) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let early = Arc::new(AtomicBool::new(false));
+    let (unmarked, poison) = (Arc::clone(&early), Arc::clone(pool.poison()));
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(move || -> Result<bool, StoreError> {
+            if start.recv().is_err() {
+                return Ok(false);
+            }
+            let p = pin(pool, PageKey::Lpid(x), &Hold::nothing())?;
+            let g = p.latch_exclusive()?;
+            held.send(()).map_err(|_| invalid("nobody inserts"))?;
+            // Ends when `done` is dropped.
+            let _ = ended.recv();
+            drop(g);
+            Ok(true)
+        });
+        pool.set_hook(Some(Arc::new(move |point, key, _| {
+            if key != PageKey::Lpid(x) || std::thread::current().id() != me {
+                return;
+            }
+            if point == HookPoint::Pinned && pins.fetch_add(1, Relaxed) + 1 == nth {
+                let met = lock(&go).send(()).is_ok() && lock(&ready).recv().is_ok();
+                assert!(met, "the page was not latched");
+            }
+            if point == HookPoint::LatchTaking {
+                let asked = latches.fetch_add(1, Relaxed) + 1;
+                assert!(asked <= own, "it asks for the latch of LPID {x}");
+            }
+            if point == HookPoint::Unpinned && pins.load(Relaxed) > own && poison.class().is_none()
+            {
+                unmarked.store(true, Relaxed);
+            }
+        })));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op));
+        // Drops the hook's senders, so that the holder ends whatever `op` did.
+        pool.set_hook(None);
+        drop(done);
+        let latched = holder.join();
+        if let Err(p) = ran {
+            std::panic::resume_unwind(p);
+        }
+        let latched = latched.map_err(|_| invalid("the holder panicked"))??;
+        assert_eq!(latched, nth > 0, "LPID {x}: the holder");
+        assert!(!early.load(Relaxed), "LPID {x} is let go before the mark");
+        Ok(())
+    })
+}
+
+/// A tree of two leaves, LPIDs 1 and 2 under the root 3, whose first leaf
+/// holds at `ek(1, 9)` a chain of `len` bytes that names LPID `first`; LPID
+/// 4 is another tree's leaf, and 5 is free with its frame resident. The leaf
+/// has room for the largest cell and stays over `U/4` without one, so that an
+/// insert and a delete release the root when they latch the leaf.
+fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
+    let w = wb(FANOUT)?;
+    let mut body = len.to_le_bytes().to_vec();
+    body.extend_from_slice(&first.to_le_bytes());
+    let chain = entry::encode_value(Tag::Chain, &body)?;
+    let cell = |u: u64, value: Vec<u8>| Cell {
+        key: ek(u, 9),
+        value,
+    };
+    let fat = || live(&[0x5A; 600]);
+    let left = Shape::leaf(vec![
+        cell(1, chain),
+        cell(2, fat()?),
+        cell(3, fat()?),
+        cell(4, fat()?),
+        cell(5, fat()?),
+    ]);
+    let right = Shape::leaf(vec![cell(9, live(b"r")?), cell(10, live(b"r")?)]);
+    let root = build(&w.1, &Shape::inner(vec![(left, ek(9, u64::MAX))], right))?;
+    assert_eq!(root, 3);
+    for x in [4, 5] {
+        assert_eq!(btree_wb_support::fresh_page(&w.1)?, x);
+    }
+    btree_wb_support::free_lpid(&w.1, 5, FANOUT)?;
+    Ok(w)
+}
+
+/// Who refuses a damaged reference, by its words: `chain::of_held`, while the
+/// path is held and before a pin; or the walk, by the look at a page of
+/// another kind or freed, or by a pin that finds none.
+const NAMED: &str = "reference names LPID";
+const LOOKED: &str = "page or another page's image";
+const GONE: &str = "is unmapped or freed";
+
+/// What `crossed`'s reference names; the caller's pin of it that the walk
+/// makes, 0 for no other thread; the descent's own pins of it; the refusal.
+const CROSSED: [(u64, usize, usize, &str); 8] = [
+    (3, 2, 1, LOOKED),
+    (2, 1, 0, LOOKED),
+    (4, 1, 0, LOOKED),
+    (5, 0, 0, GONE),
+    (99, 0, 0, GONE),
+    (1, 0, 1, NAMED),
+    (0, 0, 0, NAMED),
+    (u64::MAX, 0, 0, NAMED),
+];
+
+/// `e` is XX001 in the words `by`.
+fn refused(e: &StoreError, by: &str) -> bool {
+    matches!(e, StoreError::Corrupt(why) if why.contains(by))
+}
+
+/// A tree of one leaf, LPID 1, whose entry at `ek(1, 9)` holds `v` in a chain
+/// of the pages 2, 3 and 4, of which the first names the leaf as the next.
+fn turned_to_its_leaf(v: &[u8]) -> Result<Wb, StoreError> {
+    let w = wb(FANOUT)?;
+    let tree = BTree::create(&w.1)?;
+    tree.insert(&ek(1, 9), v, 0)?;
+    assert_eq!(pages_of(&w.1, tree.root())?.len(), 4);
+    btree_wb_support::rewrite(&w.1, 2, |page| {
+        page[page::PAGE_HEADER..][..8].copy_from_slice(&1u64.to_le_bytes());
+        Ok(())
+    })?;
+    Ok(w)
+}
+
+/// §6.7 "Format", §15's CHAIN-KIND-AFTER-LATCH, the compare's half: a
+/// reference that names a tree page is refused under the leaf's latch with no
+/// request for that page's, whoever holds it: XX001, and the store is
+/// poisoned. So it is for the entry's own leaf, whose latch it holds, named
+/// by the entry or by a page of its chain.
+#[test]
+fn chain_compare_waits_for_no_tree_page() {
+    let v = live(&bytes(5000, 1)).unwrap();
+    for (x, nth, own, by) in CROSSED {
+        let w = crossed(5000, x).unwrap();
+        let tree = BTree::at(&w.1, 3);
+        against_holder(&w.1, x, nth, own, || {
+            let e = tree.insert(&ek(1, 9), &v, 0).unwrap_err();
+            assert!(refused(&e, by), "{x}: {e:?}");
+        })
+        .unwrap();
+        assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted), "{x}");
+        assert!(tree.get(&ek(9, 9)).is_err(), "{x}: the store is stopped");
+    }
+    let v = live(&bytes(9000, 1)).unwrap();
+    let w = turned_to_its_leaf(&v).unwrap();
+    against_holder(&w.1, 1, 0, 1, || {
+        let e = BTree::at(&w.1, 1).insert(&ek(1, 9), &v, 0).unwrap_err();
+        assert!(refused(&e, LOOKED), "{e:?}");
+    })
+    .unwrap();
+    assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
+}
+
+/// A chain page freed between the compare's look and its latch, which only a
+/// second reference to it can bring about: XX001, not `Identical`, and the
+/// mark comes before the page is let go (§9.2 item 1).
+#[test]
+fn chain_compare_sees_a_page_freed_after_the_look() {
+    let w = wb(FANOUT).unwrap();
+    let tree = BTree::create(&w.1).unwrap();
+    let v = live(&bytes(5000, 1)).unwrap();
+    tree.insert(&ek(1, 9), &v, 0).unwrap();
+    let pages = pages_of(&w.1, tree.root()).unwrap();
+    let x = pages.into_iter().find(|x| *x != tree.root()).unwrap();
+    let me = std::thread::current().id();
+    let freed = Arc::new(AtomicBool::new(false));
+    let (once, other) = (Arc::clone(&freed), Arc::clone(&w.1));
+    let early = Arc::new(AtomicBool::new(false));
+    let unmarked = Arc::clone(&early);
+    w.1.set_hook(Some(Arc::new(move |point, key, _| {
+        if point == HookPoint::Unpinned
+            && key == PageKey::Lpid(x)
+            && std::thread::current().id() == me
+            && other.poison().class().is_none()
+        {
+            unmarked.store(true, Relaxed);
+        }
+        if point == HookPoint::LatchTaking
+            && key == PageKey::Lpid(x)
+            && std::thread::current().id() == me
+            && !once.swap(true, Relaxed)
+        {
+            let ran = std::thread::scope(|s| {
+                s.spawn(|| btree_wb_support::free_lpid(&other, x, FANOUT))
+                    .join()
+            });
+            assert!(matches!(ran, Ok(Ok(_))), "the page was not freed");
+        }
+    })));
+    let e = tree.insert(&ek(1, 9), &v, 0).unwrap_err();
+    w.1.set_hook(None);
+    assert!(freed.load(Relaxed), "the compare asked for no latch");
+    assert!(!early.load(Relaxed), "the page is let go before the mark");
+    assert!(matches!(e, StoreError::Corrupt(_)), "{e:?}");
+    assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
 }
 
 /// The pages let go, each with the store's mark and the pool's reserved
@@ -628,6 +898,26 @@ fn t_chain_build_shape() {
         img.retain(|x, _| !s.spares.contains(x));
         assert!(img == after, "{name}: image 1");
     }
+    // The identical entry again, in the same unsafe leaf, its chain cold:
+    // compared with `P` released, and nothing changed.
+    let s = shape(200).unwrap();
+    let pool = &s.w.1;
+    let v = prov(1, 2, &bytes(6 * 4056, 3)).unwrap();
+    BTree::at(pool, s.root).insert(&owner(), &v, 0).unwrap();
+    evict_everything(pool).unwrap();
+    for x in 1..=3 {
+        drop(pin(pool, PageKey::Lpid(x), &Hold::nothing()).unwrap());
+    }
+    let (events, bad, loads) = under_flip(&s, |tree| {
+        assert_eq!(tree.insert(&owner(), &v, 0).unwrap(), Inserted::Identical);
+    })
+    .unwrap();
+    assert!(bad.is_empty(), "identical: {bad:?}");
+    assert!(loads > 0, "identical: nothing was read cold");
+    assert!(
+        !events.contains(&TreeEvent::FirstMutation),
+        "identical: {events:?}"
+    );
 }
 
 /// §6.7 "Building": the build keeps the page the cell went to and lets the
