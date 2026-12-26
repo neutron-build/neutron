@@ -177,6 +177,13 @@ pub struct Asked<'a> {
     error: String,
 }
 
+impl Asked<'_> {
+    /// What 17.11 answered: the calls, the rows as `psql` printed them, and the error.
+    pub fn answer(&self) -> (Vec<String>, Vec<String>, String) {
+        (self.calls.clone(), self.rows.clone(), self.error.clone())
+    }
+}
+
 /// `EXECUTE name(1, NULL)`: the name and the values.
 fn execute(line: &str) -> Option<(&str, Vec<Option<i32>>)> {
     let line = line.strip_prefix("EXECUTE ")?.strip_suffix(");")?;

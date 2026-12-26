@@ -9,7 +9,7 @@ pub mod hash_join;
 
 // merge_join, nested_loop: card C-4d
 
-// aggregate: card C-4e
+pub mod aggregate;
 
 // sort: card C-4f
 

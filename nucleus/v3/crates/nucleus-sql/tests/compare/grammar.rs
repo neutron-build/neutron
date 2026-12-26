@@ -1,11 +1,13 @@
 //! What the generator writes. **A card adds its lines here:** a type to [`TYPES`], a form to
 //! [`FORMS`], a statement that must fail to [`WRONG`]. A function, an operator or a cast needs no
-//! line: those of the catalog are written as soon as the engine has their kernels.
+//! line: those of the catalog are written as soon as the engine has their kernels, and an aggregate
+//! in each way of [`Grammar::aggregates`].
 
 use crate::support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use nucleus_exec::aggregates::aggregate;
 use nucleus_exec::functions::{Volatility, function};
 use nucleus_sql::{Catalog, SchemaId};
 
@@ -464,6 +466,59 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         "SELECT a FROM g3 GROUP BY a HAVING count({int4}) > 1",
     ),
     (
+        "HAVING of an int4",
+        &["g3"],
+        "SELECT g3.a, count(*) FROM g3 GROUP BY g3.a HAVING max({int4}) > 0",
+    ),
+    (
+        "HAVING without a group",
+        &["g3"],
+        "SELECT min({text}) FROM g3 WHERE {bool} HAVING bool_or({bool})",
+    ),
+    (
+        "GROUP BY, two keys",
+        &["g3"],
+        "SELECT {text}, max({int4}), {bool} FROM g3 GROUP BY 3, 1",
+    ),
+    (
+        "GROUP BY, a key in an expression",
+        &["g3"],
+        "SELECT (g3.a + 1) * 2, g3.a + 1, min({text}) FROM g3 GROUP BY g3.a + 1",
+    ),
+    (
+        "GROUP BY without an aggregate",
+        &["g3"],
+        "SELECT {text} FROM g3 WHERE {bool} GROUP BY 1",
+    ),
+    (
+        "aggregates of no row",
+        &["g3"],
+        "SELECT count(*), count({text}), sum({int4}), min({text}), bool_and({bool}) FROM g3 WHERE false",
+    ),
+    (
+        "DISTINCT in an aggregate",
+        &["g3"],
+        "SELECT g3.a, count(DISTINCT {text}), sum(DISTINCT g3.b), avg(DISTINCT g3.b), count(*) \
+         FROM g3 GROUP BY g3.a",
+    ),
+    (
+        "an expression over aggregates",
+        &["g3"],
+        "SELECT max({int4}) - min({int4}), CASE WHEN bool_and({bool}) THEN min({text}) ELSE 'x' END \
+         FROM g3 WHERE {bool}",
+    ),
+    (
+        "groups of groups",
+        &["g3"],
+        "SELECT v.n, count(*), max(v.m) FROM (SELECT g3.a, count(*) AS n, max({int4}) AS m FROM g3 \
+         GROUP BY g3.a) v GROUP BY v.n",
+    ),
+    (
+        "FILTER",
+        &["g3"],
+        "SELECT count(*) FILTER (WHERE {bool}), sum({int4}) FROM g3",
+    ),
+    (
         "EXISTS",
         &["g1"],
         "SELECT {int4} FROM g1 WHERE EXISTS (SELECT 1 FROM g2 WHERE g2.a = {int4})",
@@ -488,6 +543,22 @@ pub const FIXED: &[(&str, &str)] = &[
         "SELECT id FROM g1 WHERE a > NULL AND b / 0 > 1",
     ),
     ("a literal of a bigint", "SELECT id FROM g1 OFFSET '1'"),
+    (
+        "GROUP BY of no row",
+        "SELECT a, count(*), max(b) FROM g3 WHERE b IS NULL AND b > 0 GROUP BY a",
+    ),
+    (
+        "a sum and an average of averages",
+        "SELECT sum(v.x) FROM (SELECT avg(a) AS x FROM g1 GROUP BY b) v",
+    ),
+    (
+        "a sum and an average of averages",
+        "SELECT avg(v.x) FROM (SELECT avg(a) AS x FROM g1 GROUP BY b) v",
+    ),
+    (
+        "groups of a long table",
+        "SELECT id, count(*), sum(b), min(s) FROM g3 GROUP BY id OFFSET 0",
+    ),
     ("a long table", "SELECT id FROM g3 WHERE id > 0"),
     (
         "a long table",
@@ -681,7 +752,28 @@ pub struct Grammar {
     swept: BTreeSet<u64>,
     /// What the catalog has and the engine has no kernel for.
     pub without_kernel: BTreeSet<String>,
+    /// The aggregates of one argument or none whose values a statement can come to, each by its
+    /// name and its argument's type: the OID, and the ways in which it is written.
+    pub aggregates: BTreeMap<String, (u32, Vec<String>)>,
 }
+
+/// The ways to write an aggregate of a value; `{A}` is the aggregate and `{V}` the value. None has a
+/// `min` or a `max` alone over a table: 17.11 makes an ORDER BY with LIMIT 1 of that, fenced or
+/// not, and for a constant ends at the first row, before one whose condition would raise.
+const OF_A_VALUE: &[&str] = &[
+    "SELECT {A}({V}), count(*) FROM g3 WHERE {bool}",
+    "SELECT {A}({V}), {int4} FROM g3 GROUP BY 2",
+    "SELECT g3.b, {A}({V}), count(*), {A}({V}) FROM g3 GROUP BY g3.b",
+    "SELECT {A}(DISTINCT {V}), g3.a FROM g3 GROUP BY g3.a",
+];
+
+/// The same for a type of which there are no values but those that an aggregate gives.
+const OF_AN_AGGREGATE: &[&str] = &[
+    "SELECT {A}(v.x) FROM (SELECT {V} AS x FROM g3 GROUP BY g3.a) v",
+    "SELECT v.k, {A}(v.x) FROM (SELECT g3.b AS k, {V} AS x FROM g3 GROUP BY g3.id, g3.b) v \
+     GROUP BY v.k",
+    "SELECT {A}(DISTINCT v.x), count(*) FROM (SELECT {V} AS x FROM g3 WHERE {bool} GROUP BY {int4}) v",
+];
 
 fn type_named(name: &str) -> u32 {
     let row = TYPES.iter().find(|row| row.1 == name);
@@ -775,6 +867,7 @@ impl Grammar {
             }
         }
         grammar.catalog(engine);
+        grammar.every_aggregate(engine);
         for (from, to) in types.iter().flat_map(|a| types.iter().map(|b| (*a, *b))) {
             let name = nucleus_sql::types::format_type(nucleus_sql::PgType::bare(to));
             let of = short(from);
@@ -860,6 +953,50 @@ impl Grammar {
         }
     }
 
+    /// The aggregates of the catalog, run or not.
+    fn every_aggregate(&mut self, engine: &Engine) {
+        let schema = SchemaId(support::PG_CATALOG);
+        let names = catalog_names().into_iter();
+        for name in names.filter_map(|(kind, name)| (kind == "func").then_some(name)) {
+            for row in engine.catalog.functions(schema, name) {
+                let ways: Vec<String> = match (row.aggregate, &row.args[..]) {
+                    (true, []) => OF_A_VALUE[..3]
+                        .iter()
+                        .map(|way| way.replace("{A}({V})", &format!("{name}(*)")))
+                        .collect(),
+                    (true, [arg]) => {
+                        // `count` takes any type.
+                        let any = *arg == 2276;
+                        let of = |ty: &&u32| any || **ty == *arg;
+                        let values = self.types.iter().filter(of);
+                        let values = values.map(|ty| (OF_A_VALUE, format!("{{{}}}", short(*ty))));
+                        // Without a literal of these, there are those of an aggregate.
+                        let made = [(20, "sum({int4})"), (1700, "avg({int4})")];
+                        let made = made
+                            .iter()
+                            .filter(|(ty, _)| of(&ty) && !self.types.contains(ty))
+                            .map(|(_, value)| (OF_AN_AGGREGATE, (*value).to_owned()));
+                        let way = |(ways, value): (&[&str], String)| {
+                            let write =
+                                |way: &&str| way.replace("{A}", name).replace("{V}", &value);
+                            ways.iter().map(write).collect::<Vec<_>>()
+                        };
+                        values.chain(made).flat_map(way).collect()
+                    }
+                    _ => continue,
+                };
+                let of = row.args.first().map_or("*".to_owned(), |ty| {
+                    nucleus_sql::types::format_type(nucleus_sql::PgType::bare(*ty))
+                });
+                if !ways.is_empty() {
+                    let oid = u32::try_from(row.id.0).unwrap();
+                    self.aggregates
+                        .insert(format!("aggregate {name}({of})"), (oid, ways));
+                }
+            }
+        }
+    }
+
     fn of_catalog(&mut self, engine: &Engine, id: u64, rule: Arc<Rule>, tag: String) {
         match u32::try_from(id).ok().and_then(function) {
             // Two calls may give two answers: the card's own tests compare those.
@@ -894,6 +1031,9 @@ impl Grammar {
                 all.insert(tag.to_owned(), LEAST);
             }
         }
+        let there = |(_, (oid, _)): &(&String, &(u32, _))| aggregate(*oid).is_some();
+        let aggregates = self.aggregates.iter().filter(there);
+        all.extend(aggregates.map(|(tag, _)| (tag.clone(), LEAST)));
         for (tag, sql) in CLAUSES {
             let (sql, params) = ((*sql).to_owned(), Vec::new());
             if engine.runs(&Asked { sql, params }) {
@@ -920,6 +1060,7 @@ fn catalog_names() -> BTreeSet<(&'static str, &'static str)> {
     let files = [
         include_str!("../support/pg17_fixture.tsv"),
         include_str!("../support/pg17_families.tsv"),
+        include_str!("../support/pg17_aggregates.tsv"),
     ];
     let line = |line: &'static str| {
         let mut fields = line.split('\t');
@@ -1402,6 +1543,13 @@ impl<'a> Generator<'a> {
         Statement::Raw(self.form(&rule, 3, &scope))
     }
 
+    /// A statement with this aggregate, in one of its ways.
+    fn aggregate(&mut self, tag: &str, world: &World) -> Statement {
+        let grammar = self.grammar;
+        let way = self.rng.pick(&grammar.aggregates[tag].1);
+        self.shape(&(tag, &["g3"], way), world)
+    }
+
     /// One statement, whatever the engine makes of it.
     pub fn statement(&mut self, world: &World) -> Statement {
         let table = self.rng.pick(&world.0).clone();
@@ -1445,6 +1593,11 @@ impl<'a> Generator<'a> {
                 let shape = self.rng.pick(SHAPES);
                 self.shape(shape, world)
             }
+            30..38 => {
+                let tags: Vec<&String> = self.grammar.aggregates.keys().collect();
+                let tag = *self.rng.pick(&tags);
+                self.aggregate(tag, world)
+            }
             _ => Statement::Query(self.query(world, 3, None).0),
         }
     }
@@ -1453,6 +1606,9 @@ impl<'a> Generator<'a> {
     fn with(&mut self, tag: &str, world: &World) -> Statement {
         if let Some(shape) = SHAPES.iter().find(|shape| shape.0 == tag) {
             return self.shape(shape, world);
+        }
+        if self.grammar.aggregates.contains_key(tag) {
+            return self.aggregate(tag, world);
         }
         let grammar = self.grammar;
         let refused = grammar.refused.values().flatten();
@@ -1508,8 +1664,9 @@ impl<'a> Generator<'a> {
     /// shape that the recordings lack.
     pub fn long(&mut self, world: &World, had: &Had) -> Vec<(Statement, Case)> {
         let mut all: Vec<Statement> = Self::fixed(had);
-        for (tag, ..) in SHAPES {
-            if had.wanted.contains_key(*tag) && had.lacks(tag) {
+        let aggregates = self.grammar.aggregates.keys().map(String::as_str);
+        for tag in SHAPES.iter().map(|(tag, ..)| *tag).chain(aggregates) {
+            if had.wanted.contains_key(tag) && had.lacks(tag) {
                 all.extend((0..3).map(|_| self.with(tag, world)));
             }
         }
@@ -1553,6 +1710,8 @@ impl<'a> Generator<'a> {
         }
         all.extend(SHAPES.iter().map(|shape| self.shape(shape, world)));
         all.extend(CLAUSES.iter().map(|(tag, _)| self.with(tag, world)));
+        let aggregates = grammar.aggregates.keys();
+        all.extend(aggregates.map(|tag| self.aggregate(tag, world)));
         all.extend(Self::fixed(had));
         let one = |n: &str| Expr::Literal(Some(n.to_owned()), INT4, Style::Plain);
         let values = |n: &str| {

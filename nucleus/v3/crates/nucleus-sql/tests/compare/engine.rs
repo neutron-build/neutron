@@ -13,7 +13,7 @@ use nucleus_exec::memory::{Account, List};
 use nucleus_exec::vector::{Data, Num};
 use nucleus_exec::{Context, ExecError, Form, Kind, Type, Vector};
 use nucleus_exec_testkit::table::{MemStorage, Table as Stored};
-use nucleus_exec_testkit::values::{Value, context, text, vector};
+use nucleus_exec_testkit::values::{Value, context, numeric_text, text, vector};
 use nucleus_sql::plan::{Plan, Planner, Run};
 use nucleus_sql::{
     BindInput, BoundStatement, CastRow, Catalog, CatalogId, Const, Expr as Bound, FamilyOperator,
@@ -562,7 +562,11 @@ fn shown(column: &Arc<Vector>, row: usize, ty: u32) -> Result<Text, String> {
     }
     // An `unknown` literal is a text.
     let of = Type::of(if ty == 705 { 25 } else { ty });
-    let kits = matches!(of.oid, 16 | 20 | 21 | 23 | 25 | 1043 | 2950).then(|| text(column, row));
+    let kits = match of.oid {
+        16 | 20 | 21 | 23 | 25 | 1043 | 2950 => Some(text(column, row)),
+        1700 => Some(numeric_text(column, row)),
+        _ => None,
+    };
     let Some(output) = of.output().and_then(|output| hooked(output.oid)) else {
         return kits
             .map(Some)

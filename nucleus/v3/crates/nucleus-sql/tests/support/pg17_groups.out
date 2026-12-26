@@ -1,0 +1,381 @@
+Null display is "NULL".
+SET plan_cache_mode = force_generic_plan;
+SET
+SET enable_sort = off;
+SET
+SET enable_presorted_aggregate = off;
+SET
+CREATE TABLE z(id int, a int, b int, s text);
+CREATE TABLE
+INSERT INTO z VALUES (1,1,1,'1'),(2,1,0,'x'),(3,0,1,'3'),(4,NULL,0,'4'),(5,0,0,'y');
+INSERT 0 5
+CREATE FUNCTION e(t text, x int) RETURNS int VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION es(t text, x int) RETURNS int STRICT VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION eb(t text, x bool) RETURNS bool VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+VACUUM ANALYZE z;
+VACUUM
+SELECT count(*), count(a), sum(a), avg(a), min(a), max(a), min(s), max(s) FROM z;
+5|4|2|0.50000000000000000000|0|1|1|y
+SELECT count(*), count(a), sum(a), avg(a), min(a), max(a), bool_and(a > 0), bool_or(a > 0) FROM z WHERE id > 9;
+0|0|NULL|NULL|NULL|NULL|NULL|NULL
+SELECT count(*), count(a), sum(a), avg(a) FROM z WHERE id > 9 GROUP BY b;
+SELECT count(*), sum(a) FROM z WHERE a IS NULL;
+1|NULL
+SELECT 7 FROM z WHERE id > 9 HAVING true;
+7
+SELECT count(*), sum(3), avg(3), max('x') HAVING true;
+1|3|3.0000000000000000|x
+SELECT 7 FROM z GROUP BY a;
+7
+7
+7
+SELECT a, count(*), count(a), sum(b), avg(id), min(s), max(s) FROM z GROUP BY a;
+NULL|1|0|0|4.0000000000000000|4|4
+0|2|2|1|4.0000000000000000|3|y
+1|2|2|1|1.5000000000000000|1|x
+SELECT a, b, count(*), max(id) FROM z GROUP BY a, b;
+0|1|1|3
+1|0|1|2
+NULL|0|1|4
+0|0|1|5
+1|1|1|1
+SELECT s, count(*) FROM z GROUP BY s;
+3|1
+x|1
+y|1
+1|1
+4|1
+SELECT a IS NULL, count(*), bool_and(b = 0), bool_or(b = 1), every(id > 3) FROM z GROUP BY a IS NULL;
+f|4|f|t|f
+t|1|t|f|t
+SELECT a + 1, (a + 1) * 2, count(*) FROM z GROUP BY a + 1;
+NULL|NULL|1
+1|2|2
+2|4|2
+SELECT a + 1, a * 2 FROM z GROUP BY a;
+NULL|NULL
+1|0
+2|2
+SELECT a + b, count(*), a + b + max(id) FROM z GROUP BY 1, a, b;
+NULL|1|NULL
+1|1|3
+0|1|5
+1|1|4
+2|1|3
+SELECT count(*), 5 - a FROM z GROUP BY 2;
+1|NULL
+2|5
+2|4
+SELECT a BETWEEN 0 AND 0, CASE a WHEN 1 THEN 'one' WHEN 0 THEN 'none' END, count(*) FROM z GROUP BY a;
+NULL|NULL|1
+t|none|2
+f|one|2
+SELECT a + 1 BETWEEN 1 AND 1, NOT a + 1 BETWEEN 2 AND 1, count(*) FROM z GROUP BY a + 1;
+NULL|NULL|1
+t|t|2
+f|t|2
+SELECT a BETWEEN 0 AND 0, count(*) FROM z GROUP BY a BETWEEN 0 AND 0;
+NULL|1
+f|2
+t|2
+SELECT count(*) FROM z GROUP BY a, a, a + 0;
+1
+2
+2
+SELECT 'k', count(*) FROM z GROUP BY 1;
+k|5
+SELECT x, n FROM (SELECT 1 + 1 AS x, count(*) AS n FROM z GROUP BY 1 + 1) v WHERE 1 + 1 > 0;
+2|5
+SELECT 1 + 1, x, n FROM (SELECT a AS x, max(id) AS n FROM z GROUP BY a) v;
+2|NULL|4
+2|0|5
+2|1|2
+SELECT x, count(*), sum(n), avg(n), max(n) FROM (SELECT b AS x, count(*) AS n FROM z GROUP BY a, b) v GROUP BY x;
+0|3|3|1.00000000000000000000|1
+1|2|2|1.00000000000000000000|1
+SELECT max(n), min(x) FROM (SELECT max(id) AS n, min(s) AS x FROM z GROUP BY a) v;
+5|1
+SELECT max(1 / b) FROM (SELECT b, min(id) AS x FROM z GROUP BY b) v WHERE x < 2;
+1
+SELECT CASE WHEN max(a) > 0 THEN min(s) ELSE max(s) END, max(id) - min(id), 0 - max(b), max(id + b) FROM z;
+1|4|-1|5
+SELECT a, max(id) - min(id), max(id) - 1 FROM z GROUP BY a HAVING max(id) > 2;
+NULL|0|3
+0|2|4
+SELECT max(id) FROM z GROUP BY a HAVING a = 0;
+5
+SELECT a FROM z GROUP BY a HAVING min(id) = 1 AND max(id) = 2;
+1
+SELECT count(*) FROM z HAVING max(a) = 0;
+SELECT count(*) FROM z GROUP BY b HAVING bool_or(a IS NULL);
+3
+SELECT count(DISTINCT a), sum(DISTINCT a), avg(DISTINCT b), count(DISTINCT s), max(DISTINCT id), count(a), count(DISTINCT a + b) FROM z;
+2|1|0.50000000000000000000|5|5|4|3
+SELECT b, count(DISTINCT a), sum(DISTINCT a), sum(a), count(DISTINCT 7), sum(DISTINCT id / 2) FROM z GROUP BY b;
+0|2|1|1|1|3
+1|2|1|1|1|1
+SELECT bool_and(a > 0), bool_or(a > 0), every(b >= 0), bool_and(a = 9), bool_and(NULL), min(NULL::int) FROM z;
+f|t|t|f|NULL|NULL
+SELECT sum(e('X', a)), sum(e('Y', b)) FROM z;
+psql:pg17_groups.sql:54: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: Y 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: Y 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: Y 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: X <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: Y 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:54: NOTICE:  00000: Y 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2|2
+SELECT max(e('X', a)), e('K', b * 0) FROM z GROUP BY 2 HAVING eb('H', min(e('M', id)) = 1);
+psql:pg17_groups.sql:55: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: M 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: M 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: M 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: X <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: M 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: M 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:55: NOTICE:  00000: H t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|0
+SELECT count(es('X', a)) FROM z GROUP BY es('K', 0), es('L', 1);
+psql:pg17_groups.sql:56: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: K 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:56: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+4
+SELECT sum(e('X', a)), sum(e('X', a)) FROM z;
+psql:pg17_groups.sql:57: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:57: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2|2
+SELECT max(id + 1), e('P', max(id + 1)) FROM z;
+psql:pg17_groups.sql:58: NOTICE:  00000: P 6
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+6|6
+SELECT e('P', max(b)), e('Q', min(b)) FROM z HAVING eb('H', max(b) = 1);
+psql:pg17_groups.sql:59: NOTICE:  00000: H t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:59: NOTICE:  00000: P 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:59: NOTICE:  00000: Q 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|0
+SELECT e('P', max(b)) FROM z HAVING eb('H', max(b) = 0);
+psql:pg17_groups.sql:60: NOTICE:  00000: H f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+SELECT e('P', max(b)) FROM z HAVING eb('H', false);
+psql:pg17_groups.sql:61: NOTICE:  00000: H f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+SELECT max(e('P', a)) + max(e('Q', b)), min(e('R', id)) FROM z;
+psql:pg17_groups.sql:62: NOTICE:  00000: P 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: Q 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: R 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: P 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: Q 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: R 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: P 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: Q 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: R 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: P <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: Q 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: R 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: P 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: Q 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:62: NOTICE:  00000: R 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2|1
+SELECT a, count(*) FROM z GROUP BY a HAVING eb('H', true);
+psql:pg17_groups.sql:63: NOTICE:  00000: H t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:63: NOTICE:  00000: H t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:63: NOTICE:  00000: H t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+NULL|1
+0|2
+1|2
+SELECT a, count(*) FROM z GROUP BY a HAVING eb('H', false);
+psql:pg17_groups.sql:64: NOTICE:  00000: H f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:64: NOTICE:  00000: H f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:64: NOTICE:  00000: H f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+SELECT e('P', max(b)) FROM z HAVING eb('H', true) AND eb('I', NULL) AND eb('J', true);
+psql:pg17_groups.sql:65: NOTICE:  00000: H t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:65: NOTICE:  00000: I <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+SELECT sum(e('X', a)) FROM z LIMIT 0;
+SELECT max(e('X', a)) FROM (SELECT a FROM z LIMIT 2) v;
+psql:pg17_groups.sql:67: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:67: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1
+SELECT sum(10 / b) FROM z;
+psql:pg17_groups.sql:69: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT count(10 / b), a FROM z GROUP BY a;
+psql:pg17_groups.sql:70: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT sum(10 / b) FROM z WHERE b > 0;
+20
+SELECT count(*) FROM z GROUP BY 10 / b;
+psql:pg17_groups.sql:72: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT max(e('X', a)), max(e('Y', 10 / b)) FROM z;
+psql:pg17_groups.sql:73: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:73: NOTICE:  00000: Y 10
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:73: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:73: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT 10 / min(b) FROM z;
+psql:pg17_groups.sql:74: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT 10 / max(a), max(id) FROM z WHERE id < 3 GROUP BY b;
+10|2
+10|1
+SELECT max(id) FROM z HAVING 10 / min(b) > 0;
+psql:pg17_groups.sql:76: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT max(2147483647 + a) FROM z;
+psql:pg17_groups.sql:77: ERROR:  22003: integer out of range
+LOCATION:  int4pl, int.c:827
+SELECT sum(1 / b) FROM (SELECT b FROM z LIMIT 1) v;
+1
+PREPARE g1(int, int, int) AS SELECT sum(e('X', a)) FROM z HAVING 1 / $1 > 0;
+PREPARE
+EXECUTE g1(1, 0, 0);
+psql:pg17_groups.sql:81: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:81: NOTICE:  00000: X 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:81: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:81: NOTICE:  00000: X <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:pg17_groups.sql:81: NOTICE:  00000: X 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2
+EXECUTE g1(2, 0, 0);
+EXECUTE g1(0, 0, 0);
+psql:pg17_groups.sql:83: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+PREPARE g2(int, int, int) AS SELECT $1, count(*), max(id + $2) FROM z GROUP BY 1;
+PREPARE
+EXECUTE g2(5, 1, 0);
+5|5|6
+EXECUTE g2(NULL, NULL, 0);
+NULL|5|NULL
+PREPARE g3(int, int, int) AS SELECT a + $1, count(*) FROM z WHERE id < $2 GROUP BY a + $1 HAVING max(b) = $3;
+PREPARE
+EXECUTE g3(5, 9, 1);
+6|2
+5|2
+EXECUTE g3(5, 9, 0);
+NULL|1
+EXECUTE g3(5, 0, 1);
+EXECUTE g3(NULL, 9, 1);
+NULL|5
+PREPARE g4(int, int, int) AS SELECT count(*) FROM z GROUP BY $1 + 0 HAVING $1 + 0 = $2;
+PREPARE
+EXECUTE g4(1, 1, 0);
+5
+EXECUTE g4(1, 2, 0);

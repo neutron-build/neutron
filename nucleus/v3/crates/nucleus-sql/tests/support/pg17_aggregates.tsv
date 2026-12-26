@@ -1,0 +1,20 @@
+# PG17 catalog rows of min, bool_and, bool_or and every (card C-4e-1), extracted from PostgreSQL 17.11 on 2026-12-25
+# (image docker.io/library/postgres:17@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3; the query is
+# pg17_aggregates.sql beside this file). func: as pg17_fixture.tsv, which stays as it is. TAB-separated.
+func	2051	pg_catalog	min	a	1	anyarray	anyarray	-	false
+func	2131	pg_catalog	min	a	1	bigint	bigint	-	false
+func	2132	pg_catalog	min	a	1	integer	integer	-	false
+func	2133	pg_catalog	min	a	1	smallint	smallint	-	false
+func	2135	pg_catalog	min	a	1	real	real	-	false
+func	2136	pg_catalog	min	a	1	double precision	double precision	-	false
+func	2138	pg_catalog	min	a	1	date	date	-	false
+func	2139	pg_catalog	min	a	1	time without time zone	time without time zone	-	false
+func	2142	pg_catalog	min	a	1	timestamp without time zone	timestamp without time zone	-	false
+func	2143	pg_catalog	min	a	1	timestamp with time zone	timestamp with time zone	-	false
+func	2144	pg_catalog	min	a	1	interval	interval	-	false
+func	2145	pg_catalog	min	a	1	text	text	-	false
+func	2146	pg_catalog	min	a	1	numeric	numeric	-	false
+func	2517	pg_catalog	bool_and	a	1	boolean	boolean	-	false
+func	2518	pg_catalog	bool_or	a	1	boolean	boolean	-	false
+func	2519	pg_catalog	every	a	1	boolean	boolean	-	false
+func	3527	pg_catalog	min	a	1	anyenum	anyenum	-	false

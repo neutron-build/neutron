@@ -8,10 +8,11 @@ use nucleus_exec::memory::List;
 use nucleus_exec::program::Program;
 use nucleus_exec::{Context, ExecError};
 
+use super::aggregate::Grouped;
 use super::{Node, Origin, Plan, Step, aggregate, join, modify, set, sort, unsupported};
 use crate::catalog::RelationKind;
-use crate::lower::{Lowering, lower};
-use crate::statement::BoundValues;
+use crate::lower::{Lowering, lower_over};
+use crate::statement::{BoundValues, Held};
 use crate::{BoundQuery, BoundSelect, BoundStatement, Catalog, Expr, Head, RteKind, SetExpr};
 
 /// What a plan is built with.
@@ -35,6 +36,7 @@ impl Planner<'_> {
             statement,
             read: BTreeMap::new(),
             volatile: false,
+            grouped: Grouped::default(),
         };
         statement.for_each_expr(&mut |expr| {
             if let Head::Column { rte, attno, .. } = expr.head() {
@@ -73,6 +75,8 @@ pub(super) struct Build<'a, 's> {
     /// The columns that the statement names, of each entry.
     pub(super) read: BTreeMap<usize, BTreeSet<u16>>,
     volatile: bool,
+    /// What the rows in hand are the groups of: between the grouping of a SELECT and its end.
+    pub(super) grouped: Grouped<'s>,
 }
 
 impl<'s> Build<'_, 's> {
@@ -90,7 +94,9 @@ impl<'s> Build<'_, 's> {
             functions: self.planner.functions,
             cx: self.planner.cx,
         };
-        let program = lower(input, conditions, outputs)?;
+        let (grouped, table) = (&self.grouped, &self.statement.range_table);
+        let column = |expr: &Expr, held: Held<'_>| grouped.column(table, expr, held);
+        let program = lower_over(input, &column, conditions, outputs)?;
         self.volatile |= program.is_volatile();
         Ok(program)
     }
@@ -177,18 +183,21 @@ impl<'s> Build<'_, 's> {
             built.node.steps.push(step(program))?;
         }
         if select.has_aggregate || !select.group_by.is_empty() || select.having.is_some() {
-            built = aggregate::grouped(self, select, built)?;
+            built = aggregate::grouped(self, select, ordered, built)?;
         }
         if select.distinct || ordered.is_some() {
             // DISTINCT without ORDER BY has no query to name, and no key.
             let query = ordered.or(self.statement.query.as_ref());
             let query = query.ok_or(ExecError::Internal("a SELECT without a query"))?;
-            return sort::sorted(self, query, Some(select), built);
+            let sorted = sort::sorted(self, query, Some(select), built);
+            self.grouped = Grouped::default();
+            return sorted;
         }
         let outputs: Vec<&Expr> = select.select_list.iter().map(|item| &item.expr).collect();
         let program = self.program(&built.layout, &[], &outputs)?;
         built.node.steps.push(Step::Project(Arc::new(program)))?;
         built.layout.clear();
+        self.grouped = Grouped::default();
         Ok(built)
     }
 
