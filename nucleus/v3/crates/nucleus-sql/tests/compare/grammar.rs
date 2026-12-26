@@ -12,8 +12,8 @@ use nucleus_exec::functions::{Volatility, function};
 use nucleus_sql::{Catalog, SchemaId};
 
 use crate::case::{
-    Asked, Body, Case, Expr, From, Join, On, Query, Rule, Statement, Style, Table, Text, conjuncts,
-    quoted,
+    Asked, Body, Case, Expr, From, Groups, Join, On, Query, Rule, Statement, Style, Table, Text,
+    conjuncts, quoted,
 };
 use crate::engine::{Engine, Probe};
 
@@ -473,7 +473,7 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
     (
         "HAVING without a group",
         &["g3"],
-        "SELECT min({text}) FROM g3 WHERE {bool} HAVING bool_or({bool})",
+        "SELECT min({text}), count(*) FROM g3 WHERE {bool} HAVING bool_or({bool})",
     ),
     (
         "GROUP BY, two keys",
@@ -504,7 +504,7 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
     (
         "an expression over aggregates",
         &["g3"],
-        "SELECT max({int4}) - min({int4}), CASE WHEN bool_and({bool}) THEN min({text}) ELSE 'x' END \
+        "SELECT max({int4}) - min({int4}), count(*), CASE WHEN bool_and({bool}) THEN min({text}) ELSE 'x' END \
          FROM g3 WHERE {bool}",
     ),
     (
@@ -554,6 +554,33 @@ pub const FIXED: &[(&str, &str)] = &[
     (
         "a sum and an average of averages",
         "SELECT avg(v.x) FROM (SELECT avg(a) AS x FROM g1 GROUP BY b) v",
+    ),
+    (
+        "groups of a join with an empty side",
+        "SELECT l.a, count(*), count(r.id), sum(r.a), min(r.s) FROM g1 AS l LEFT JOIN g0 AS r \
+         ON l.a = r.a GROUP BY l.a",
+    ),
+    (
+        "groups of a join with an empty side",
+        "SELECT a, count(*), count(DISTINCT l.id), avg(r.b) FROM g0 AS l FULL JOIN g1 AS r \
+         USING (a) GROUP BY a",
+    ),
+    (
+        "groups of a join with an empty side",
+        "SELECT a, count(*) FROM g0 AS l JOIN g1 AS r USING (a) GROUP BY a",
+    ),
+    (
+        "groups of a join with an empty side",
+        "SELECT count(*), sum(a), max(r.s) FROM g1 AS l JOIN g0 AS r USING (a)",
+    ),
+    (
+        "two errors in groups",
+        "SELECT count(DISTINCT b), sum(1 / (id - 1)) FROM g1 GROUP BY 2147483645 + id",
+    ),
+    (
+        "groups of a long join",
+        "SELECT r.a, count(*), count(DISTINCT l.id), sum(l.id), max(r.s) FROM g3 AS l \
+         LEFT JOIN g1 AS r ON l.a = r.a GROUP BY r.a",
     ),
     (
         "groups of a long table",
@@ -608,6 +635,34 @@ pub const CLAUSES: &[(&str, &str)] = &[
     (
         "NATURAL",
         "SELECT x FROM (SELECT 1 AS x) l NATURAL JOIN (SELECT 1 AS x) r",
+    ),
+    (
+        "groups of a join",
+        "SELECT g1.a, count(*) FROM g1 JOIN g2 ON g1.a = g2.a GROUP BY 1",
+    ),
+    (
+        "aggregates of a join",
+        "SELECT count(*) FROM g1 JOIN g2 ON g1.a = g2.a",
+    ),
+    (
+        "HAVING over a join",
+        "SELECT count(*) FROM g1 JOIN g2 ON g1.a = g2.a HAVING max(g1.a) > 0",
+    ),
+    (
+        "a merged column as a key",
+        "SELECT a, count(*) FROM g1 JOIN g2 USING (a) GROUP BY 1",
+    ),
+    (
+        "an aggregate of a merged column",
+        "SELECT max(a) FROM g1 JOIN g2 USING (a)",
+    ),
+    (
+        "USING over joins",
+        "SELECT a FROM g1 JOIN g2 USING (a) JOIN g3 USING (a)",
+    ),
+    (
+        "aggregates over USING over joins",
+        "SELECT a, count(*) FROM g1 JOIN g2 USING (a) JOIN g3 USING (a) GROUP BY a",
     ),
     (
         "a join in a join",
@@ -755,13 +810,18 @@ pub struct Grammar {
     /// The aggregates of one argument or none whose values a statement can come to, each by its
     /// name and its argument's type: the OID, and the ways in which it is written.
     pub aggregates: BTreeMap<String, (u32, Vec<String>)>,
+    /// The calls of those that the engine has, of values with a literal.
+    calls: Vec<Arc<Rule>>,
 }
 
-/// The ways to write an aggregate of a value; `{A}` is the aggregate and `{V}` the value. None has a
-/// `min` or a `max` alone over a table: 17.11 makes an ORDER BY with LIMIT 1 of that, fenced or
-/// not, and for a constant ends at the first row, before one whose condition would raise.
+/// The ways to write an aggregate of a value; `{A}` is the aggregate and `{V}` the value. None has
+/// `min`, `max`, `bool_and`, `bool_or` or `every`, and no other aggregate, over a table alone
+/// **with a WHERE** and without GROUP BY: 17.11 makes an ORDER BY with LIMIT 1 of each of
+/// them, fenced or not, and when the value is the same in all rows it ends at the first that
+/// passes, before one whose condition would raise.
 const OF_A_VALUE: &[&str] = &[
     "SELECT {A}({V}), count(*) FROM g3 WHERE {bool}",
+    "SELECT {A}({V}) FROM g3",
     "SELECT {A}({V}), {int4} FROM g3 GROUP BY 2",
     "SELECT g3.b, {A}({V}), count(*), {A}({V}) FROM g3 GROUP BY g3.b",
     "SELECT {A}(DISTINCT {V}), g3.a FROM g3 GROUP BY g3.a",
@@ -960,7 +1020,7 @@ impl Grammar {
         for name in names.filter_map(|(kind, name)| (kind == "func").then_some(name)) {
             for row in engine.catalog.functions(schema, name) {
                 let ways: Vec<String> = match (row.aggregate, &row.args[..]) {
-                    (true, []) => OF_A_VALUE[..3]
+                    (true, []) => OF_A_VALUE[..4]
                         .iter()
                         .map(|way| way.replace("{A}({V})", &format!("{name}(*)")))
                         .collect(),
@@ -990,8 +1050,26 @@ impl Grammar {
                 });
                 if !ways.is_empty() {
                     let oid = u32::try_from(row.id.0).unwrap();
-                    self.aggregates
-                        .insert(format!("aggregate {name}({of})"), (oid, ways));
+                    let tag = format!("aggregate {name}({of})");
+                    let values = match row.args.first() {
+                        None => vec!["*".to_owned()],
+                        Some(arg) => {
+                            let of = |ty: &&u32| *arg == 2276 || **ty == *arg;
+                            let types = self.types.iter().filter(of);
+                            let ways = |ty: &u32| {
+                                ["", "DISTINCT "].map(|d| format!("{d}{{{}}}", short(*ty)))
+                            };
+                            types.flat_map(ways).collect()
+                        }
+                    };
+                    if aggregate(oid).is_some() {
+                        let call = |of: String| {
+                            let text = format!("{name}({of})");
+                            rule(tag.clone(), row.result, &text, 0, (0, 0))
+                        };
+                        self.calls.extend(values.into_iter().map(call));
+                    }
+                    self.aggregates.insert(tag, (oid, ways));
                 }
             }
         }
@@ -1084,6 +1162,7 @@ fn select(items: Vec<(Expr, Option<String>)>, from: From, filter: Option<Expr>) 
         items,
         from,
         filter,
+        groups: None,
     };
     Statement::Query(Query {
         body,
@@ -1279,6 +1358,7 @@ impl<'a> Generator<'a> {
                 items,
                 from,
                 filter,
+                groups: None,
             }
         };
         let mut query = Query {
@@ -1550,6 +1630,117 @@ impl<'a> Generator<'a> {
         self.shape(&(tag, &["g3"], way), world)
     }
 
+    /// Aggregates of a join, with keys and without: its merged columns more often than others.
+    fn grouped(&mut self, world: &World) -> Statement {
+        let (from, scope) = self.join(world, 1, &mut 0);
+        let merged: Scope = scope
+            .iter()
+            .filter(|(name, _)| !name.contains('.'))
+            .cloned()
+            .collect();
+        let mut items = Vec::new();
+        let keys = [0, 1, 1, 1, 2][self.rng.below(5)];
+        for _ in 0..keys {
+            let key = if !merged.is_empty() && self.rng.percent(60) {
+                let (name, ty) = self.rng.pick(&merged).clone();
+                Expr::Column(name, ty)
+            } else if self.rng.percent(70) {
+                let (name, ty) = self.rng.pick(&scope).clone();
+                Expr::Column(name, ty)
+            } else {
+                let ty = self.any_type();
+                self.expr(ty, 1, &scope)
+            };
+            items.push((key, None));
+        }
+        let grammar = self.grammar;
+        for _ in 0..1 + self.rng.below(3) {
+            let rule = self.rng.pick(&grammar.calls);
+            let mut args = Vec::new();
+            for ty in &rule.args {
+                let of: Vec<_> = merged.iter().filter(|(_, of)| of == ty).collect();
+                args.push(if !of.is_empty() && self.rng.percent(50) {
+                    let (name, ty) = (*self.rng.pick(&of)).clone();
+                    Expr::Column(name, ty)
+                } else {
+                    self.expr(*ty, 1, &scope)
+                });
+            }
+            items.push((Expr::Form(Arc::clone(rule), args), None));
+        }
+        let filter = self.rng.percent(30).then(|| self.expr(BOOL, 2, &scope));
+        let having = self.rng.percent(30).then(|| {
+            let text = *self.rng.pick(&[
+                "(max({int4}) > 0)",
+                "(min({text}) IS NOT NULL)",
+                "bool_or({bool})",
+                "(bool_and({bool}) IS NOT TRUE)",
+            ]);
+            let rule = rule("a condition of a HAVING".to_owned(), BOOL, text, 0, (0, 0));
+            self.form(&rule, 2, &scope)
+        });
+        let groups = Some(Groups { keys, having });
+        let body = Body::Select {
+            distinct: false,
+            items,
+            from,
+            filter,
+            groups,
+        };
+        Statement::Query(Query {
+            body,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        })
+    }
+
+    /// Joins by USING of joins by USING, whose common column is an int4 of one side and an int8 of
+    /// another. Nothing in it can raise.
+    fn chain(&mut self, world: &World) -> Statement {
+        let count = 3 + self.rng.below(2);
+        let mut sides = Vec::new();
+        for n in 0..count {
+            let table = &world.0[*self.rng.pick(&[0, 1, 1, 1, 1, 1, 2, 2, 2, 2])].name;
+            let column = *self.rng.pick(&["a", "b", "id", "a"]);
+            let wide = if self.rng.percent(50) { "::bigint" } else { "" };
+            sides.push(format!(
+                "(SELECT id AS i{n}, {column}{wide} AS k FROM {table}) u{n}"
+            ));
+        }
+        while sides.len() > 1 {
+            let at = self.rng.below(sides.len() - 1);
+            let right = sides.remove(at + 1);
+            let words = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "FULL JOIN"];
+            let word = self.rng.pick(&words);
+            let right = if right.contains(" JOIN ") {
+                format!("({right})")
+            } else {
+                right
+            };
+            sides[at] = format!("{} {word} {right} USING (k)", sides[at]);
+        }
+        let last = count - 1;
+        let (tag, items, end) = match self.rng.below(4) {
+            0 | 1 => ("USING over joins", format!("k, i0, i{last}, u1.k"), ""),
+            2 => (
+                "aggregates over USING over joins",
+                format!("k, count(*), sum(i0), count(DISTINCT i{last}), max(u1.k)"),
+                " GROUP BY k",
+            ),
+            _ => (
+                "aggregates over USING over joins",
+                "count(k), count(DISTINCT k), sum(k), avg(DISTINCT k), min(k), max(i1)".to_owned(),
+                "",
+            ),
+        };
+        let text = format!("SELECT {items} FROM {}{end}", sides[0]);
+        Statement::Raw(Expr::Form(
+            rule(tag.to_owned(), 0, &text, 0, (0, 0)),
+            Vec::new(),
+        ))
+    }
+
     /// One statement, whatever the engine makes of it.
     pub fn statement(&mut self, world: &World) -> Statement {
         let table = self.rng.pick(&world.0).clone();
@@ -1593,6 +1784,8 @@ impl<'a> Generator<'a> {
                 let shape = self.rng.pick(SHAPES);
                 self.shape(shape, world)
             }
+            38..46 => self.grouped(world),
+            46..50 => self.chain(world),
             30..38 => {
                 let tags: Vec<&String> = self.grammar.aggregates.keys().collect();
                 let tag = *self.rng.pick(&tags);
@@ -1616,7 +1809,15 @@ impl<'a> Generator<'a> {
         let rules: Vec<_> = rules.filter(|rule| rule.tag == tag).collect();
         if rules.is_empty() {
             loop {
-                let statement = self.statement(world);
+                let statement = match tag {
+                    "groups of a join"
+                    | "aggregates of a join"
+                    | "HAVING over a join"
+                    | "a merged column as a key"
+                    | "an aggregate of a merged column" => self.grouped(world),
+                    "USING over joins" | "aggregates over USING over joins" => self.chain(world),
+                    _ => self.statement(world),
+                };
                 if statement.case().tags.iter().any(|of| of == tag) {
                     return statement;
                 }

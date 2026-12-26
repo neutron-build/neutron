@@ -290,6 +290,14 @@ pub const INTENDED: &[Line] = &[
                  ends the statement. An answer on one side only is a difference.",
     },
     Line {
+        name: "another error of groups",
+        when: When::Another(" GROUP BY "),
+        reason: "17.11 may sort the rows to group them, and has then evaluated the keys of all rows \
+                 before an argument of the first. Which of two errors ends the statement is its \
+                 plan's. An answer on one side only is a difference, and the order within one row is \
+                 recorded in support/pg17_groups.sql.",
+    },
+    Line {
         name: "the words of a syntax error",
         when: When::Codes("42601", "42601", ""),
         reason: "The SQLSTATE is the same and the message is the parser's own, not bison's.",

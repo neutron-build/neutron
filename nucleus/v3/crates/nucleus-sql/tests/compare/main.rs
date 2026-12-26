@@ -560,6 +560,10 @@ fn a_line_excuses_only_what_it_names() {
         ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, Some(1), true),
         ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, None, false),
         ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, Some(2), false),
+        ("SELECT max(a) FROM g1 GROUP BY b", 0, Some(1), true),
+        ("SELECT max(a) FROM g1 GROUP BY b", 0, None, false),
+        ("SELECT max(a) FROM g1 GROUP BY b", 0, Some(2), false),
+        ("SELECT max(a) FROM g1", 0, Some(1), false),
         ("SELECT 1 FROM g1", 0, Some(1), false),
     ] {
         let case = of(sql, "", false);

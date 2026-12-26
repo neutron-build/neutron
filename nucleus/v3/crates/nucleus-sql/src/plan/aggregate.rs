@@ -77,6 +77,17 @@ pub(super) fn grouped<'s>(
         OrderKey::Expr(expr) => Some(expr),
         OrderKey::SelectItem { .. } => None,
     });
+    // The keys too: one that is an item at the item's place, the others behind.
+    let table = &build.statement.range_table;
+    let before: Vec<&'s Expr> = items.clone().chain(order.clone()).collect();
+    let mut keys: Vec<(usize, &'s Expr)> = Vec::new();
+    for key in select.group_keys() {
+        cx.interrupted()?;
+        let place = before.iter().position(|expr| expr.same_as(key, table));
+        keys.push((place.unwrap_or(before.len()), key));
+    }
+    keys.sort_by_key(|(place, _)| *place);
+    let keys: Vec<&'s Expr> = keys.into_iter().map(|(_, key)| key).collect();
     let mut found: Vec<&'s Expr> = Vec::new();
     for root in items.chain(order).chain(&select.having) {
         cx.interrupted()?;
@@ -90,7 +101,6 @@ pub(super) fn grouped<'s>(
         }
     }
 
-    let keys: Vec<&'s Expr> = select.group_keys().collect();
     let mut outputs = keys.clone();
     let mut grouped = Grouped {
         keys,

@@ -2,7 +2,7 @@
 //! still differ in the same way. All differences go one step together, for a batch costs what a
 //! statement does.
 
-use crate::case::{Body, Case, Expr, From, Join, On, Query, Statement, Style};
+use crate::case::{Body, Case, Expr, From, Groups, Join, On, Query, Statement, Style};
 use crate::engine::{Answer, Engine};
 use crate::grammar::World;
 use crate::postgres::Postgres;
@@ -116,17 +116,34 @@ fn query_steps(query: &Query) -> Vec<Query> {
             items,
             from,
             filter,
+            groups,
         } => {
+            if let Some(groups) = groups {
+                let steps = filter_steps(groups.having.as_ref());
+                for having in steps {
+                    let (keys, mut body) = (groups.keys, query.body.clone());
+                    if let Body::Select { groups, .. } = &mut body {
+                        *groups = Some(Groups { keys, having });
+                    }
+                    step(&|q| q.body = body.clone());
+                }
+            }
             let mut select = |items: &[(Expr, Option<String>)],
                               from: &From,
                               filter: Option<&Expr>,
                               distinct: bool| {
                 let (items, from, filter) = (items.to_vec(), from.clone(), filter.cloned());
+                // Without a key of its own the last item goes first.
+                let groups = groups.clone().map(|groups| Groups {
+                    keys: groups.keys.min(items.len()),
+                    ..groups
+                });
                 let body = Body::Select {
                     distinct,
                     items,
                     from,
                     filter,
+                    groups,
                 };
                 step(&|q| q.body = body.clone());
             };

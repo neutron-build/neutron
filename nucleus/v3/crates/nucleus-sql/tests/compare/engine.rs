@@ -388,6 +388,7 @@ impl Engine {
             items,
             from: From::Nothing,
             filter: None,
+            groups: None,
         };
         let query = Query {
             body,

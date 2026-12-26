@@ -98,7 +98,7 @@ fn run(plan: &Plan, asked: &Asked<'_>, (size, cap, hidden): (usize, usize, usize
 #[test]
 fn grouped_statements() {
     let out = include_str!("support/pg17_groups.out");
-    is_of(out, include_str!("support/pg17_groups.sql"), 69);
+    is_of(out, include_str!("support/pg17_groups.sql"), 121);
     let mut differ = Vec::new();
     for asked in recording(out) {
         let of = format!("{} {}", asked.sql, asked.line);

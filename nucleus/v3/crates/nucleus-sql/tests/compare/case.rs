@@ -178,6 +178,15 @@ impl From {
     }
 }
 
+/// What a SELECT with aggregates has beside them.
+#[derive(Debug, Clone, Default)]
+pub struct Groups {
+    /// GROUP BY so many of its first items; nothing for 0.
+    pub keys: usize,
+    /// HAVING.
+    pub having: Option<Expr>,
+}
+
 /// A SELECT, a VALUES list, or two queries under a set operation.
 #[derive(Debug, Clone)]
 pub enum Body {
@@ -191,6 +200,8 @@ pub enum Body {
         from: From,
         /// WHERE.
         filter: Option<Expr>,
+        /// GROUP BY and HAVING.
+        groups: Option<Groups>,
     },
     /// Rows.
     Values(Vec<Vec<Expr>>),
@@ -344,7 +355,11 @@ impl Printer {
                     match arg {
                         // Of a shape's text.
                         arg if rule.pieces[n].ends_with(" WHERE ") => self.condition(arg),
-                        Expr::Literal(value, _, Style::Bare) if open => self.param(25, value),
+                        Expr::Literal(value, _, Style::Bare)
+                            if open || self.fenced && counted(&rule.pieces[n]) =>
+                        {
+                            self.param(25, value);
+                        }
                         arg => self.expr(arg),
                     }
                     self.push(&rule.pieces[n + 1]);
@@ -472,6 +487,7 @@ impl Printer {
                 items,
                 from,
                 filter,
+                groups,
             } => {
                 self.push(if *distinct {
                     "SELECT DISTINCT "
@@ -490,6 +506,17 @@ impl Printer {
                     self.from(from);
                 }
                 self.filter(filter.as_ref(), from);
+                let Some(groups) = groups else {
+                    return self.ends(query);
+                };
+                let keys: Vec<String> = (1..=groups.keys).map(|key| key.to_string()).collect();
+                if !keys.is_empty() {
+                    self.push(&format!(" GROUP BY {}", keys.join(", ")));
+                }
+                if let Some(having) = &groups.having {
+                    self.push(" HAVING ");
+                    self.condition(having);
+                }
             }
             Body::Values(rows) => {
                 self.push("VALUES ");
@@ -507,6 +534,10 @@ impl Printer {
                 self.push(")");
             }
         }
+        self.ends(query);
+    }
+
+    fn ends(&mut self, query: &Query) {
         for (n, direction) in query.order.iter().enumerate() {
             let word = if n > 0 { "," } else { " ORDER BY" };
             self.push(&format!("{word} {}{direction}", n + 1));
@@ -556,6 +587,11 @@ impl Printer {
             Statement::Raw(text) => self.expr(text),
         }
     }
+}
+
+/// Whether a text ends before the argument of a `count`, which takes any type and gives none.
+fn counted(piece: &str) -> bool {
+    piece.ends_with("count(") || piece.ends_with("count(DISTINCT ")
 }
 
 /// The conditions of a WHERE, one after the other: an AND's, the two of a BETWEEN, and one for
@@ -631,6 +667,7 @@ impl Join {
                     items,
                     from: side.clone(),
                     filter: None,
+                    groups: None,
                 },
                 order: Vec::new(),
                 limit: None,
@@ -670,6 +707,9 @@ impl Query {
             || match &self.body {
                 Body::Select { distinct: true, .. } | Body::Set(..) => false,
                 Body::Select {
+                    groups: Some(_), ..
+                } => false,
+                Body::Select {
                     from: From::Query(query, _),
                     ..
                 } => query.ordered(),
@@ -699,9 +739,36 @@ impl Query {
                 items,
                 from,
                 filter,
+                groups,
             } => {
-                let words = [(*distinct, "DISTINCT"), (filter.is_some(), "WHERE")];
+                let having = groups.as_ref().and_then(|groups| groups.having.as_ref());
+                let grouped = matches!(from, From::Join(_)).then_some(groups.as_ref());
+                let grouped = grouped.flatten().map(|groups| groups.keys);
+                // The merged column of a USING has no table before its name.
+                let merged =
+                    |item: &Expr| matches!(item, Expr::Column(name, _) if !name.contains('.'));
+                let of_merged =
+                    |item: &Expr| matches!(item, Expr::Form(_, args) if args.iter().any(merged));
+                let among = |items: &[(Expr, _)], is: &dyn Fn(&Expr) -> bool| {
+                    items.iter().any(|(item, _)| is(item))
+                };
+                let words = [
+                    (*distinct, "DISTINCT"),
+                    (filter.is_some(), "WHERE"),
+                    (grouped.is_some_and(|keys| keys > 0), "groups of a join"),
+                    (grouped == Some(0), "aggregates of a join"),
+                    (grouped.is_some() && having.is_some(), "HAVING over a join"),
+                    (
+                        grouped.is_some_and(|keys| among(&items[..keys], &merged)),
+                        "a merged column as a key",
+                    ),
+                    (
+                        grouped.is_some_and(|keys| among(&items[keys..], &of_merged)),
+                        "an aggregate of a merged column",
+                    ),
+                ];
                 let words = words.iter().filter(|(on, _)| *on);
+                having.into_iter().for_each(|e| tags_of(e, tags));
                 tags.extend(words.map(|(_, word)| (*word).to_owned()));
                 let exprs = items.iter().map(|(item, _)| item).chain(filter);
                 exprs.for_each(|e| tags_of(e, tags));
