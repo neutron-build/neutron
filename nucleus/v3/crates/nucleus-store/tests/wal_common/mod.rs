@@ -26,6 +26,7 @@ use nucleus_env::{Env, EnvError, File, OpenMode};
 use nucleus_store::StoreError;
 use nucleus_store::crc::crc32c;
 use nucleus_store::wal::append::Appended;
+use nucleus_store::wal::segment::WalDir;
 use nucleus_store::wal::walk::{Walk, WalkStart, walk};
 use nucleus_store::wal::{Body, Op, PREV_NONE, Record, RecordKind, TxnId};
 
@@ -423,7 +424,7 @@ pub fn walk_into<E: Env>(
     start: &WalkStart,
     seen: &mut Vec<Seen>,
 ) -> Result<Walk, StoreError> {
-    walk(env, S, start, &mut |acc| {
+    walk(env, WalDir::PLAIN, S, start, &mut |acc| {
         // The fixture's records hold one `Ddl` each, or no op.
         let ops = match &acc.record.body {
             Body::Commit { ops, .. } | Body::Chunk { ops, .. } => ops

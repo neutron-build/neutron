@@ -57,6 +57,8 @@ pub enum Sqlstate {
     ProgramLimitExceeded,
     /// 55000, object not in prerequisite state (§2.2, §14 step 4a).
     ObjectNotInPrerequisiteState,
+    /// 55006, object in use: a lock of the store's is held (§2.3, §14.1).
+    ObjectInUse,
     /// 22023, invalid parameter value.
     InvalidParameterValue,
 }
@@ -73,6 +75,7 @@ impl Sqlstate {
             Sqlstate::OutOfMemory => "53200",
             Sqlstate::ProgramLimitExceeded => "54000",
             Sqlstate::ObjectNotInPrerequisiteState => "55000",
+            Sqlstate::ObjectInUse => "55006",
             Sqlstate::InvalidParameterValue => "22023",
         }
     }
@@ -111,6 +114,7 @@ impl Sqlstate {
             Sqlstate::OutOfMemory => 5,
             Sqlstate::ProgramLimitExceeded
             | Sqlstate::ObjectNotInPrerequisiteState
+            | Sqlstate::ObjectInUse
             | Sqlstate::InvalidParameterValue => 0,
         }
     }
@@ -141,8 +145,9 @@ impl StoreError {
     /// variant and no wildcard, each from S-STORE's error table or from the
     /// card that added the variant.
     ///
-    /// - [`StoreError::Io`] and every [`StoreError::Env`] but `NoSpace` are
-    ///   58030; `EnvError::NoSpace` is 53100.
+    /// - [`StoreError::Io`] and every [`StoreError::Env`] but `NoSpace` and
+    ///   `Locked` are 58030; `EnvError::NoSpace` is 53100, and
+    ///   `EnvError::Locked` 55006 (§2.3, §14.1).
     /// - [`StoreError::Corrupt`] is XX001 (§3.3: a check of what the device
     ///   returned).
     /// - [`StoreError::ValueTooLarge`] and [`StoreError::KeyTooLarge`] are
@@ -177,6 +182,7 @@ impl StoreError {
                 ENGINE_INVARIANT
             }
             StoreError::Env(nucleus_env::EnvError::NoSpace { .. }) => Sqlstate::DiskFull,
+            StoreError::Env(nucleus_env::EnvError::Locked { .. }) => Sqlstate::ObjectInUse,
             StoreError::Env(_) => Sqlstate::IoError,
             StoreError::OutOfMemory(_) | StoreError::BelowMinimum { .. } => Sqlstate::OutOfMemory,
             StoreError::HeightBound { .. } => Sqlstate::OutOfMemory,

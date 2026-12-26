@@ -245,10 +245,11 @@ impl Env for StdEnv {
         }
         // Refuse an existing target before renaming, so a store bug
         // surfaces as AlreadyExists instead of a silent replace
-        // (E-NAMESPACE). The check-then-act race is excluded by
-        // N11's single owner: the renamer holds the file's exclusive
-        // lock, so no other handle can create the target between the
-        // checks and the rename, for `remove` as well as `rename`.
+        // (E-NAMESPACE). The check-then-act race is excluded by the
+        // caller: nobody else makes or renames a name in this directory
+        // between the check and the rename. In a WAL directory that is
+        // N11's single owner, in the store's own directory whoever holds
+        // the creation lock (S-STORE §2.3).
         match std::fs::symlink_metadata(self.full(to)) {
             Ok(_) => {
                 return Err(EnvError::AlreadyExists {

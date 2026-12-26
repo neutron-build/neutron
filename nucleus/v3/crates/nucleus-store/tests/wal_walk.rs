@@ -27,7 +27,7 @@ use nucleus_store::StoreError;
 use nucleus_store::meta::{Identity, Meta, Ref};
 use nucleus_store::wal::append::{Appender, Resume};
 use nucleus_store::wal::segment::{
-    MIN_WAL_SEG_SIZE, check_seg_size, create_wal, ensure_segment, list_segments,
+    MIN_WAL_SEG_SIZE, WalDir, check_seg_size, create_wal, ensure_segment, list_segments,
     parse_segment_name, recycle_below, segment_first, segment_path,
 };
 use nucleus_store::wal::walk::{Last, StopReason, Walk, WalkEnd, WalkStart, walk};
@@ -1505,15 +1505,27 @@ fn wal_walk_ends() {
         let env = HookEnv::new(MemEnv::new(23));
         put_commit(&env, 0, PREV_NONE, 1, 1, 101, 58, 1);
         env.forget();
-        let err = walk(&env, 211, &start(0, PREV_NONE, 0), &mut |_| Ok(()))
-            .expect_err("a size below the floor");
+        let err = walk(
+            &env,
+            WalDir::PLAIN,
+            211,
+            &start(0, PREV_NONE, 0),
+            &mut |_| Ok(()),
+        )
+        .expect_err("a size below the floor");
         assert!(is_invalid(&err), "{err}");
         assert!(env.log().is_empty(), "the walk made an Env call");
         let mut visits = 0u64;
-        let walk = walk(&env, 212, &start(0, PREV_NONE, 0), &mut |_| {
-            visits += 1;
-            Ok(())
-        })
+        let walk = walk(
+            &env,
+            WalDir::PLAIN,
+            212,
+            &start(0, PREV_NONE, 0),
+            &mut |_| {
+                visits += 1;
+                Ok(())
+            },
+        )
         .expect("212 walks");
         assert_eq!(visits, 1);
         assert_eq!(
@@ -1529,7 +1541,7 @@ fn wal_walk_ends() {
         let records = put_plan(&env, 0, PREV_NONE, &commits(1, 0, &[100; 4]));
         env.forget();
         let mut visits = 0;
-        let err = walk(&env, S, &start(0, PREV_NONE, 0), &mut |_| {
+        let err = walk(&env, WalDir::PLAIN, S, &start(0, PREV_NONE, 0), &mut |_| {
             visits += 1;
             if visits == 3 {
                 Err(StoreError::Corrupt("stopped at the third record".into()))
@@ -1801,11 +1813,17 @@ fn wal_segment_names() {
         "foo",
         "",
     ];
-    assert_eq!(segment_path(0), "wal/0000000000000000.log");
-    assert_eq!(segment_path(0xABC), "wal/0000000000000abc.log");
-    assert_eq!(segment_path(u64::MAX), "wal/ffffffffffffffff.log");
+    assert_eq!(segment_path(WalDir::PLAIN, 0), "wal/0000000000000000.log");
+    assert_eq!(
+        segment_path(WalDir::PLAIN, 0xABC),
+        "wal/0000000000000abc.log"
+    );
+    assert_eq!(
+        segment_path(WalDir::PLAIN, u64::MAX),
+        "wal/ffffffffffffffff.log"
+    );
     for first in [0u64, 1, 0xABC, 4096, u64::MAX] {
-        let path = segment_path(first);
+        let path = segment_path(WalDir::PLAIN, first);
         let base = path.strip_prefix("wal/").expect("the directory");
         assert_eq!(parse_segment_name(base), Some(first), "{base}");
     }
@@ -1849,16 +1867,19 @@ fn wal_segment_names() {
     env.open("wal/0000000000000005.log", OpenMode::CreateNew)
         .expect("a misnamed file");
     zeros(&env, 2048);
-    assert_eq!(list_segments(&env, S).expect("list"), vec![0, 2048, 3072]);
+    assert_eq!(
+        list_segments(&env, WalDir::PLAIN, S).expect("list"),
+        vec![0, 2048, 3072]
+    );
     // Another segment size sees other names as segments.
     assert_eq!(
-        list_segments(&env, 1024).expect("list"),
+        list_segments(&env, WalDir::PLAIN, 1024).expect("list"),
         vec![0, 2048, 3072]
     );
     // A size below the floor is refused before any I/O.
     let hooked = HookEnv::new(MemEnv::new(1));
     assert!(is_invalid(
-        &list_segments(&hooked, 211).expect_err("refused")
+        &list_segments(&hooked, WalDir::PLAIN, 211).expect_err("refused")
     ));
     assert!(hooked.log().is_empty());
     // The same of `create_wal`, `ensure_segment` and `recycle_below`: an
@@ -1868,17 +1889,17 @@ fn wal_segment_names() {
         for bad in [0u64, 211, u64::from(u32::MAX) + 1, u64::MAX] {
             let what = format!("wal_seg_size {bad}");
             assert!(
-                is_invalid(&create_wal(&env, bad).expect_err(&what)),
+                is_invalid(&create_wal(&env, WalDir::PLAIN, bad).expect_err(&what)),
                 "{what}"
             );
             // A file handle is not `Debug`: the refusal is matched, not
             // `expect_err`'d.
-            match ensure_segment(&env, bad, 0) {
+            match ensure_segment(&env, WalDir::PLAIN, bad, 0) {
                 Err(e) => assert!(is_invalid(&e), "{what}"),
                 Ok(_) => panic!("{what}: ensure_segment accepted the size"),
             }
             assert!(
-                is_invalid(&recycle_below(&env, bad, 0, 0).expect_err(&what)),
+                is_invalid(&recycle_below(&env, WalDir::PLAIN, bad, 0, 0).expect_err(&what)),
                 "{what}"
             );
             assert!(
@@ -1892,7 +1913,7 @@ fn wal_segment_names() {
         // it before its first `open`.
         let top = u64::MAX - 1023;
         assert_eq!(segment_first(u64::MAX, S), top);
-        match ensure_segment(&env, S, top) {
+        match ensure_segment(&env, WalDir::PLAIN, S, top) {
             Err(e) => assert!(is_invalid(&e), "a segment that ends past u64::MAX: {e}"),
             Ok(_) => panic!("ensure_segment made usable a segment that ends past u64::MAX"),
         }
@@ -1902,8 +1923,14 @@ fn wal_segment_names() {
             env.log()
         );
         assert!(is_invalid(
-            &walk(&env, S, &start(u64::MAX - 5, PREV_NONE, 0), &mut |_| Ok(()))
-                .expect_err("a start segment that ends past u64::MAX")
+            &walk(
+                &env,
+                WalDir::PLAIN,
+                S,
+                &start(u64::MAX - 5, PREV_NONE, 0),
+                &mut |_| Ok(())
+            )
+            .expect_err("a start segment that ends past u64::MAX")
         ));
         assert!(
             env.log().is_empty(),
@@ -1921,10 +1948,14 @@ fn wal_segment_names() {
             .expect("the highest segment");
         env.forget();
         assert!(is_invalid(
-            &recycle_below(&env, S, u64::MAX, u64::MAX).expect_err("no name above the top")
+            &recycle_below(&env, WalDir::PLAIN, S, u64::MAX, u64::MAX)
+                .expect_err("no name above the top")
         ));
         assert_eq!(env.ops(), vec![("list_dir", "wal".to_string())]);
-        assert_eq!(list_segments(&env, S).expect("list"), vec![0, top]);
+        assert_eq!(
+            list_segments(&env, WalDir::PLAIN, S).expect("list"),
+            vec![0, top]
+        );
     }
 }
 
@@ -1970,6 +2001,7 @@ fn wal_append_tails() {
             let pos = 2048 - room;
             let mut app = Appender::new(
                 &env,
+                WalDir::PLAIN,
                 S,
                 1,
                 Resume {
@@ -2103,6 +2135,7 @@ fn wal_append_tails() {
         assert!(is_invalid(
             &Appender::new(
                 &env,
+                WalDir::PLAIN,
                 S,
                 1,
                 Resume {
@@ -2156,7 +2189,7 @@ fn call_ab(op: &'static str, path: &str, a: u64, b: u64) -> Call {
 /// A hook environment over a MemEnv with the WAL created in it.
 fn fresh_wal(seed: u64) -> HookEnv<MemEnv> {
     let env = HookEnv::new(MemEnv::new(seed));
-    create_wal(&env, S).expect("create_wal");
+    create_wal(&env, WalDir::PLAIN, S).expect("create_wal");
     env
 }
 
@@ -2185,7 +2218,7 @@ fn wal_append_errors() {
     // (a) `sync_data` of segment 0 fails once.
     {
         let env = fresh_wal(43);
-        let mut app = Appender::new(&env, S, 1, CREATING).expect("new");
+        let mut app = Appender::new(&env, WalDir::PLAIN, S, 1, CREATING).expect("new");
         let first = app.append(&rec).expect("the first append");
         env.forget();
         let p0 = seg_name(0);
@@ -2215,7 +2248,7 @@ fn wal_append_errors() {
     // (b) A failing `write_at`.
     {
         let env = fresh_wal(43);
-        let mut app = Appender::new(&env, S, 1, CREATING).expect("new");
+        let mut app = Appender::new(&env, WalDir::PLAIN, S, 1, CREATING).expect("new");
         app.append(&rec).expect("the first append");
         env.forget();
         let p0 = seg_name(0);
@@ -2238,6 +2271,7 @@ fn wal_append_errors() {
         let pos = 1024 - 53;
         let mut app = Appender::new(
             &env,
+            WalDir::PLAIN,
             S,
             1,
             Resume {
@@ -2273,7 +2307,7 @@ fn wal_append_errors() {
     // was: a valid append lands where it would have without it.
     {
         let env = fresh_wal(43);
-        let mut app = Appender::new(&env, S, 1, CREATING).expect("new");
+        let mut app = Appender::new(&env, WalDir::PLAIN, S, 1, CREATING).expect("new");
         env.forget();
         assert!(is_invalid(
             &app.append(&commit(2, 1, 101, &ddl_payload(100, 1)))
@@ -2293,7 +2327,7 @@ fn wal_append_errors() {
         assert!(env.log().is_empty(), "steps 1-4 do no I/O");
         let got = app.append(&rec).expect("a valid append after each");
         let plain = fresh_wal(43);
-        let mut other = Appender::new(&plain, S, 1, CREATING).expect("new");
+        let mut other = Appender::new(&plain, WalDir::PLAIN, S, 1, CREATING).expect("new");
         let want = other.append(&rec).expect("append");
         assert_eq!(
             (got.lsn, got.end, got.crc, got.segment_end),
@@ -2309,6 +2343,7 @@ fn wal_append_errors() {
         assert!(is_invalid(
             &Appender::new(
                 &env,
+                WalDir::PLAIN,
                 S,
                 1,
                 Resume {
@@ -2323,6 +2358,7 @@ fn wal_append_errors() {
         assert!(is_invalid(
             &Appender::new(
                 &env,
+                WalDir::PLAIN,
                 211,
                 1,
                 Resume {
@@ -2345,6 +2381,7 @@ fn wal_append_errors() {
         let pos = u64::MAX - 60;
         let mut app = Appender::new(
             &env,
+            WalDir::PLAIN,
             S,
             1,
             Resume {
@@ -2392,7 +2429,7 @@ fn wal_op_order() {
     // (a) create_wal.
     {
         let env = HookEnv::new(MemEnv::new(47));
-        create_wal(&env, S).expect("create_wal");
+        create_wal(&env, WalDir::PLAIN, S).expect("create_wal");
         let made_usable = |env: &HookEnv<MemEnv>| -> Vec<Call> {
             // The write-class calls, a creating `open` included (the card's
             // Work 11 (a)); a `ReadWrite` open is not one.
@@ -2430,7 +2467,7 @@ fn wal_op_order() {
         // An existing `wal/` is refused as `AlreadyExists`, and nothing
         // else is called: creation is for a new file.
         env.forget();
-        let err = create_wal(&env, S).expect_err("the WAL exists");
+        let err = create_wal(&env, WalDir::PLAIN, S).expect_err("the WAL exists");
         assert!(
             matches!(&err, StoreError::Env(EnvError::AlreadyExists { path }) if path == "wal"),
             "{err}"
@@ -2443,7 +2480,7 @@ fn wal_op_order() {
     // or written) and still made durable before a writer's first write.
     {
         let env = HookEnv::new(MemEnv::new(47));
-        let refused = match ensure_segment(&env, S, 5) {
+        let refused = match ensure_segment(&env, WalDir::PLAIN, S, 5) {
             Err(e) => e,
             Ok(_) => panic!("a first LSN that is not a multiple of the size was accepted"),
         };
@@ -2456,7 +2493,7 @@ fn wal_op_order() {
             .set_len(2 * S)
             .expect("lengthen past the size");
         env.forget();
-        let _ = ensure_segment(&env, S, 1024).expect("make usable");
+        let _ = ensure_segment(&env, WalDir::PLAIN, S, 1024).expect("make usable");
         assert_eq!(
             env.log(),
             vec![
@@ -2474,6 +2511,7 @@ fn wal_op_order() {
         let env = fresh_wal(47);
         let mut app = Appender::new(
             &env,
+            WalDir::PLAIN,
             S,
             1,
             Resume {
@@ -2514,7 +2552,7 @@ fn wal_op_order() {
     {
         let env = fresh_wal(47);
         craft(&env, 3072, 500, &[]);
-        let renamed = recycle_below(&env, S, 4096, 4500).expect("recycle");
+        let renamed = recycle_below(&env, WalDir::PLAIN, S, 4096, 4500).expect("recycle");
         assert_eq!(renamed, vec![(0, 5120), (3072, 6144)]);
         env.forget();
         let p4 = seg_name(4096);
@@ -2523,6 +2561,7 @@ fn wal_op_order() {
         // Into the full one.
         let mut app = Appender::new(
             &env,
+            WalDir::PLAIN,
             S,
             1,
             Resume {
@@ -2558,6 +2597,7 @@ fn wal_op_order() {
         // for this appender, with no `set_len`.
         let mut app = Appender::new(
             &env,
+            WalDir::PLAIN,
             S,
             1,
             Resume {
@@ -2596,6 +2636,7 @@ fn wal_op_order() {
         put_commit(&env, 2048, r2.pair(), 1, 3, 103, 100, 3);
         let mut app = Appender::new(
             &env,
+            WalDir::PLAIN,
             S,
             1,
             Resume {
@@ -2635,7 +2676,7 @@ fn wal_op_order() {
             zeros(&env, seg);
         }
         env.forget();
-        let renamed = recycle_below(&env, S, 4096, 4500).expect("recycle");
+        let renamed = recycle_below(&env, WalDir::PLAIN, S, 4096, 4500).expect("recycle");
         assert_eq!(
             renamed,
             vec![(0, 5120), (1024, 6144), (2048, 7168), (3072, 8192)]
@@ -2669,7 +2710,7 @@ fn wal_op_order() {
         );
         // 4096 is untouched.
         assert_eq!(
-            list_segments(&env, S).expect("list"),
+            list_segments(&env, WalDir::PLAIN, S).expect("list"),
             vec![4096, 5120, 6144, 7168, 8192]
         );
         // With bound 3000, only 0 and 1024 move.
@@ -2678,7 +2719,7 @@ fn wal_op_order() {
             zeros(&env, seg);
         }
         env.forget();
-        let renamed = recycle_below(&env, S, 3000, 4500).expect("recycle");
+        let renamed = recycle_below(&env, WalDir::PLAIN, S, 3000, 4500).expect("recycle");
         assert_eq!(
             (
                 renamed.len(),
@@ -2687,13 +2728,14 @@ fn wal_op_order() {
             (2, vec![0, 1024])
         );
         assert_eq!(
-            list_segments(&env, S).expect("list"),
+            list_segments(&env, WalDir::PLAIN, S).expect("list"),
             vec![2048, 3072, 4096, 5120, 6144]
         );
         // A bound above the append position is Invalid with no Env call.
         env.forget();
         assert!(is_invalid(
-            &recycle_below(&env, S, 4600, 4500).expect_err("a bound above the append position")
+            &recycle_below(&env, WalDir::PLAIN, S, 4600, 4500)
+                .expect_err("a bound above the append position")
         ));
         assert!(env.log().is_empty());
         // Nothing wholly below the bound: the listing alone, no rename, no
@@ -2704,10 +2746,13 @@ fn wal_op_order() {
         }
         env.forget();
         assert_eq!(
-            recycle_below(&env, S, 2048, 4500).expect("nothing to recycle"),
+            recycle_below(&env, WalDir::PLAIN, S, 2048, 4500).expect("nothing to recycle"),
             Vec::<(u64, u64)>::new()
         );
         assert_eq!(env.ops(), vec![("list_dir", "wal".to_string())]);
-        assert_eq!(list_segments(&env, S).expect("list"), vec![3072, 4096]);
+        assert_eq!(
+            list_segments(&env, WalDir::PLAIN, S).expect("list"),
+            vec![3072, 4096]
+        );
     }
 }

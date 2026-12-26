@@ -5,7 +5,8 @@
 //! # Invariants this module owns
 //!
 //! - **Names** (§12.1). A segment is
-//!   `wal/<first-lsn as 16 lowercase hex digits>.log` and covers
+//!   `wal/<first-lsn as 16 lowercase hex digits>.log`, where `wal/` stands
+//!   for the store's own directory [`WalDir`], and covers
 //!   `[first_lsn, first_lsn + wal_seg_size)`. Only a name of exactly that
 //!   shape, whose first LSN is a multiple of `wal_seg_size`, is a segment:
 //!   anything else in `wal/` is never read, renamed or written
@@ -46,12 +47,52 @@
 //! (A-7e measures); the store's poison mark, to which A-7c wires an
 //! `Env` error (§9.2).
 
+use crate::meta::Identity;
 use crate::store::StoreError;
 use crate::wal::record::SEGMENT_END_LEN;
 use nucleus_env::{Env, EnvError, File, OpenMode};
 
-/// The directory the segments live in (§2: "`wal/` segment directory").
-pub const WAL_DIR: &str = "wal";
+/// The directory a store's segments live in, which the spec calls `wal/` (§2):
+/// `wal-` and the page file's `creation_uuid` as 32 lowercase hexadecimal
+/// digits, so that no two creations share one (I-CREATE-WHOLE; mutant
+/// CREATE-TAKES-OVER). It comes from the page file's identity alone, never
+/// from a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalDir(DirName);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirName {
+    Of([u8; 16]),
+    #[cfg(feature = "test-hooks")]
+    Plain,
+}
+
+impl WalDir {
+    /// `wal`, for a test's WAL that belongs to no page file (`test-hooks`
+    /// only).
+    #[cfg(feature = "test-hooks")]
+    pub const PLAIN: WalDir = WalDir(DirName::Plain);
+
+    /// The WAL directory of the file that `identity` describes.
+    pub fn of(identity: &Identity) -> WalDir {
+        WalDir(DirName::Of(identity.creation_uuid))
+    }
+
+    /// The directory's path in the store's `Env`.
+    pub fn path(&self) -> String {
+        match &self.0 {
+            DirName::Of(uuid) => format!("wal-{}", hex_id(uuid)),
+            #[cfg(feature = "test-hooks")]
+            DirName::Plain => "wal".into(),
+        }
+    }
+}
+
+/// A `creation_uuid` as it stands in names (§2): 32 lowercase hexadecimal
+/// digits.
+pub(crate) fn hex_id(uuid: &[u8; 16]) -> String {
+    format!("{:032x}", u128::from_be_bytes(*uuid))
+}
 
 /// The smallest `wal_seg_size` (§12.1): four record headers, so that the
 /// largest record, `wal_seg_size / 4` (§12.2), holds at least a header. No
@@ -94,8 +135,8 @@ pub fn segment_first(lsn: u64, seg_size: u64) -> u64 {
 
 /// The path of the segment whose first LSN is `first_lsn` (§12.1:
 /// "`wal/<first-lsn as 16 lowercase hex digits>.log`").
-pub fn segment_path(first_lsn: u64) -> String {
-    format!("{WAL_DIR}/{first_lsn:016x}{NAME_SUFFIX}")
+pub fn segment_path(dir: WalDir, first_lsn: u64) -> String {
+    format!("{}/{first_lsn:016x}{NAME_SUFFIX}", dir.path())
 }
 
 /// One character of a segment name's hex digits: `[0-9a-f]` (§12.1). Uppercase
@@ -118,10 +159,10 @@ pub fn parse_segment_name(name: &str) -> Option<u64> {
 /// The segments in `wal/`, by first LSN, ascending (§12.1): every name that
 /// parses as a segment's and gives a multiple of `seg_size`. Other names are
 /// not segments: never read, renamed or written.
-pub fn list_segments<E: Env>(env: &E, seg_size: u64) -> Result<Vec<u64>, StoreError> {
+pub fn list_segments<E: Env>(env: &E, dir: WalDir, seg_size: u64) -> Result<Vec<u64>, StoreError> {
     check_seg_size(seg_size)?;
     let mut segments: Vec<u64> = env
-        .list_dir(WAL_DIR)?
+        .list_dir(&dir.path())?
         .iter()
         .filter_map(|name| parse_segment_name(name))
         .filter(|first| first.checked_rem(seg_size) == Some(0))
@@ -139,12 +180,12 @@ pub fn list_segments<E: Env>(env: &E, seg_size: u64) -> Result<Vec<u64>, StoreEr
 /// before any meta does"). An existing `wal/` is
 /// `StoreError::Env(EnvError::AlreadyExists)`: creation is for a new file.
 /// Page 0 before it and image 0 and meta 0 after it are A-7c's.
-pub fn create_wal<E: Env>(env: &E, seg_size: u64) -> Result<(), StoreError> {
+pub fn create_wal<E: Env>(env: &E, dir: WalDir, seg_size: u64) -> Result<(), StoreError> {
     check_seg_size(seg_size)?;
-    env.create_dir(WAL_DIR)?;
+    env.create_dir(&dir.path())?;
     // The directory's entry, so a power cut cannot lose `wal/` itself.
     env.sync_dir("")?;
-    ensure_segment(env, seg_size, 0)?;
+    ensure_segment(env, dir, seg_size, 0)?;
     Ok(())
 }
 
@@ -174,6 +215,7 @@ pub fn create_wal<E: Env>(env: &E, seg_size: u64) -> Result<(), StoreError> {
 /// zero-filling would make a later `sync_data` cheaper is A-7e's to measure.
 pub fn ensure_segment<E: Env>(
     env: &E,
+    dir: WalDir,
     seg_size: u64,
     first_lsn: u64,
 ) -> Result<E::File, StoreError> {
@@ -188,7 +230,7 @@ pub fn ensure_segment<E: Env>(
             "the segment at {first_lsn} ends past u64::MAX (S-STORE §12.1)"
         )));
     }
-    let path = segment_path(first_lsn);
+    let path = segment_path(dir, first_lsn);
     let file = match env.open(&path, OpenMode::ReadWrite) {
         Ok(file) => file,
         Err(EnvError::NotFound { .. }) => env.open(&path, OpenMode::CreateNew)?,
@@ -198,7 +240,7 @@ pub fn ensure_segment<E: Env>(
         file.set_len(seg_size)?;
     }
     file.sync_all()?;
-    env.sync_dir(WAL_DIR)?;
+    env.sync_dir(&dir.path())?;
     Ok(file)
 }
 
@@ -232,15 +274,16 @@ pub fn ensure_segment<E: Env>(
 /// are A-6d's.
 pub fn recycle_below<E: Env>(
     env: &E,
+    dir: WalDir,
     seg_size: u64,
     bound: u64,
     append_pos: u64,
 ) -> Result<Vec<(u64, u64)>, StoreError> {
     check_bound(seg_size, bound, append_pos)?;
-    let mut present = list_segments(env, seg_size)?;
+    let mut present = list_segments(env, dir, seg_size)?;
     let mut done = Vec::new();
     while let Some((source, target)) = next_recycling(&present, seg_size, bound, append_pos)? {
-        rename_segment(env, source, target)?;
+        rename_segment(env, dir, source, target)?;
         present.remove(0);
         present.push(target);
         done.push((source, target));
@@ -258,17 +301,18 @@ pub fn recycle_below<E: Env>(
 /// returned with nothing renamed (§9.2 item 5).
 pub(crate) fn recycle_lowest<E: Env>(
     env: &E,
+    dir: WalDir,
     seg_size: u64,
     bound: u64,
     append_pos: u64,
     look: impl FnOnce() -> Result<(), StoreError>,
 ) -> Result<Option<(u64, u64)>, StoreError> {
     check_bound(seg_size, bound, append_pos)?;
-    let present = list_segments(env, seg_size)?;
+    let present = list_segments(env, dir, seg_size)?;
     let next = next_recycling(&present, seg_size, bound, append_pos)?;
     if let Some((source, target)) = next {
         look()?;
-        rename_segment(env, source, target)?;
+        rename_segment(env, dir, source, target)?;
     }
     Ok(next)
 }
@@ -312,8 +356,13 @@ fn next_recycling(
 }
 
 /// Renames a segment and makes the rename durable (I-WAL-START).
-fn rename_segment<E: Env>(env: &E, source: u64, target: u64) -> Result<(), StoreError> {
-    env.rename(&segment_path(source), &segment_path(target))?;
-    env.sync_dir(WAL_DIR)?;
+fn rename_segment<E: Env>(
+    env: &E,
+    dir: WalDir,
+    source: u64,
+    target: u64,
+) -> Result<(), StoreError> {
+    env.rename(&segment_path(dir, source), &segment_path(dir, target))?;
+    env.sync_dir(&dir.path())?;
     Ok(())
 }

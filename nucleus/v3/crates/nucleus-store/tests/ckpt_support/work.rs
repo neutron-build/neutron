@@ -14,11 +14,12 @@ use nucleus_store::StoreError;
 use nucleus_store::btree::BTree;
 use nucleus_store::buf::{Hold, PageKey, Pool};
 use nucleus_store::ckpt::{
-    Checkpointer, CkptPoint, CommitSide, CreateOptions, WalCut, create_for_tests,
+    CREATING_BOOT, Checkpointer, CkptPoint, CommitSide, CreateOptions, WalCut, create_for_tests,
 };
 use nucleus_store::entry::{Tag, encode_value, entry_key};
 use nucleus_store::sync::{Primitives, StdPrimitives};
 use nucleus_store::wal::append::{Appended, Resume};
+use nucleus_store::wal::segment::WalDir;
 use nucleus_store::wal::store::{StoreWal, WalOptions};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, PREV_NONE, Record, TxnId};
@@ -36,8 +37,8 @@ pub const SEG: u32 = 1024;
 pub const FANOUT: u64 = 4;
 /// How many commits an entry lives.
 const LIFE: u64 = 16;
-/// The boot id of the session that runs after the creation.
-pub const BOOT: u32 = 3;
+/// The boot id of the session that creates the store and goes on with it.
+pub const BOOT: u32 = CREATING_BOOT;
 /// The frames of a one-caller pool at its minimum.
 pub const FRAMES: u32 = 34;
 
@@ -48,7 +49,6 @@ pub const W_BUF: u64 = 4096;
 pub const OPTIONS: CreateOptions = CreateOptions {
     page_size: PS,
     wal_seg_size: SEG,
-    creation_uuid: [9; 16],
     frames: FRAMES,
     callers: 1,
 };
@@ -129,8 +129,9 @@ where
     E: Env + Clone + Send + Sync + 'static,
     E::File: Send + Sync,
 {
-    fn new(env: &E, pool: &Arc<Pool<E::File, P>>) -> Result<Self, StoreError> {
+    fn new(env: &E, pool: &Arc<Pool<E::File, P>>, dir: WalDir) -> Result<Self, StoreError> {
         let opts = WalOptions {
+            dir,
             seg_size: u64::from(SEG),
             boot: BOOT,
             at: Resume {
@@ -258,7 +259,7 @@ where
         say(Note::Created(made.meta.clone()));
         let work = Arc::new(Work {
             pool: Arc::clone(&made.pool),
-            side: Arc::new(Side::new(env, &made.pool)?),
+            side: Arc::new(Side::new(env, &made.pool, WalDir::of(&made.meta.identity))?),
             root: made.meta.dir_root,
             say,
         });
@@ -459,7 +460,8 @@ where
                     return Err(e);
                 }
             };
-            assert_eq!(k, i);
+            // The creation's own checkpoint wrote meta 1.
+            assert_eq!(k, i + 1);
             (work.say)(Note::Returned(k));
             if let Some(e) = lock(&failed).take() {
                 return Err(e);

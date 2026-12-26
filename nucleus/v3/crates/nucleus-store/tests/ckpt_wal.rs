@@ -30,6 +30,7 @@ use nucleus_store::ckpt::{CkptPoint, CommitSide, WalCut};
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
 use nucleus_store::wal::append::{Appended, Resume};
+use nucleus_store::wal::segment::WalDir;
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, PREV_NONE, Record, RecordKind, TxnId};
 use wal_common::{S, collect, start, wal_dir};
@@ -133,7 +134,8 @@ fn flip_against_a_model() {
             prev_crc: PREV_NONE.1,
             durable_end: 0,
         };
-        let w: Writer<_, StdPrimitives> = Writer::new(&env, S, BOOT, at, 0, 1 << 20).unwrap();
+        let w: Writer<_, StdPrimitives> =
+            Writer::new(&env, WalDir::PLAIN, S, BOOT, at, 0, 1 << 20).unwrap();
         let mut stream: Vec<Rec> = Vec::new();
         let mut end = (0, PREV_NONE);
         let (mut ts, mut frontier, mut txn) = (0, 0, 0);
@@ -315,7 +317,7 @@ fn ends_the_turn(first: &Did, op: &Did) -> bool {
         Did::Create(..) => matches!(first, Did::Quiet(_)),
         Did::SetLen(..) | Did::SyncAll(..) => making,
         Did::SyncDir(d, _) => {
-            d == "wal" && (making || matches!(first, Did::SyncAll(..) | Did::Rename(..)))
+            d.starts_with("wal-") && (making || matches!(first, Did::SyncAll(..) | Did::Rename(..)))
         }
         _ => false,
     }
@@ -556,7 +558,8 @@ fn fill(work: &Work<LogEnv>, n: u64) {
 }
 
 fn renames(ops: &[Did]) -> usize {
-    ops.iter().filter(|o| matches!(o, Did::Rename(..))).count()
+    let segment = |o: &&Did| matches!(o, Did::Rename(_, to) if to.starts_with("wal-"));
+    ops.iter().filter(segment).count()
 }
 
 /// `t_gated_xx001_poisons`' turn variant, its first half: while a making has
@@ -590,7 +593,11 @@ fn a_rename_waits_for_a_making() {
     // §12.1: a target lies above the append position's segment.
     for op in env.ops() {
         if let Did::Rename(_, to) = op {
-            let at = to.trim_start_matches("wal/").trim_end_matches(".log");
+            // The page file gets its name by a rename too.
+            let Some((_, at)) = to.split_once('/') else {
+                continue;
+            };
+            let at = at.trim_end_matches(".log");
             let at = u64::from_str_radix(at, 16).unwrap();
             assert!(at > *lock(&end), "{to} is not above {}", lock(&end));
         }

@@ -78,7 +78,7 @@ fn one_at_a_time() {
     }
 }
 
-/// A store after two checkpoints, with commits for a third: images 1 and 2 are
+/// A store after two checkpoints, with commits for a third: images 2 and 3 are
 /// the last two, and slots are pending.
 fn after_two(fail: Option<usize>) -> (LogEnv, Arc<Work<LogEnv>>, Ckpt<LogEnv>) {
     let env = LogEnv::new(fail);
@@ -89,7 +89,7 @@ fn after_two(fail: Option<usize>) -> (LogEnv, Arc<Work<LogEnv>>, Ckpt<LogEnv>) {
             work.apply().unwrap();
         }
         if k < 2 {
-            assert_eq!(ckpt.checkpoint().unwrap(), k + 1);
+            assert_eq!(ckpt.checkpoint().unwrap(), k + 2);
         }
     }
     (env, work, ckpt)
@@ -151,7 +151,7 @@ fn a_failed_checkpoint_is_the_last() {
             lock(&to).push(disk.calls());
         }
     })));
-    assert_eq!(ckpt.checkpoint().unwrap(), 3);
+    assert_eq!(ckpt.checkpoint().unwrap(), 4);
     let span = lock(&span).clone();
     let mut failed = Vec::new();
     for n in span[0]..span[1] {

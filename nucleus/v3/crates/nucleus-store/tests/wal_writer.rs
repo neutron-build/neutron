@@ -13,7 +13,7 @@ use std::sync::Arc;
 use nucleus_env::MemEnv;
 use nucleus_store::store::StoreError;
 use nucleus_store::wal::append::{Appended, Resume};
-use nucleus_store::wal::segment::create_wal;
+use nucleus_store::wal::segment::{WalDir, create_wal};
 use nucleus_store::wal::walk::WalkEnd;
 use nucleus_store::wal::writer::{CommitMode, OpenChunk, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
@@ -31,13 +31,13 @@ const FRESH: Resume = Resume {
 
 fn env() -> Arc<Hook> {
     let env = HookEnv::new(MemEnv::new(43));
-    create_wal(&env, S).expect("create_wal");
+    create_wal(&env, WalDir::PLAIN, S).expect("create_wal");
     env.forget();
     Arc::new(env)
 }
 
 fn writer(env: &Arc<Hook>, at: Resume, w_buf: u64) -> W {
-    Arc::new(Writer::new(Arc::clone(env), S, 1, at, 100, w_buf).expect("new"))
+    Arc::new(Writer::new(Arc::clone(env), WalDir::PLAIN, S, 1, at, 100, w_buf).expect("new"))
 }
 
 /// Appends the `n`-th commit, `len` bytes long, at ts `100 + n`.
@@ -285,6 +285,7 @@ fn wal_buffer_bound() {
     let least = S / 4 + 53;
     assert!(is_invalid(Writer::<_>::new(
         Arc::clone(&e),
+        WalDir::PLAIN,
         S,
         1,
         FRESH,

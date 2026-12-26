@@ -1,7 +1,9 @@
 //! What a log says about a cut, and what a crash there must leave (S-STORE §13,
 //! §2.2, §4.4, §9.1).
 
-use nucleus_store::ckpt::CkptPoint;
+use std::collections::BTreeMap;
+
+use nucleus_store::ckpt::{CkptPoint, PAGE_FILE};
 use nucleus_store::meta::Meta;
 
 use super::disk::{Crash, Files, Keep, Note, Op};
@@ -13,7 +15,7 @@ use super::work::{BOOT, FANOUT, puts, replay};
 #[derive(Debug, Clone, Default)]
 pub struct Known {
     /// Every meta written so far, or being written.
-    pub metas: Vec<Meta>,
+    pub metas: BTreeMap<u64, Meta>,
     /// The newest meta an open must find, if the store exists.
     pub sure: Option<u64>,
     /// Whether a byte of the meta after it was written.
@@ -37,14 +39,16 @@ impl Known {
         match op {
             Op::Write(1, off, _) if is_meta_place(*off) => self.begun = true,
             Op::Note(Note::Created(m)) => {
-                self.metas.push(m.clone());
-                self.sure = Some(0);
+                self.metas.insert(m.ckpt_id, m.clone());
+                self.sure = Some(m.ckpt_id);
                 self.begun = false;
             }
             Op::Note(Note::Point(at, m)) => {
                 self.at = Some(*at);
                 match at {
-                    CkptPoint::ImageSynced => self.metas.push(m.clone()),
+                    CkptPoint::ImageSynced => {
+                        self.metas.insert(m.ckpt_id, m.clone());
+                    }
                     CkptPoint::MetaSynced => {
                         self.sure = Some(m.ckpt_id);
                         self.begun = false;
@@ -62,15 +66,17 @@ impl Known {
     /// Open `files` and hold it to what is known. `whole` asks for the image
     /// before the opened one too, which no step may touch (§4.4).
     pub fn check(&self, files: &Files, oracle: &[Tree]) -> Result<(), String> {
-        let (meta, _) = match (judge::select(files), self.sure) {
+        let (meta, previous) = match (judge::select(files), self.sure) {
             (Ok(open), _) => open,
-            (Err(_), None) => return Ok(()),
+            // I-CREATE-WHOLE: a page file that has its name opens.
+            (Err(_), None) if !files.contains_key(PAGE_FILE) => return Ok(()),
+            (Err(e), None) => return Err(format!("no open under the name: {e}")),
             (Err(e), Some(k)) => return Err(format!("no open, where meta {k} is durable: {e}")),
         };
         let k = meta.ckpt_id;
         let ok = match self.sure {
             Some(sure) => k == sure || (self.begun && k == sure + 1),
-            None => self.begun && k == 0,
+            None => self.begun && k <= 1,
         };
         if !ok {
             return Err(format!(
@@ -78,7 +84,7 @@ impl Known {
                 self.sure, self.begun
             ));
         }
-        if self.sure.is_some() && self.metas.get(k as usize) != Some(&meta) {
+        if self.sure.is_some() && self.metas.get(&k) != Some(&meta) {
             return Err(format!("meta {k} is not the one written: {meta:?}"));
         }
         if self.sure == Some(k) && !self.begun {
@@ -90,7 +96,9 @@ impl Known {
         self.recovers(files, &meta, oracle)?;
         // One generation behind: the image and the WAL of the meta before the
         // opened one are whole as well.
-        if let Some(before) = k.checked_sub(1).and_then(|b| self.metas.get(b as usize)) {
+        // The creation's meta 0 is in no note.
+        let known = k.checked_sub(1).and_then(|b| self.metas.get(&b));
+        if let Some(before) = known.or(previous.as_ref()) {
             self.recovers(files, before, oracle)
                 .map_err(|e| format!("the generation before: {e}"))?;
         }

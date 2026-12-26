@@ -32,7 +32,7 @@ use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
 use nucleus_store::store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex, Poisoned, Primitives, StdPrimitives as Std, WaitEnd};
 use nucleus_store::wal::append::{Appended, Resume};
-use nucleus_store::wal::segment::create_wal;
+use nucleus_store::wal::segment::{WalDir, create_wal};
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use wal_common::*;
@@ -207,7 +207,7 @@ impl Flagged {
     /// With `wal/` and its first segment.
     fn new(seed: u64) -> Arc<Self> {
         let inner = MemEnv::new(seed);
-        create_wal(&inner, S).expect("create_wal");
+        create_wal(&inner, WalDir::PLAIN, S).expect("create_wal");
         Arc::new(Self {
             inner,
             during: During::default(),
@@ -424,9 +424,9 @@ const FRESH: Resume = Resume {
 #[test]
 fn t_append_section_leaf() {
     let env = Arc::new(HookEnv::new(MemEnv::new(43)));
-    create_wal(&*env, S).expect("create_wal");
+    create_wal(&*env, WalDir::PLAIN, S).expect("create_wal");
     let w: Writer<_, Tracked> =
-        Writer::new(Arc::clone(&env), S, 1, FRESH, 0, u64::MAX).expect("new");
+        Writer::new(Arc::clone(&env), WalDir::PLAIN, S, 1, FRESH, 0, u64::MAX).expect("new");
     env.forget();
     // (kind, hopped) of every append.
     let mut met = BTreeSet::new();
@@ -497,7 +497,7 @@ fn entered<T>(what: &str, entries: usize, f: impl FnOnce() -> T) -> T {
 type W = Writer<Arc<Flagged>, Tracked>;
 
 fn writer(env: &Arc<Flagged>, w_buf: u64) -> Arc<W> {
-    Arc::new(Writer::new(Arc::clone(env), S, 1, FRESH, 0, w_buf).expect("new"))
+    Arc::new(Writer::new(Arc::clone(env), WalDir::PLAIN, S, 1, FRESH, 0, w_buf).expect("new"))
 }
 
 /// Appends the `n`-th commit, `len` bytes long.
@@ -611,7 +611,8 @@ fn every_entry_is_a_leaf() {
         append_pos: u64::MAX - (S - 1),
         ..FRESH
     };
-    let full: W = Writer::new(Flagged::new(47), S, 1, last, 0, u64::MAX).expect("new");
+    let full: W =
+        Writer::new(Flagged::new(47), WalDir::PLAIN, S, 1, last, 0, u64::MAX).expect("new");
     entered("a place past u64::MAX", 1, || refused(put(&full, 1, 100)));
     // They reserved nothing.
     assert_eq!(full.position().unwrap(), last.append_pos);

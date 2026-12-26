@@ -15,7 +15,7 @@ use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
 use nucleus_store::store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex};
 use nucleus_store::wal::append::Resume;
-use nucleus_store::wal::segment::ensure_segment;
+use nucleus_store::wal::segment::{WalDir, ensure_segment};
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, start};
@@ -279,7 +279,7 @@ fn writer<H: Harness>(env: RaceEnv<H>, pos: u64, w_buf: u64) -> Result<Arc<W<H>>
         prev_crc: 0,
         durable_end: pos,
     };
-    Writer::new(Arc::new(env), S, 1, at, 0, w_buf)
+    Writer::new(Arc::new(env), WalDir::PLAIN, S, 1, at, 0, w_buf)
         .map(Arc::new)
         .map_err(text)
 }
@@ -497,13 +497,14 @@ fn sync_beside_making<H: Harness>() -> Result<(), String> {
         prev_crc: 0,
         durable_end: 0,
     };
-    let old: W<H> = Writer::new(Arc::clone(&env), S, 1, at, 0, 4096).map_err(text)?;
+    let old: W<H> =
+        Writer::new(Arc::clone(&env), WalDir::PLAIN, S, 1, at, 0, 4096).map_err(text)?;
     let p = ddl_payload(200, 1);
     let r = old.append_commit(&commit(1, 1, 1, &p), || Ok(1));
     let (a, _) = r.map_err(text)?;
     old.commit(a.end, Off).map_err(text)?;
     (at.append_pos, at.prev_lsn, at.prev_crc) = (a.end, a.lsn, a.crc);
-    let w: W<H> = Writer::new(env, S, 2, at, 1, 4096).map_err(text)?;
+    let w: W<H> = Writer::new(env, WalDir::PLAIN, S, 2, at, 1, 4096).map_err(text)?;
     let w = Arc::new(w);
     let p = ddl_payload(100, 2);
     w.append_commit(&commit(2, 2, 1, &p), || Ok(2))
@@ -546,7 +547,7 @@ fn sync_beside_rename<H: Harness>(op: &'static str) -> Result<(), String> {
     env.quiet = true;
     // Before the rename `wal/` is synced twice: for segment 0 and for S.
     env.fail = Some((op, if op == "sync_dir" { 2 } else { 0 }));
-    ensure_segment(&env, S, 0).map_err(text)?;
+    ensure_segment(&env, WalDir::PLAIN, S, 0).map_err(text)?;
     let durable = Arc::clone(&env.durable);
     let w = writer(env, S, 4096)?;
     let put = |w: &W<H>, n| {

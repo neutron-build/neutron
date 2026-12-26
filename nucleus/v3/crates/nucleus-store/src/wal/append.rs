@@ -41,6 +41,7 @@ use std::fmt;
 
 use crate::store::StoreError;
 use crate::wal::Record;
+use crate::wal::segment::WalDir;
 use crate::wal::writer::{CommitMode, Writer};
 use nucleus_env::Env;
 
@@ -117,9 +118,15 @@ where
     /// `Invalid` for what [`Writer::new`] refuses: a `seg_size` that is no
     /// `wal_seg_size` (§12.1), a `durable_end` above the append position, and
     /// an append position that leaves a tail shorter than 53 bytes (§12.2).
-    pub fn new(env: &'e E, seg_size: u64, boot: u32, at: Resume) -> Result<Self, StoreError> {
+    pub fn new(
+        env: &'e E,
+        dir: WalDir,
+        seg_size: u64,
+        boot: u32,
+        at: Resume,
+    ) -> Result<Self, StoreError> {
         Ok(Self {
-            writer: Writer::new(env, seg_size, boot, at, 0, u64::MAX)?,
+            writer: Writer::new(env, dir, seg_size, boot, at, 0, u64::MAX)?,
             pos: at.append_pos,
             head: (at.prev_lsn, at.prev_crc),
             durable: at.durable_end,
@@ -186,6 +193,8 @@ mod tests {
     use crate::wal::{Body, TxnId};
     use nucleus_env::{EnvError, MemEnv};
 
+    const DIR: WalDir = WalDir::PLAIN;
+
     /// A record of `boot`'s transaction `n`.
     fn record(boot: u32, n: u64, body: Body<'_>) -> Record<'_> {
         Record {
@@ -231,7 +240,7 @@ mod tests {
             record(boot, 1, Body::Commit { commit_ts: 1, ops })
         };
 
-        let mut app = Appender::new(&env, 1024, 1, at).expect("new");
+        let mut app = Appender::new(&env, DIR, 1024, 1, at).expect("new");
         assert_eq!(reads(&app), resumed);
         // A refusal: a well-formed `SegmentEnd`, which only a hop places.
         let hop = record(1, 0, Body::SegmentEnd);
@@ -246,7 +255,7 @@ mod tests {
         assert_eq!(reads(&app), resumed);
 
         // A sync that fails.
-        let mut app = Appender::new(&env, 1024, 1, at).expect("new");
+        let mut app = Appender::new(&env, DIR, 1024, 1, at).expect("new");
         env_error(app.sync());
         assert_eq!(reads(&app), resumed);
     }

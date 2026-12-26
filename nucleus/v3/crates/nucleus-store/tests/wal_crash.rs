@@ -40,7 +40,7 @@ use nucleus_env::sim::{Sim, SimEnv};
 use nucleus_env::{Env, EnvError, MemEnv};
 use nucleus_store::crc::crc32c;
 use nucleus_store::wal::append::{Appended, Appender, Resume};
-use nucleus_store::wal::segment::{create_wal, recycle_below};
+use nucleus_store::wal::segment::{WalDir, create_wal, recycle_below};
 use nucleus_store::wal::walk::{StopReason, Walk, WalkEnd, WalkStart};
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{PREV_NONE, RecordKind};
@@ -184,7 +184,9 @@ fn dry_yields(seed: u64, mode: &Mode, setup: &mut dyn FnMut(&mut Sim), life: Lif
 
 /// A life that creates the WAL (the setup of every round but `t_wal_start`'s).
 fn create_life(sim: &mut Sim) {
-    let out = sim.run_life(1, None, |env, _t| create_wal(env, S).map_err(to_env_error));
+    let out = sim.run_life(1, None, |env, _t| {
+        create_wal(env, WalDir::PLAIN, S).map_err(to_env_error)
+    });
     assert_clean(&out);
 }
 
@@ -200,7 +202,7 @@ fn append_records(
     sync_after: &[usize],
     progress: &Arc<Mutex<Progress>>,
 ) -> Result<(), EnvError> {
-    let mut app = Appender::new(env, S, boot, resume).map_err(to_env_error)?;
+    let mut app = Appender::new(env, WalDir::PLAIN, S, boot, resume).map_err(to_env_error)?;
     for (i, p) in plan.iter().enumerate() {
         let ddl = ddl_payload(p.len, i as u64);
         let record = commit(p.boot, p.n, p.commit_ts, &ddl);
@@ -537,8 +539,8 @@ fn batches_life(
     progress: &Arc<Mutex<Progress>>,
 ) -> Result<(), EnvError> {
     let env = Arc::new(HookEnv::new(env.clone()));
-    let w: Writer<_> =
-        Writer::new(Arc::clone(&env), S, 1, resume, 0, u64::MAX).map_err(to_env_error)?;
+    let w: Writer<_> = Writer::new(Arc::clone(&env), WalDir::PLAIN, S, 1, resume, 0, u64::MAX)
+        .map_err(to_env_error)?;
     let w = Arc::new(w);
     for group in plan.chunks(GROUP) {
         let mut reserved = Vec::new();
@@ -723,7 +725,8 @@ fn t_seg_ack_durable() {
                 // `list_dir`, `rename`, `sync_dir`: the crash is the third
                 // call's, so the rename ran and is not durable.
                 let out = sim.run_life(1, Some(3), |env, _t| {
-                    let pairs = recycle_below(env, S, 1024, 1740).map_err(to_env_error)?;
+                    let pairs =
+                        recycle_below(env, WalDir::PLAIN, S, 1024, 1740).map_err(to_env_error)?;
                     assert_eq!(pairs, vec![(0, 2048)]);
                     Ok(())
                 });
@@ -986,8 +989,9 @@ fn t_wal_start() {
     // (a) Segment 0's creation at every yield, then a cut in P0 and P3.
     {
         let mut setup = |_: &mut Sim| {};
-        let life =
-            |env: &SimEnv, _: &Arc<Mutex<Progress>>| create_wal(env, S).map_err(to_env_error);
+        let life = |env: &SimEnv, _: &Arc<Mutex<Progress>>| {
+            create_wal(env, WalDir::PLAIN, S).map_err(to_env_error)
+        };
         for mode in [P0, P3] {
             let y = dry_yields(10_000 * mode.index, &mode, &mut setup, &life);
             let mut returned = 0usize;
@@ -997,7 +1001,7 @@ fn t_wal_start() {
                 let mut sim = machine(seed, &mode);
                 let ok = Mutex::new(false);
                 let out = sim.run_life(1, crash, |env, _t| {
-                    let r = create_wal(env, S);
+                    let r = create_wal(env, WalDir::PLAIN, S);
                     // Taken after the Env calls, never across one.
                     *ok.lock().unwrap() = r.is_ok();
                     r.map_err(to_env_error)
@@ -1060,7 +1064,7 @@ fn t_wal_start() {
         *recorded.lock().unwrap() = bytes;
     };
     let life = |env: &SimEnv, _: &Arc<Mutex<Progress>>| {
-        let pairs = recycle_below(env, S, 4096, 4212).map_err(to_env_error)?;
+        let pairs = recycle_below(env, WalDir::PLAIN, S, 4096, 4212).map_err(to_env_error)?;
         assert_eq!(
             pairs,
             vec![(0, 5120), (1024, 6144), (2048, 7168), (3072, 8192)]
@@ -1206,7 +1210,7 @@ fn t_wal_start() {
         for seg in [0u64, 1024, 2048, 3072, 4096] {
             zeros(&env, seg);
         }
-        let first = recycle_below(&env, S, 4096, 4212).expect("the first run");
+        let first = recycle_below(&env, WalDir::PLAIN, S, 4096, 4212).expect("the first run");
         assert_eq!(
             first,
             vec![(0, 5120), (1024, 6144), (2048, 7168), (3072, 8192)]
@@ -1218,7 +1222,7 @@ fn t_wal_start() {
         // lowest target, 5120, and 0's name is free again. The segments
         // present are 4096 to 8192; the one wholly below the bound 5120 is
         // 4096.
-        let second = recycle_below(&env, S, 5120, 6000).expect("the second run");
+        let second = recycle_below(&env, WalDir::PLAIN, S, 5120, 6000).expect("the second run");
         assert_eq!(second, vec![(4096, 9216)]);
         let present = [4096u64, 5120, 6144, 7168, 8192];
         for (source, to) in &second {
@@ -1248,7 +1252,7 @@ fn t_wal_start() {
         for seg in [0u64, 1024, 2048] {
             zeros(&env, seg);
         }
-        let pairs = recycle_below(&env, S, 3072, 4500).expect("the run");
+        let pairs = recycle_below(&env, WalDir::PLAIN, S, 3072, 4500).expect("the run");
         assert_eq!(pairs, vec![(0, 5120), (1024, 6144), (2048, 7168)]);
     }
     // S-STORE 7.17: a walk from a start whose segment ends before a byte
