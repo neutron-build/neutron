@@ -32,6 +32,10 @@ INSERT INTO v VALUES
  ('long', 2, '1300 13107'),
  ('near', 1, '494.444610115883 5379.838403443687 1105.295141126022 690.694049210208 9326033.46883220'),
  ('near', 2, '-85 -26 -92 -56 -33'),
+ ('square', 1, '7777.{7*763}{5*237} 7777.{7*743}{4*257} 3333.{7*673}{5*327} 9999.{7*553}{9*447}'),
+ ('square', 2, '2'),
+ ('small', 1, '2 0.5'),
+ ('small', 2, '3322 -3322'),
  ('short', 1, '0 1 -1 2 0.5 10 1234.5678 1e40 NaN Infinity -Infinity'),
  ('short', 2, '0 1 -1 2 0.5 10 1234.5678 1e40 NaN Infinity -Infinity'),
  ('log', 1, '0 -1 1 1.00 2 10 10.000 0.1 0.5 1.5 1.0000001 0.9999999999999998 1e10 1e-300 1e131071 1.{0*300}1 NaN Infinity -Infinity'),
@@ -44,12 +48,13 @@ INSERT INTO v VALUES
  ('bucket', 4, '1 3 5 0 -1 2147483647'),
  ('factorial', 1, '-9223372036854775808 -1 0 1 2 5 12 13 14 19 20 21 25 33 34 35 36 37 100 1000 3000 32177 32178 4294967296 9223372036854775807'),
  ('seeds', 2, '0 1 -1 9223372036854775807 -9223372036854775808 4294967296 12345678901');
+-- 'square': squares whose last digit depends on how many digits a product is computed to. 'small': half a unit of the last place and more is not 0.
 -- 'near': powers whose length is so near to a whole number that the last bit of the library's log10 decides it.
 CREATE FUNCTION whole(x text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
  SELECT CASE WHEN x !~ '\{' THEN x ELSE (SELECT string_agg(coalesce(repeat(m[2], m[3]::int), m[4]), '' ORDER BY n) FROM regexp_matches(x, '(\{(\d)\*(\d+)\})|([^{]+)', 'g') WITH ORDINALITY t(m, n)) END $$;
 WITH f AS (
  SELECT p.oid, p.proname, p.pronargs AS n, p.proargtypes::oid[] AS types, p.prorettype, p.provolatile, p.proisstrict,
-  unnest(CASE WHEN p.proname IN ('pow', 'numeric_power', 'numeric_log', 'numeric_sqrt', 'numeric_exp', 'numeric_ln') THEN '{short}'::text[] WHEN p.proname = 'power' THEN '{power,far,near,thin,long}' WHEN p.proname = 'log' AND p.pronargs = 2 THEN '{log}'
+  unnest(CASE WHEN p.proname IN ('pow', 'numeric_power', 'numeric_log', 'numeric_sqrt', 'numeric_exp', 'numeric_ln') THEN '{short}'::text[] WHEN p.proname = 'power' THEN '{power,far,near,thin,long,square,small}' WHEN p.proname = 'log' AND p.pronargs = 2 THEN '{log}'
    WHEN p.proname IN ('gcd', 'lcm') THEN '{gcd}' WHEN p.proname = 'width_bucket' THEN '{bucket}' WHEN p.proname = 'factorial' THEN '{factorial}' ELSE '{one}' END) AS kind
  FROM pg_proc p
  WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.oid < 16384 AND (p.prorettype = 1700 OR p.proargtypes::oid[] && '{1700}'::oid[])
