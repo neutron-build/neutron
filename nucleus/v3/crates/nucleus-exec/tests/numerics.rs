@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nucleus_exec::aggregates::{Input, States, aggregate};
 use nucleus_exec::batch::Rows;
@@ -309,7 +309,7 @@ fn long_numbers_are_computed_as_postgres_does() {
             count += 1;
         }
     }
-    assert_eq!(count, 260 * 6);
+    assert_eq!(count, 267 * 6);
 }
 
 const SUM: u32 = 2114;
@@ -521,16 +521,19 @@ fn a_kernel_answers_as_its_rows_do_one_by_one() {
     assert!(faults > 4_000, "{faults}");
 }
 
-/// An account that stops the statement at the first charge after it is armed.
+/// An account that stops the statement at a charge after it is armed.
 #[derive(Debug)]
 struct Stops {
     armed: AtomicBool,
+    /// How many charges come before that one.
+    before: AtomicUsize,
     interrupt: Arc<Interrupt>,
 }
 
 impl Account for Stops {
     fn charge(&self, _: usize) -> Result<(), ExecError> {
-        if self.armed.load(Ordering::Relaxed) {
+        let left = || self.before.fetch_sub(1, Ordering::Relaxed) == 0;
+        if self.armed.load(Ordering::Relaxed) && left() {
             self.interrupt.set(Cause::Request);
         }
         Ok(())
@@ -543,10 +546,11 @@ impl Account for Stops {
 /// for its NULLs after its own look and before the kernel's.
 #[test]
 fn a_cancel_is_seen_within_a_long_number() {
-    let seen = |oid: u32, types: &[Type], result: u32, words: &[&str]| {
+    let seen_after = |before: usize, oid: u32, types: &[Type], result: u32, words: &[&str]| {
         let interrupt = Arc::new(Interrupt::default());
         let account = Arc::new(Stops {
             armed: AtomicBool::new(false),
+            before: AtomicUsize::new(before),
             interrupt: Arc::clone(&interrupt),
         });
         let mut cx = Context::new(Arc::<Stops>::clone(&account));
@@ -580,6 +584,9 @@ fn a_cancel_is_seen_within_a_long_number() {
         let done = done.map_err(Stopped::of_same_rows);
         matches!(done, Err(Stop::Whole(ExecError::Canceled(_))))
     };
+    let seen = |oid: u32, types: &[Type], result: u32, words: &[&str]| {
+        seen_after(0, oid, types, result, words)
+    };
     let long = "{9*40000}.{9*9000}";
     for text in [
         "{9*40000}",
@@ -591,6 +598,8 @@ fn a_cancel_is_seen_within_a_long_number() {
         assert!(seen(1701, &[TEXT], 1700, &[text]), "{text}");
     }
     assert!(!seen(1701, &[TEXT], 1700, &["1.5"]));
+    // The digits were counted, and the number grows with each of them.
+    assert!(seen_after(6, 1701, &[TEXT], 1700, &["0x{9*40000}"]));
     for row in rows_of("F") {
         let types: Vec<Type> = row[3].split_whitespace().map(type_of).collect();
         let oid: u32 = row[1].parse().unwrap();

@@ -80,6 +80,10 @@ CREATE FUNCTION long_one(before int, after int) RETURNS numeric LANGUAGE plpgsql
 CREATE TABLE l AS SELECT n, long_one(1 + floor(random() * 8)::int, floor(random() * 5)::int) AS a, long_one(floor(random() * 6)::int + 1, floor(random() * 5)::int) AS b FROM generate_series(1, 260) n;
 UPDATE l SET a = trunc(a * b, 20) WHERE n % 5 = 0;
 UPDATE l SET a = b + CASE WHEN n % 2 = 0 THEN 0 ELSE scale(b) * 1e-20 END WHERE n % 13 = 0;
+-- Quotients that end with the 5 behind their last digit, short and long.
+INSERT INTO l VALUES (261, 2999, 2097152), (262, -2999, 2097152), (263, 2999e20, 2097152e20), (264, 2999e20, -2097152e20);
+-- A quotient's limb that is guessed 2 too great from the first limb alone.
+INSERT INTO l VALUES (265, 49999996499999905000000449999999, 500000009999999950000000), (266, 4999999649999990500000044999999900000000, 500000009999999950000000), (267, -49999996499999905000000449999999, 500000009999999950000000.00000001);
 SELECT concat_ws('|', 'L', runs(a::text), runs(b::text), answer(format('SELECT %L::numeric + %L', a, b)), answer(format('SELECT %L::numeric - %L', a, b)), answer(format('SELECT %L::numeric * %L', a, b)),
  answer(format('SELECT %L::numeric / %L', a, b)), answer(format('SELECT %L::numeric %% %L', a, b)), answer(format('SELECT div(%L::numeric, %L)', a, b))) FROM l ORDER BY n;
 CREATE FUNCTION all_of(w text) RETURNS text LANGUAGE sql AS $$ SELECT concat_ws('|', 'A', w, answer(format('SELECT sum(x::numeric) FROM unnest(string_to_array(%L, '' '', ''NULL'')) x', w)),

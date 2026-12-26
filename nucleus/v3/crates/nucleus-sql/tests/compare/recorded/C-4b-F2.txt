@@ -946,9 +946,6 @@ C	b	integer	sum	numeric	count	bigint	sum	numeric
 r	-2147483648	2	2	-4294967298
 r	2	1	1	-2147483649
 r	7	2	2	-4294967298
-F	SELECT g3.b, sum(trim_scale($1)), count(*), sum(trim_scale("numeric"($2))) FROM g3 GROUP BY g3.b
-P	705	1.00	705	-2147483649
-E	42725	function numeric(unknown) is not unique
 Q	SELECT abs(column1) FROM (VALUES ('1'::numeric), ('0'::numeric), ('-1.5'::numeric), ('0.1'::numeric), ('1.00'::numeric), ('0.00'::numeric), ('NaN'::numeric), ('Infinity'::numeric), ('-Infinity'::numeric), ('32767.5'::numeric), ('-99999999.99999999'::numeric), ('9223372036854775808'::numeric), ('0.0000000000000000001'::numeric), ('99999999999999999999.99999'::numeric), ('1e40'::numeric), (NULL::numeric)) v	o	\N	162 227 38
 C	abs	numeric
 r	1
@@ -3903,9 +3900,6 @@ E	2201W	LIMIT must not be negative
 Q	SELECT CASE WHEN (numeric_sub($1, '1'::numeric) BETWEEN "numeric"('-0') AND ('-1.5'::numeric / 3)) THEN coalesce($2, CASE '-1.5'::double precision WHEN '0.1'::double precision THEN $3 WHEN '0' THEN $4 ELSE (-1) END, CASE WHEN NULL::boolean THEN 3 ELSE (-1) END) ELSE '1' END, (coalesce(7, 7, '7') / 7.0 + CASE 7 WHEN 3 THEN '0' WHEN 3 THEN CAST(NULL AS bigint) ELSE '2' END)::text AS "Mixed Case1" WHERE (NULL < $5) OFFSET 1	o	\N	201 30 29 104 82 225 164 126 204 239 46 23 56
 P	1700	1.00	23	2	23	46341	23	-1	700	0
 C	case	integer	Mixed Case1	text
-F	SELECT CASE WHEN (numeric_sub($1, CAST($2 AS numeric)) BETWEEN "numeric"($3) AND (CAST($4 AS numeric) / 3)) THEN coalesce($5, CASE CAST($6 AS double precision) WHEN CAST($7 AS double precision) THEN $8 WHEN $9 THEN $10 ELSE $11 END, CASE WHEN CAST($12 AS boolean) THEN $13 ELSE $14 END) ELSE $15 END, (coalesce($16, $17, $18) / 7.0 + CASE $19 WHEN $20 THEN $21 WHEN $22 THEN CAST($23 AS bigint) ELSE $24 END)::text AS "Mixed Case1" WHERE (($25 < $26)) IS TRUE OFFSET $27
-P	1700	1.00	1700	1	705	-0	1700	-1.5	23	2	701	-1.5	701	0.1	23	46341	705	0	23	-1	23	-1	16	\N	23	3	23	-1	705	1	23	7	23	7	705	7	23	7	23	3	705	0	23	3	20	\N	705	2	705	\N	700	0	23	1
-E	42725	function numeric(unknown) is not unique
 G	wrong: WHERE of an integer
 Q	SELECT 1 FROM g1 WHERE 1	o	\N	0 164 462
 E	42804	argument of WHERE must be type boolean, not type integer
@@ -10601,4 +10595,4 @@ G	int82ge(int8, int2)
 G	int8::bigint
 Q	SELECT true AS "Mixed Case0", CAST('-1' AS bigint)::bigint AS id1, int4le(b, a) AS a2 FROM g0 WHERE int82ge(NULL::bigint, '1'::smallint) LIMIT CAST('2' AS integer)	o	\N	0 163 164 446 657 658
 C	Mixed Case0	boolean	id1	bigint	a2	boolean
-Z	1411	efbf6bf1c96b77bb
+Z	1411	992fd5d2e215cffd
