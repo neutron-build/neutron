@@ -31,7 +31,9 @@
 //! - an error's own struct and a text that is a literal of this crate;
 //! - by an operator to its own account, the one batch of each input that it has in hand, which
 //!   stays charged to the statement: one it was given until the last `more` for it, one it
-//!   pulled until it pulls the next.
+//!   pulled until it asks for the next. **It drops that one first** (`self.hand = None`, then
+//!   `self.hand = self.other.next(cx)?`): the statement never pays for two, and a filter on
+//!   that side gives its input's columns on, so it seems to keep what its puller holds.
 //!
 //! R-1's ledger implements [`Account`] for a statement. [`Capped`] is the node below it
 //! that an operator with a budget of its own (`op_mem`) uses.

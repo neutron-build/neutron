@@ -10,11 +10,19 @@
 //! - an error or a cancel that a source tells of, or that comes in the middle of a call, and is
 //!   taken for the end of an input;
 //! - anything left behind for the next run, which has other parameters, and the one after it;
-//! - memory that grows with the number of runs, however they end; a `reset` that charges.
+//! - memory that grows with the number of runs, however they end; a `reset` that charges; what
+//!   is still charged when the plan is gone.
 //!
-//! What it does not see: a long loop that never looks at a cancel (its card tests that with an
-//! input that is long); memory that nobody charged; an operator that pays for its rows from the
-//! statement's account and not from its own; the order of errors against PG 17's.
+//! What it does not see, so that the operator's own card tests it:
+//! - a long loop that never looks at a cancel: with an input that is long;
+//! - **an operator that gives up at the first refusal**, where fewer rows or a second try would
+//!   have done: with a budget that has room for some rows, under which it must give them all;
+//! - **memory that grows within a run**, as of one that keeps what it gave on until its `reset`:
+//!   by the peak of its account, for an input and for one that is many times as long;
+//! - **an `enough` that is never said**, as by a LIMIT that has all its rows and reads on: by
+//!   the batches that its source was asked for;
+//! - memory that nobody charged; an operator that pays for its rows from the statement's
+//!   account and not from its own; the order of errors against PG 17's.
 
 use std::sync::{Arc, Mutex};
 
@@ -172,7 +180,7 @@ impl<'a> Proof<'a> {
         let cut = match (&got.1, fault.1) {
             (Some(ExecError::OutOfMemory { .. }), Fault::Refuse(_) | Fault::Budget(_)) => first,
             (Some(ExecError::Canceled(_)), Fault::Cancel) => first,
-            (Some(error), Fault::Error) => first && *error == broken(),
+            (Some(error), Fault::Error) => first && (*error == broken() || *error == in_kernel()),
             _ => false,
         };
         let whole = self.same(&got, &wanted[run]);
@@ -226,6 +234,12 @@ fn differ(got: &Rows, wanted: &Rows) -> String {
 
 fn broken() -> ExecError {
     ExecError::data("XX001", "a broken page")
+}
+
+/// What [`broken`] becomes in a kernel that makes a vector of its own: it cannot say which row's
+/// error that is, and `nucleus_exec::functions` (F1) tells of a value's error only with its row.
+fn in_kernel() -> ExecError {
+    ExecError::Internal("a value's error from a kernel that does not say which row's")
 }
 
 /// The one account of a plan for all its runs, as a statement's is.
