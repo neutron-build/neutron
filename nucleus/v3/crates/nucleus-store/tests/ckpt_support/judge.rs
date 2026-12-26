@@ -69,7 +69,7 @@ fn files_page_size(page: &[u8]) -> Result<u64, String> {
 }
 
 /// A `File` over bytes, to read only.
-struct Bytes<'a>(&'a [u8]);
+pub struct Bytes<'a>(pub &'a [u8]);
 
 impl File for Bytes<'_> {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {

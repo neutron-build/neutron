@@ -991,8 +991,9 @@ fn a_tail_too_short_for_a_record() {
     let (before, acts) = (s.disk.snapshot(), s.disk.acts());
     let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
     assert_eq!((p.end, p.causes()), (S - 40, &[][..]));
-    let e = p.whole().unwrap().truncate(&s.disk).unwrap_err();
+    let e = p.whole().err().unwrap();
     assert_eq!(e.sqlstate(), Sqlstate::DataCorrupted);
+    assert!(e.to_string().contains("leaves 40 bytes"), "{e}");
     assert_eq!((s.disk.snapshot(), s.disk.acts()), (before, acts));
 }
 
