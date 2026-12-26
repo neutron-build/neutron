@@ -380,6 +380,7 @@
 //!   the entry is the one the caller read. Tests `chain_put_and_delete_forms`,
 //!   `chain_after_flip_images`, `chain_put_and_delete_many`,
 //!   `t_replace_free_shape`, `chain_damage_frees`,
+//!   `chain_free_refuses_a_wrong_length`, `chain_replace_is_no_gc_mutation`,
 //!   `chain_free_waits_for_no_tree_page`,
 //!   `chain_free_sees_a_page_freed_after_the_look`,
 //!   `chain_replace_against_flip`, `chain_read_against_replace`; mutants in

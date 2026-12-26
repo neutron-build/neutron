@@ -1384,6 +1384,75 @@ fn chain_damage_frees() {
     assert!(matches!(e, StoreError::Corrupt(_)), "another kind: {e:?}");
 }
 
+/// A length no chain has, or not this one's, in the entry itself, under tags
+/// 4, 5 and 8: the reference's own check does not look at it, so the free
+/// refuses it, XX001 (§6.7), for a delete and for a put.
+#[test]
+fn chain_free_refuses_a_wrong_length() {
+    let len = 2 * 4056 + 100u64;
+    let d = bytes(len as usize, 1);
+    let moved = entry::encode_value(Tag::LiveKeyChanged, &d).unwrap();
+    let new = live(b"new").unwrap();
+    let values = [
+        (ek(1, 9), live(&d).unwrap(), new.clone()),
+        (ek(1, 9), moved, new),
+        (owner(), prov(1, 2, &d).unwrap(), prov(1, 3, b"").unwrap()),
+    ];
+    // One byte or one page away either way, none, and more than any chain has.
+    let wrong = [
+        len - 1,
+        len + 1,
+        2 * 4056,
+        3 * 4056 + 1,
+        0,
+        1 << 40,
+        u64::MAX,
+    ];
+    for (key, v, new) in &values {
+        for wrong in wrong {
+            for put in [false, true] {
+                let w = wb(FANOUT).unwrap();
+                let tree = BTree::create(&w.1).unwrap();
+                tree.insert(key, v, 0).unwrap();
+                btree_wb_support::rewrite(&w.1, tree.root(), |page| {
+                    let i = page::leaf_find(page, key)?.map_err(|_| invalid("no entry"))?;
+                    let first = page::leaf_cell(page, i)?.1;
+                    let first = first[first.len() - 8..].to_vec();
+                    page::leaf_patch_tail(page, i, &[&wrong.to_le_bytes(), &first[..]].concat())
+                })
+                .unwrap();
+                let e = if put {
+                    tree.put(key, new, 0, Over::Any).map(|_| ())
+                } else {
+                    tree.delete(key).map(|_| ())
+                }
+                .unwrap_err();
+                assert!(matches!(e, StoreError::Corrupt(_)), "{wrong}: {e:?}");
+                assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
+            }
+        }
+    }
+}
+
+/// §10.5 I-GCW: a put that finds no room, prunes nothing and splits is no GC
+/// mutation at its `w`, though the slot it replaces goes as a pruned one does.
+#[test]
+fn chain_replace_is_no_gc_mutation() {
+    let s = shape(Some(&prov(1, 1, b"").unwrap()), 4).unwrap();
+    let pool = &s.w.1;
+    let v = prov(1, 2, &bytes(6 * 4056, 3)).unwrap();
+    let split = Arc::new(AtomicBool::new(false));
+    let sink = Arc::clone(&split);
+    let tree = BTree::at(pool, s.root).with_hook(Arc::new(move |e: &TreeEvent| {
+        if matches!(e, TreeEvent::PlanReady { .. }) {
+            sink.store(true, Relaxed);
+        }
+    }));
+    assert_eq!(tree.put(&owner(), &v, 7, Over::Any).unwrap(), Put::Replaced);
+    assert!(split.load(Relaxed), "the put found room");
+    assert_eq!(pool.gate_exclusive().unwrap().gc_w().unwrap(), 0);
+}
+
 /// §15's CHAIN-KIND-AFTER-LATCH, the free's half: as
 /// `chain_compare_waits_for_no_tree_page`, for a delete and for a put over
 /// anything. The reference's own refusal comes before any mutation, the

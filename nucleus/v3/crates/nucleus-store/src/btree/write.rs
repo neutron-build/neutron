@@ -497,23 +497,21 @@ fn leaf_step<'o, H: File, P: Primitives>(
         return fit(op, events, args, e, &gone, &gone, old);
     }
 
-    // L3: the prune's marks (§10.3), then the fit test with them counted as
-    // gone (§6.4 "Atomicity").
-    let marks = {
+    // L3: the prune's marks (§10.3), then the fit test with them, and the
+    // slot the put replaces, counted as gone (§6.4 "Atomicity").
+    let mut marks = {
         let leaf = top(op)?;
         let cells = leaf_cells(&leaf.page).map_err(|err| damaged(leaf.page.key(), err))?;
-        let mut marks =
-            prune::marks(&cells, args.w).map_err(|err| damaged(leaf.page.key(), err))?;
-        marks.extend(&gone);
-        marks.sort_unstable();
-        marks.dedup();
-        marks
+        prune::marks(&cells, args.w).map_err(|err| damaged(leaf.page.key(), err))?
     };
     // A GC mutation at `w` follows: the next image's watermark covers it
-    // (§10.5 I-GCW; card A-7c).
+    // (§10.5 I-GCW; card A-7c). The replaced slot is none.
     if !marks.is_empty() {
         op.gate()?.raise_gc_w(args.w)?;
     }
+    marks.extend(&gone);
+    marks.sort_unstable();
+    marks.dedup();
     let fits = {
         let leaf = top(op)?;
         let mut copy = leaf.page.to_vec();

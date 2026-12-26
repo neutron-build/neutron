@@ -94,7 +94,9 @@
 //!   FREE-NO-COPY, CHAIN-FREE-NO-COPY, FREE-FIRST-ONLY, CHAIN-NOT-FREED.
 //! - **F-C, no page is freed unchecked**: C2 and C5 hold for it, its
 //!   successor is read before it is freed, and an error finds its guard in
-//!   [`Op`] (C4). Tests `chain_damage_frees`,
+//!   [`Op`] (C4). The entry's length is checked here and not by [`of_held`]:
+//!   the page count, and each page against it. Tests `chain_damage_frees`,
+//!   `chain_free_refuses_a_wrong_length`,
 //!   `chain_free_waits_for_no_tree_page`,
 //!   `chain_free_sees_a_page_freed_after_the_look`; mutants
 //!   CHAIN-KIND-AFTER-LATCH, FREE-FREED-UNCHECKED, FREE-INDEX-ZERO.
