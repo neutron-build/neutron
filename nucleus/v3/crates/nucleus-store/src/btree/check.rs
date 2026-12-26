@@ -98,9 +98,23 @@ struct Visit {
     depth: u32,
 }
 
+/// What a walk does with one entry of the directory: its page, key and value.
+type DirectoryEntry<'a> = dyn FnMut(PageKey, &[u8], &[u8]) -> Result<(), StoreError> + 'a;
+
+/// What a leaf's cells are to a walk.
+pub(super) enum Entries<'a> {
+    /// Versioned entries (§7), whose values may name chains; `true` checks
+    /// every rule of the module doc, `false` only what the walk needs.
+    Versioned(bool),
+    /// The directory's entries (§6.8; card A-7b-B): each is given to the
+    /// function with its page's key, under the page's latch, and every rule
+    /// of the tree's shape and order is checked.
+    Directory(&'a mut DirectoryEntry<'a>),
+}
+
 /// Walk the tree from `root` and answer its shape, of its Leaf and Inner
 /// pages, and the LPIDs the walk reached, the pages of its entries' overflow
-/// chains included (§6.7; card A-5), ascending. With `rules` set, every rule
+/// chains included (§6.7; card A-5), ascending. With the rules on, every rule
 /// of the module doc is checked and a violation is a `Corrupt` naming it;
 /// without it only what the walk needs to go on is checked (a page that is a
 /// tree page named by its LPID, reachable once, no deeper than the height
@@ -108,8 +122,9 @@ struct Visit {
 pub(super) fn walk<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     root: u64,
-    rules: bool,
+    mut entries: Entries<'_>,
 ) -> Result<(TreeStats, Vec<u64>), StoreError> {
+    let rules = !matches!(entries, Entries::Versioned(false));
     let page_size = usize::try_from(pool.page_size())
         .map_err(|_| StoreError::Internal("a page size past usize (S-STORE §2.1)".to_string()))?;
     let h_max = pool.height_bound();
@@ -220,6 +235,13 @@ pub(super) fn walk<H: File, P: Primitives>(
                                 "page {named:?}: key above the subtree bound"
                             )));
                         }
+                    }
+                    if let Entries::Directory(entry) = &mut entries {
+                        entry(named, k, v)?;
+                        prev = Some(k.to_vec());
+                        continue;
+                    }
+                    if rules {
                         // Every entry decodes (§7.2, §7.3).
                         if let Err(e) = entry::decode_key(k) {
                             return Err(StoreError::Corrupt(format!(

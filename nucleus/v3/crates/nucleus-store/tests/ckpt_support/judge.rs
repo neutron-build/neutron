@@ -107,6 +107,8 @@ impl File for Bytes<'_> {
 pub struct Image {
     /// Its tree's entries.
     pub tree: Tree,
+    /// How many pages that tree has.
+    pub tree_pages: usize,
     /// Every slot it names, FreeSet pages included.
     pub slots: BTreeSet<u64>,
 }
@@ -115,6 +117,16 @@ pub struct Image {
 /// §3.3's checks; the tree at `dir_root` is whole and holds every mapped page;
 /// the free set is exact (I-FREE-EXACT).
 pub fn image(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
+    read_image(files, m, fanout, false)
+}
+
+/// As [`image`], where the tree at `dir_root` is the directory (§6.8) and every
+/// tree in it is new: each entry's root is mapped, an empty leaf and named once.
+pub fn directory(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
+    read_image(files, m, fanout, true)
+}
+
+fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image, String> {
     let file = files.get(PAGE_FILE).ok_or("no page file")?;
     let ps = m.identity.page_size as usize;
     let geom = MapGeometry::with_fanout(ps, fanout).map_err(said)?;
@@ -150,16 +162,21 @@ pub fn image(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
     // The tree.
     let mut tree = Tree::new();
     let mapped: BTreeSet<u64> = lpids.keys().copied().collect();
-    let mut todo = vec![m.dir_root];
+    let (mut todo, mut roots, mut tree_pages) = (vec![m.dir_root], Vec::new(), 0);
     while let Some(x) = todo.pop() {
         let r = lpids
             .remove(&x)
             .ok_or_else(|| format!("page {x} is unmapped, or reached twice"))?;
+        tree_pages += 1;
         let bytes = page_at(r, x)?;
         let h = page::header(bytes).map_err(said)?;
         if h.kind == page::PageKind::Leaf {
             for i in 0..h.nslots {
                 let (k, v) = page::leaf_cell(bytes, i).map_err(said)?;
+                if trees {
+                    let root = v.first_chunk().ok_or("an entry with no root")?;
+                    roots.push(u64::from_le_bytes(*root));
+                }
                 if tree.insert(k.to_vec(), v.to_vec()).is_some() {
                     return Err("a key lies in two leaves".into());
                 }
@@ -169,6 +186,15 @@ pub fn image(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
                 todo.push(page::inner_cell(bytes, i).map_err(said)?.0.0);
             }
             todo.push(h.right_child.0);
+        }
+    }
+    for x in roots {
+        let r = lpids
+            .remove(&x)
+            .ok_or_else(|| format!("root {x} is unmapped, or reached twice"))?;
+        let h = page::header(page_at(r, x)?).map_err(said)?;
+        if h.kind != page::PageKind::Leaf || h.nslots != 0 {
+            return Err(format!("root {x} is no empty leaf"));
         }
     }
     if !lpids.is_empty() {
@@ -201,7 +227,11 @@ pub fn image(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
             return Err(format!("LPID {x} is free: {}", free.lpid_free(x)));
         }
     }
-    Ok(Image { tree, slots })
+    Ok(Image {
+        tree,
+        tree_pages,
+        slots,
+    })
 }
 
 /// The commits a walk from `m` accepts, in order, after the checks of §14 step

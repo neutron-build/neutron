@@ -122,9 +122,11 @@
 //! - **I-ROOT-STABLE's creation half** (§6.3: "A tree's root LPID is fixed
 //!   when the tree is created and never changes"; §6.8 "allocates a root
 //!   leaf"). [`BTree::create`] returns a handle whose root is the one LPID it
-//!   allocated, and records it nowhere: card A-7b's CreateTree wraps this with
-//!   the directory entry, so until then the caller keeps the root LPID and the
-//!   call is S-STORE §15's stand-in S5, a second tree made by a test-only call.
+//!   allocated, and records it nowhere: that is the directory's own creation
+//!   ([`Directory::create`]) and S-STORE §15's stand-in S5, a second tree made
+//!   by a test-only call. A tree of the store's is made by
+//!   [`Directory::create_tree`] (`dir.rs`), with its directory entry and its
+//!   entry in the root table (`roots.rs`; §6.8; card A-7b-B).
 //!   Tests `create_makes_empty_leaf_root` (the root is LPID 1 and `pages()` is
 //!   `[1]`), `create_grows_map` (each root is the LPID `create` returned).
 //! - **I-ROOT-STABLE's split half** (§6.3: "Root split: move the root's cells
@@ -437,14 +439,19 @@ mod alloc;
 mod chain;
 mod check;
 mod delete;
+mod dir;
 mod free;
 mod lpid;
 mod op;
 mod pack;
 mod plan;
 mod read;
+mod roots;
 mod sweep;
 mod write;
+
+pub use dir::{Created, Directory};
+pub use roots::{ROOT_ENTRY_BYTES, ROOT_TABLE_BYTES, RootName, Tree, TreeKind, TreeState};
 
 use core::fmt;
 
@@ -824,6 +831,16 @@ pub enum TreeEvent {
         /// The child the root took its cells from, now freed.
         child: u64,
     },
+    /// CreateTree put the new tree into the root table (card A-7b-B; §6.8):
+    /// after its root page was initialised and its directory entry inserted.
+    /// The thread holds the gate, the directory leaf and the new root, both
+    /// exclusively.
+    TreeNamed {
+        /// The tree's id.
+        id: u64,
+        /// Its root's LPID.
+        root: u64,
+    },
 }
 
 /// Why a gated operation restarted (card A-4a-B, Work 1; card A-4a-C, Work
@@ -918,10 +935,9 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// allocation arm and makes an empty Leaf page there, born dirty at the
     /// gate's epoch. The root LPID is the one the operation allocated.
     ///
-    /// The tree is recorded nowhere: card A-7b's CreateTree wraps this with the
-    /// directory entry, so the caller keeps the root LPID
-    /// ([`BTree::root`]). Until then this is S-STORE §15's stand-in S5, a
-    /// second tree made by a test-only call.
+    /// The tree is recorded nowhere, so the caller keeps the root LPID
+    /// ([`BTree::root`]): this is S-STORE §15's stand-in S5, a second tree made
+    /// by a test-only call. The store's trees are [`Directory::create_tree`]'s.
     ///
     /// # Errors
     ///
@@ -1302,7 +1318,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     pub fn check(&self) -> Result<TreeStats, String> {
         let out = self
             .entry()
-            .and_then(|()| check::walk(self.pool, self.root, true));
+            .and_then(|()| check::walk(self.pool, self.root, check::Entries::Versioned(true)));
         match out {
             Ok((stats, _)) => Ok(stats),
             Err(e) => Err(read::read_error(self.pool, e).to_string()),
@@ -1320,7 +1336,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// does not decode, and for a chain that is not whole.
     pub fn pages(&self) -> Result<Vec<u64>, StoreError> {
         self.entry()
-            .and_then(|()| check::walk(self.pool, self.root, false))
+            .and_then(|()| check::walk(self.pool, self.root, check::Entries::Versioned(false)))
             .map(|(_, pages)| pages)
             .map_err(|e| read::read_error(self.pool, e))
     }

@@ -532,13 +532,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
             height: plan.height,
         }
     );
-    // Work 5, step 5: the height (§5.4), before the first mutation.
-    if plan.root_split && plan.height >= h_max {
-        return Err(StoreError::HeightBound {
-            depth: h_max.saturating_add(1),
-            bound: h_max,
-        });
-    }
+    height_admits(&plan, h_max)?;
 
     // L5: the MapLeafs of the pages the split will dirty (§5.6, card S-MU).
     let leaf_at = op.path.len().saturating_sub(1);
@@ -551,13 +545,46 @@ fn leaf_step<'o, H: File, P: Primitives>(
         return Ok(Progress::Retry);
     }
 
-    // L6: exactly `new_pages` frames (§5.4's reservation term), the form
-    // that never waits (§5.3).
-    op.frames_wanted = plan.new_pages;
-    while op.reserved.len() > plan.new_pages {
+    // L6, L7: the frames, then the LPIDs, the operation's first mutation.
+    if !reserve(op, events, plan.new_pages)? {
+        return Ok(Progress::Retry);
+    }
+    let Some(lpids) = allocate(op, events, plan.new_pages)? else {
+        return Ok(Progress::Retry);
+    };
+
+    // L8–L9: from here no restart; every error fails the operation.
+    split(op, events, (args.key, args.value), e, &plan, &marks, &lpids)?;
+    settle_chains(op, events, args, e, old)?;
+    // L11: `run`'s `finish` releases every latch, pin and unused frame and
+    // fires `GateReleased { mutated: true }`.
+    Ok(Progress::Done(done(&gone)))
+}
+
+/// Work 5, step 5: a plan that splits the root of a tree of `h_max` levels is
+/// refused with 53200, before the first mutation (§5.4).
+pub(super) fn height_admits(plan: &Plan, h_max: u32) -> Result<(), StoreError> {
+    if plan.root_split && plan.height >= h_max {
+        return Err(StoreError::HeightBound {
+            depth: h_max.saturating_add(1),
+            bound: h_max,
+        });
+    }
+    Ok(())
+}
+
+/// L6: exactly `pages` frames (§5.4's reservation term), taken in the form
+/// that never waits (§5.3). Answers `false` when the attempt restarted.
+pub(super) fn reserve<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    pages: usize,
+) -> Result<bool, StoreError> {
+    op.frames_wanted = pages;
+    while op.reserved.len() > pages {
         op.reserved.pop();
     }
-    while op.reserved.len() < plan.new_pages {
+    while op.reserved.len() < pages {
         let taken = match op.pool.try_reserve_with(&Hold::gated_latched(op.gate()?)) {
             Ok(Some(res)) => Some(res),
             Ok(None) | Err(StoreError::Restart(_)) => None,
@@ -565,23 +592,37 @@ fn leaf_step<'o, H: File, P: Primitives>(
         };
         match taken {
             Some(res) => op.reserved.push(res),
-            None => return op.restart(events, Cause::NoFrame),
+            None => {
+                op.restart::<()>(events, Cause::NoFrame)?;
+                return Ok(false);
+            }
         }
     }
+    Ok(true)
+}
 
-    // L7: the LPIDs, A-4a-B's A1–A3 for `new_pages` of them in one hold of
-    // the free-set lock. `Taken` is the operation's first mutation.
+/// L7: `pages` LPIDs, A-4a-B's A1–A3 in one hold of the free-set lock.
+/// `Taken` is the operation's first mutation. Answers `None` when the attempt
+/// restarted.
+pub(super) fn allocate<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    pages: usize,
+) -> Result<Option<Vec<u64>>, StoreError> {
     let fanout = op.pool.cmap()?.fanout();
     fire!(
         events,
         BeforeAlloc {
-            lpids: u32::try_from(plan.new_pages).unwrap_or(u32::MAX),
+            lpids: u32::try_from(pages).unwrap_or(u32::MAX),
         }
     );
     let held: Vec<u64> = op.held.iter().map(|(leaf, _)| *leaf).collect();
-    let (lpids, pins) = match op.pool.alloc_lpids(plan.new_pages, &held, op.gate()?) {
+    let (lpids, pins) = match op.pool.alloc_lpids(pages, &held, op.gate()?) {
         Ok(LpidAlloc::Taken { lpids, pins }) => (lpids, pins),
-        Ok(LpidAlloc::Restart(r)) => return op.restart(events, Cause::Alloc(&r)),
+        Ok(LpidAlloc::Restart(r)) => {
+            op.restart::<()>(events, Cause::Alloc(&r))?;
+            return Ok(None);
+        }
         Err(err) => return Err(err),
     };
     op.mutated = true;
@@ -597,13 +638,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
             lpids: lpids.clone(),
         }
     );
-
-    // L8–L9: from here no restart; every error fails the operation.
-    split(op, events, args, e, &plan, &marks, &lpids)?;
-    settle_chains(op, events, args, e, old)?;
-    // L11: `run`'s `finish` releases every latch, pin and unused frame and
-    // fires `GateReleased { mutated: true }`.
-    Ok(Progress::Done(done(&gone)))
+    Ok(Some(lpids))
 }
 
 /// The last page of the path.
@@ -651,7 +686,12 @@ fn leaf_cells(buf: &[u8]) -> Result<BorrowedCells<'_>, StoreError> {
 /// Whether an owned copy of a leaf takes `(key, value)` once the `marks`
 /// are counted as gone (Work 4's L2 and L3; the seed's fit test): the marked
 /// cells are removed, highest slot first, then `page::leaf_insert` says.
-fn accepts(copy: &mut [u8], key: &[u8], value: &[u8], marks: &[usize]) -> Result<bool, StoreError> {
+pub(super) fn accepts(
+    copy: &mut [u8],
+    key: &[u8],
+    value: &[u8],
+    marks: &[usize],
+) -> Result<bool, StoreError> {
     for &i in marks.iter().rev() {
         page::leaf_remove(copy, i)?;
     }
@@ -747,6 +787,20 @@ fn fit<'o, H: File, P: Primitives>(
     if !pin_mapleafs(op, events, &[leaf_at])? {
         return Ok(Progress::Retry);
     }
+    place(op, events, (args.key, args.value), e, marks)?;
+    settle_chains(op, events, args, e, old)?;
+    Ok(Progress::Done(done(gone)))
+}
+
+/// L8 without a split: in one latch hold the leaf is marked dirty, the
+/// marked cells removed and `cell` inserted.
+pub(super) fn place<H: File, P: Primitives>(
+    op: &mut Op<'_, H, P>,
+    events: Events<'_>,
+    (key, value): (&[u8], &[u8]),
+    e: u32,
+    marks: &[usize],
+) -> Result<(), StoreError> {
     let Op { mutated, path, .. } = op;
     let leaf = path
         .last_mut()
@@ -756,17 +810,14 @@ fn fit<'o, H: File, P: Primitives>(
     for &i in marks.iter().rev() {
         page::leaf_remove(&mut leaf.page, i).map_err(|err| drift_from("the leaf's prune", err))?;
     }
-    let pos = match page::leaf_find(&leaf.page, args.key).map_err(|err| damaged(named, err))? {
+    let pos = match page::leaf_find(&leaf.page, key).map_err(|err| damaged(named, err))? {
         Ok(_) => return Err(drift("the leaf holds the key its copy did not")),
         Err(pos) => pos,
     };
-    if !page::leaf_insert(&mut leaf.page, pos, args.key, args.value)
-        .map_err(|err| damaged(named, err))?
-    {
+    if !page::leaf_insert(&mut leaf.page, pos, key, value).map_err(|err| damaged(named, err))? {
         return Err(drift("the leaf refused the cell its copy took"));
     }
-    settle_chains(op, events, args, e, old)?;
-    Ok(Progress::Done(done(gone)))
+    Ok(())
 }
 
 /// The end of a put whose value takes a chain, or that replaced an entry
@@ -860,60 +911,70 @@ fn allocated(lpids: &[u64], i: usize) -> Result<&u64, StoreError> {
         .ok_or_else(|| internal("the allocation gave fewer LPIDs than the plan needs"))
 }
 
+/// Create the page of LPID `x`, which the operation has just allocated, in a
+/// frame it reserved, born dirty at `e` (§5.4 "The load"). The caller puts the
+/// page into the context before it does anything that can fail.
+pub(super) fn create_page<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    x: u64,
+    kind: Kind,
+    e: u32,
+) -> Result<CreatedPage<'o, H, P>, StoreError> {
+    let pool = op.pool;
+    let key = PageKey::Lpid(x);
+    loop {
+        let Some(res) = op.reserved.pop() else {
+            return Err(internal(
+                "the operation holds no reserved frame for a page it creates (S-STORE §5.4)",
+            ));
+        };
+        match pool.create(res, key, kind, e)? {
+            CreateOutcome::Created(made) => return Ok(made),
+            // A frame holds an allocated LPID's page live: damage.
+            CreateOutcome::Exists(pin, res) => {
+                op.alloc_pins.push(pin);
+                op.reserved.push(res);
+                return Err(StoreError::Corrupt(format!(
+                    "a frame holds LPID {x}'s page live where the allocator called the LPID \
+                     free (S-STORE §5.4, §9.2)"
+                )));
+            }
+            // Being loaded: wait for that load holding the tree's latches
+            // and no map latch, then look again.
+            CreateOutcome::Loading(res) => {
+                op.reserved.push(res);
+                pool.wait_settled(key)?;
+            }
+        }
+    }
+}
+
 /// L8 and L9 (card A-4a-C, Work 4): from the `Taken` of L7 on, every error
 /// fails the operation. In order: each new page is created in a reserved
 /// frame; the leaf is marked dirty and the marks applied; the plan is
 /// executed bottom-up with the LPIDs in order; a root split rewrites the root.
-fn split<'o, H: File, P: Primitives>(
+pub(super) fn split<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
-    args: &Args<'_>,
+    cell: (&[u8], &[u8]),
     e: u32,
     plan: &Plan,
     marks: &[usize],
     lpids: &[u64],
 ) -> Result<(), StoreError> {
-    let pool = op.pool;
     // (1) Create each new page (§5.4 "The load"), born dirty at `e` in its
     // reserved frame.
     for (i, kind) in plan.kinds.iter().enumerate() {
         let x = *allocated(lpids, i)?;
-        let key = PageKey::Lpid(x);
-        loop {
-            let Some(res) = op.reserved.pop() else {
-                return Err(internal(
-                    "the split holds no reserved frame for a page it creates (S-STORE §5.4)",
-                ));
-            };
-            match pool.create(res, key, kind_of(*kind), e)? {
-                CreateOutcome::Created(made) => {
-                    // The context holds the page before anything can fail on
-                    // it (§9.2 item 1; card A-4a-C's rework, R2).
-                    op.new_pages.push(made);
-                    let made = op
-                        .new_pages
-                        .last_mut()
-                        .ok_or_else(|| internal("the split lost a page it had just made"))?;
-                    page::init_body(made, *kind)?;
-                    break;
-                }
-                // A frame holds an allocated LPID's page live: damage.
-                CreateOutcome::Exists(pin, res) => {
-                    op.alloc_pins.push(pin);
-                    op.reserved.push(res);
-                    return Err(StoreError::Corrupt(format!(
-                        "a frame holds LPID {x}'s page live where the allocator called the LPID \
-                         free (S-STORE §5.4, §9.2)"
-                    )));
-                }
-                // Being loaded: wait for that load holding the tree's
-                // latches and no map latch, then look again.
-                CreateOutcome::Loading(res) => {
-                    op.reserved.push(res);
-                    pool.wait_settled(key)?;
-                }
-            }
-        }
+        let made = create_page(op, x, kind_of(*kind), e)?;
+        // The context holds the page before anything can fail on it (§9.2
+        // item 1; card A-4a-C's rework, R2).
+        op.new_pages.push(made);
+        let made = op
+            .new_pages
+            .last_mut()
+            .ok_or_else(|| internal("the split lost a page it had just made"))?;
+        page::init_body(made, *kind)?;
     }
 
     // (2) The leaf: mutate, then the prune's marks, highest slot first
@@ -948,7 +1009,7 @@ fn split<'o, H: File, P: Primitives>(
             .first_mut()
             .ok_or_else(|| internal("the split made no page for the leaf's right half"))?;
         let leaf_lpid = leaf.lpid;
-        let sep = page::leaf_split_at(&mut leaf.page, right, (args.key, args.value), plan.leaf.m)
+        let sep = page::leaf_split_at(&mut leaf.page, right, cell, plan.leaf.m)
             .map_err(|err| drift_from("the leaf's split", err))?;
         if sep != plan.leaf.s1 {
             return Err(drift("the leaf's separator differs from the plan's"));
@@ -1043,7 +1104,7 @@ fn split<'o, H: File, P: Primitives>(
             )
         };
         copy_body(&root.page, a)?;
-        let sep = page::leaf_split_at(a, b, (args.key, args.value), plan.leaf.m)
+        let sep = page::leaf_split_at(a, b, cell, plan.leaf.m)
             .map_err(|err| drift_from("the leaf root's split", err))?;
         if sep != plan.leaf.s1 {
             return Err(drift("the leaf root's separator differs from the plan's"));

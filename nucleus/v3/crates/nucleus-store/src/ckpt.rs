@@ -45,7 +45,7 @@
 
 use nucleus_env::{Env, File, OpenMode};
 
-use crate::btree::BTree;
+use crate::btree::Directory;
 use crate::buf::{
     H_MIN, Hold, OWN_PINNING_THREADS, Pool, PoolConfig, PoolSizing, STEP2_RESERVE_FRAMES,
 };
@@ -649,7 +649,7 @@ fn create_with<E: Env, P: Primitives>(
         lowered.fanout,
         slots,
     )?);
-    let dir_root = BTree::create(&pool)?.root();
+    let dir_root = Directory::create(&pool)?.root();
     let fixed = Fixed {
         identity,
         dir_root,
