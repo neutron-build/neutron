@@ -110,8 +110,9 @@ fn entries(w: &World, root: u64) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
 
 /// `f` on a thread of its own, to its end: the caller may hold the gate, which
 /// one thread takes once.
-fn aside<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    thread::scope(|s| s.spawn(f).join()).unwrap()
+fn aside(f: impl FnOnce() -> Res + Send) -> Res {
+    let ended = thread::scope(|s| s.spawn(f).join());
+    ended.unwrap_or_else(|_| Err(invalid("the thread beside panicked")))
 }
 
 /// What an operation did under a hook: its answer and its events.
@@ -143,7 +144,8 @@ fn hooked(
             log.iter().filter(|e| at(e)).count()
         };
         if at(e) && n == nth {
-            aside(&act).unwrap();
+            let done = aside(&act);
+            assert!(done.is_ok(), "{done:?}");
         }
     };
     (Arc::new(hook), log)
@@ -156,13 +158,13 @@ fn during(
     at: impl Fn(&TreeEvent) -> bool + Send + Sync + 'static,
     nth: usize,
     act: impl Fn(&World) -> Res + Send + Sync + 'static,
-) -> Did {
-    let tree = w.dir.tree(X).unwrap().unwrap();
+) -> Res<Did> {
+    let tree = w.dir.tree(X)?.ok_or_else(|| invalid("no X"))?;
     let inner = Arc::clone(w);
     let (hook, log) = hooked(at, nth, move || act(&inner));
     let got = op.run(&LiveTree::new(&w.pool, &tree).with_hook(hook), u);
-    let log = std::mem::take(&mut *log.lock().unwrap());
-    Did { got, log }
+    let log = std::mem::take(&mut *log.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok(Did { got, log })
 }
 
 /// The event between the read of the entry and the pin.
@@ -308,7 +310,7 @@ fn drop_x(w: &World, then: Then) -> Res {
         Then::Chain => {
             y.insert(&ek(2, 5), &live(&[1; 6000])?, 0)?;
             let p = pin(&w.pool, PageKey::Lpid(r), &Hold::nothing())?;
-            let kind = page::read_header(&*p.latch_shared()?)?.kind;
+            let kind = page::read_header(&p.latch_shared()?)?.kind;
             assert_eq!(kind, Kind::Overflow, "the chain did not take {r}");
         }
     }
@@ -330,7 +332,7 @@ fn a_root_that_went_meanwhile_is_gone() {
     ] {
         for op in ALL {
             let w = world().unwrap();
-            let did = during(&w, (op, 2), named, 1, move |w| drop_x(w, then));
+            let did = during(&w, (op, 2), named, 1, move |w| drop_x(w, then)).unwrap();
             assert_eq!(did.got.as_ref().unwrap(), &Rooted::Gone, "{op:?} {then:?}");
             assert_eq!(did.names(), 1, "{op:?} {then:?}: {:?}", did.log);
             assert!(unmutated(&did.log), "{op:?} {then:?}: {:?}", did.log);
@@ -374,7 +376,7 @@ fn a_root_that_went_during_a_restart_is_gone() {
             let w = world().unwrap();
             evict_out(&w.pool, PageKey::Lpid(w.r)).unwrap();
             let at = if late { pinned } else { cold };
-            let did = during(&w, (op, 2), at, 1, move |w| drop_x(w, then));
+            let did = during(&w, (op, 2), at, 1, move |w| drop_x(w, then)).unwrap();
             assert_eq!(
                 did.got.as_ref().unwrap(),
                 &Rooted::Gone,
@@ -410,7 +412,7 @@ fn damage_under_an_unchanged_name_is_corrupt() {
             damage(&w).unwrap();
             // A name read too often ends the test, not the machine.
             let over = |_: &World| -> Res { Err(invalid("the name was read ten times")) };
-            let did = during(&w, (op, 2), named, 10, over);
+            let did = during(&w, (op, 2), named, 10, over).unwrap();
             assert!(
                 matches!(did.got, Err(StoreError::Corrupt(_))),
                 "{op:?} {what}: {:?}",
@@ -435,7 +437,8 @@ fn a_foreign_header_under_a_changed_name_is_gone() {
                 page::write_header(g, Kind::Overflow, 77, 1)
             })?;
             w.dir.set_state_for_tests(X, None).map(|_| ())
-        });
+        })
+        .unwrap();
         assert_eq!(did.got.as_ref().unwrap(), &Rooted::Gone, "{op:?}");
         assert_eq!(w.pool.poison().class(), None, "{op:?}");
     }
@@ -510,7 +513,8 @@ fn a_child_the_walk_freed_is_no_damage() {
                     w.dir.set_state_for_tests(X, Some(TreeState::Dropping))?;
                 }
                 unmap(&w.pool, kid)
-            });
+            })
+            .unwrap();
             let class = w.pool.poison().class();
             if dropped {
                 assert_eq!(did.got.as_ref().unwrap(), &Rooted::Gone, "{op:?}");

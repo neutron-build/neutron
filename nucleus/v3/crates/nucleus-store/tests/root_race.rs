@@ -13,7 +13,7 @@
 //!   the start, so the writers restart.
 //!
 //! All run under A-4c's latch-scope tracker (§5.3). Mutants
-//! ROOT-NAME-UNVALIDATED, ROOT-PIN-UNMAPPED-FATAL.
+//! ROOT-NAME-UNVALIDATED, ROOT-HEADER-MISMATCH-FATAL.
 
 mod btree_support;
 mod btree_wb_support;
