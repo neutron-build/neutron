@@ -245,6 +245,17 @@ fn choose<F: File>(file: Arc<F>) -> Result<(Header<F>, [MetaPlace; 4]), StoreErr
 }
 
 impl<F: File> ReadWrite<F> {
+    /// The meta places that this open could not read, by offset, with the error of
+    /// each. [`ReadWrite::begin_writes`] zeroes them, and what they held is gone: a
+    /// newer meta, perhaps.
+    pub fn unread(&self) -> Vec<(u64, EnvError)> {
+        let failed = |p: &MetaPlace| match &p.found {
+            Found::Failed(e) => Some((p.at, e.clone())),
+            Found::Bytes(_) => None,
+        };
+        self.places.iter().filter_map(failed).collect()
+    }
+
     /// What a read-write open does "immediately before its first other write"
     /// (§14 step 1), when it recovers from `from`, the newest meta or, in a
     /// fall-back from an image that failed before any write, the previous one: the

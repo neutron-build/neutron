@@ -733,7 +733,10 @@ fn an_unreadable_newest_meta() {
         let acts = d.acts().len();
         match opened {
             Ok(s) => {
-                assert_eq!(s.store.report.meta.ckpt_id, k - 1);
+                let r = &s.store.report;
+                assert_eq!(r.meta.ckpt_id, k - 1);
+                let unread: Vec<u64> = r.unread.iter().map(|(at, _)| *at).collect();
+                assert_eq!(unread, bad);
                 assert!(s.store.report.replayed.commits > 90);
                 s.judge(&past, true).unwrap();
             }

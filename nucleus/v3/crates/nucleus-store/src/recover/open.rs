@@ -46,7 +46,7 @@
 
 use std::sync::Arc;
 
-use nucleus_env::Env;
+use nucleus_env::{Env, EnvError};
 
 use super::header::open_read_write;
 use super::replay::Replayed;
@@ -103,6 +103,10 @@ pub struct Report {
     /// The image before that one. If its free set could not be read, there is no
     /// image to fall back to until the next checkpoint.
     pub previous: Previous,
+    /// The meta places that could not be read, by offset, with each error. The open
+    /// has zeroed them (§14 step 1, the fence): a newer meta may have been there.
+    /// An unreadable page 0 is not told yet (A-7d-B2-F2).
+    pub unread: Vec<(u64, EnvError)>,
     /// The WAL's valid end: what lay behind it is gone.
     pub valid_end: u64,
     /// The records between the meta's replay start and there.
@@ -227,6 +231,7 @@ where
     }
 
     // From here on the open writes.
+    let unread = header.unread();
     let _fenced = header.begin_writes(&**env, &meta)?;
 
     // Step 4.
@@ -258,6 +263,7 @@ where
         checkpointer,
         report: Report {
             previous,
+            unread,
             valid_end: facts.end,
             records: facts.records,
             replayed,
