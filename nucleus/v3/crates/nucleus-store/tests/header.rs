@@ -707,11 +707,11 @@ fn the_fence() {
 /// `t_sync_fail_restart` (a) to (c) and `t_meta_copies`' fence variants, as far as
 /// they need no replay. A life ends in the last checkpoint's meta: whole, or by a
 /// failed write or sync there. The next open cannot read some places, and ends in
-/// its fence or goes on. Then an open that reads everything runs its boot
-/// checkpoint. The power is cut after every call of the last life, and every state
-/// opens whole, with every acked commit; and once a fence has returned, no meta
-/// comes back that its open did not choose. Mutants FENCE-SKIP, META-NOT-REWRITTEN,
-/// FENCE-ZEROS-TRUSTED, FENCE-ONE-SYNC, FENCE-UNSYNCED.
+/// its fence, or it is itself the last. The last one runs its boot checkpoint. The
+/// power is cut after every call of it, and every state opens whole, with every
+/// acked commit; and once its fence has returned, no meta comes back that it did
+/// not choose. Mutants FENCE-SKIP, META-NOT-REWRITTEN, FENCE-ZEROS-TRUSTED,
+/// FENCE-ONE-SYNC, FENCE-UNSYNCED.
 #[test]
 fn no_meta_comes_back() {
     // The calls of the last checkpoint's steps 3 to 5 on the page file.
@@ -766,8 +766,9 @@ fn no_meta_comes_back() {
         let ((first, env, crash, len, acked), hidden, stop) = &pairs[i];
         let life = || format!("{first:?} failed, {hidden:04b} hidden, call {stop} failed");
         let hide = (0..4).filter(|b| hidden >> b & 1 == 1).map(|b| PLACES[b]);
-        let env = env.again();
-        env.blind(&hide.collect::<Vec<_>>());
+        let hide: Vec<_> = hide.collect();
+        let mut env = env.again();
+        env.blind(&hide);
         let Ok(open) = open_read_write(&env) else {
             return Ok((0, 0));
         };
@@ -775,12 +776,17 @@ fn no_meta_comes_back() {
         let calls = env.calls();
         env.fail_after(Some(*stop));
         let fenced = open.begin_writes(&env, &from).is_ok();
-        if fenced && env.calls() - calls < *stop {
-            // Every call of this fence was failed before.
-            return Ok((0, 0));
-        }
+        let made = env.calls() - calls;
         env.fail_after(None);
         env.blind(&[]);
+        if fenced && made + 1 < *stop {
+            return Ok((0, 0));
+        } else if fenced && made < *stop {
+            // Each call of this fence was the one that failed, or none was. Now
+            // the open that cannot read these places is the one that goes on.
+            env = pairs[i].0.1.again();
+            env.blind(&hide);
+        }
         let start = env.ops().len();
         let served = serve(&env, false).map_err(|e| format!("{}: {e:?}", life()))?;
         let ops = env.ops();
