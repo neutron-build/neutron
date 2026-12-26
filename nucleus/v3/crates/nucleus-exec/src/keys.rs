@@ -10,7 +10,8 @@
 //!   Their texts may differ, so who groups shows the first one that came.
 //! - **K3, NULL**: for order and for groups NULL is a value, the same as another NULL. For `=`
 //!   it is none: a join asks [`Keys::has_null`] and leaves such a row without a partner.
-//! - **K4** — nothing here raises, allocates or recurses. An error is a plan that is broken.
+//! - **K4** — nothing here raises, allocates or recurses. An error is a plan that is broken, as
+//!   one that asks for a row outside its vector: such a row is no NULL, and is like no other.
 //!
 //! The hash is no hash of PG 17's, and stands in no file: it may change from one release to the
 //! next.
@@ -111,7 +112,7 @@ impl Keys {
     {
         for (key, (kind, direction)) in self.keys.iter().enumerate() {
             let (a, b) = (a.column(key)?, b.column(key)?);
-            let order = match (a.is_null(row_a), b.is_null(row_b)) {
+            let order = match (is_null(a, row_a)?, is_null(b, row_b)?) {
                 (true, true) => Ordering::Equal,
                 (false, false) => {
                     let order = values(*kind, (a, row_a), (b, row_b))?;
@@ -150,7 +151,7 @@ impl Keys {
         V: Borrow<Vector>,
     {
         for key in 0..self.keys.len() {
-            if side.column(key)?.is_null(row) {
+            if is_null(side.column(key)?, row)? {
                 return Ok(true);
             }
         }
@@ -173,7 +174,7 @@ impl Keys {
         for (key, (kind, _)) in self.keys.iter().enumerate() {
             let column = side.column(key)?;
             for (hash, row) in into.iter_mut().zip(rows.clone()) {
-                *hash = if column.is_null(row) {
+                *hash = if is_null(column, row)? {
                     mix(*hash, NULL)
                 } else {
                     hashed(*kind, column, row, *hash)?
@@ -189,6 +190,15 @@ const JSONB: u32 = 3802;
 #[cold]
 fn no_value() -> ExecError {
     ExecError::Internal("a key of another type, or outside its vector")
+}
+
+/// [`Vector::is_null`] of a row that is there: that says NULL of one that is not.
+#[inline]
+fn is_null(vector: &Vector, row: usize) -> Result<bool, ExecError> {
+    if row * vector.stride() >= vector.len() {
+        return Err(no_value());
+    }
+    Ok(vector.is_null(row))
 }
 
 /// The cell of a row.
@@ -282,7 +292,7 @@ fn arrays(
     for at in 0..x.elements.len.min(y.elements.len) as usize {
         let a = (of_x, x.elements.start as usize + at);
         let b = (of_y, y.elements.start as usize + at);
-        let order = match (a.0.is_null(a.1), b.0.is_null(b.1)) {
+        let order = match (is_null(a.0, a.1)?, is_null(b.0, b.1)?) {
             (false, false) => scalars(kind, a, b)?,
             (x, y) => x.cmp(&y),
         };
@@ -462,7 +472,7 @@ fn hashed(kind: Kind, vector: &Vector, row: usize, hash: u64) -> Result<u64, Exe
     let Span { start, len } = cell(cells, vector, row)?.elements;
     (0..len as usize).try_fold(mix(hash, u64::from(len)), |hash, at| {
         let row = start as usize + at;
-        if elements.is_null(row) {
+        if is_null(elements, row)? {
             return Ok(mix(hash, NULL));
         }
         hashed_scalar(kind, elements, row, hash)

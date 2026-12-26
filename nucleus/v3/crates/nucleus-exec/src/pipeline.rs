@@ -74,15 +74,18 @@ pub enum Start {
 /// Its card proves it with the testkit's `Proof`.
 pub trait Operator: std::fmt::Debug + Send {
     /// Before the first row of a run (D6), with this run's parameters: evaluate what PG 17
-    /// evaluates before it asks for a row (LIMIT's and OFFSET's counts, a filter that reads no
-    /// column, a window frame's offset), and pull the other side of a join where the plan has
-    /// PG 17 read that first.
+    /// evaluates before it asks for a row (LIMIT's and OFFSET's counts, a one-time filter, a
+    /// window frame's offset), and pull the other side of a join where the plan has PG 17 read
+    /// that first. **A one-time filter** is a WHERE, a HAVING or an inner join's ON that reads no
+    /// column and no aggregate and calls nothing volatile: one with a volatile call is asked for
+    /// each row, or each group, and for none when there is none.
     ///
     /// **A sub-select goes with the expression that it stands in.** In one of those it is
     /// evaluated here, when the evaluation comes to it, and its error comes though there is no
-    /// row. Anywhere else (a filter that reads a column, an output, a sort key, HAVING) it
-    /// waits for the first row that comes to it, though it be one value for the whole run or a
-    /// table made once, and when none does, its error never shows.
+    /// row. Anywhere else (any other filter, an output, a sort key) it waits for the first row
+    /// that comes to it, though it be one value for the whole run or a table made once, and when
+    /// none does, its error never shows. What an index is searched for is the scan's, and is
+    /// evaluated without a row too.
     ///
     /// A join that PG 17 has ask for a row of its input first pulls the other side at the first
     /// `push` instead, so that the error of that row comes first and none of the other side's
