@@ -68,10 +68,10 @@ pub(super) struct Built {
 
 /// One statement's building.
 pub(super) struct Build<'a, 's> {
-    planner: Planner<'a>,
-    statement: &'s BoundStatement,
+    pub(super) planner: Planner<'a>,
+    pub(super) statement: &'s BoundStatement,
     /// The columns that the statement names, of each entry.
-    read: BTreeMap<usize, BTreeSet<u16>>,
+    pub(super) read: BTreeMap<usize, BTreeSet<u16>>,
     volatile: bool,
 }
 

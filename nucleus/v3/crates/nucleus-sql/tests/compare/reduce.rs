@@ -2,7 +2,7 @@
 //! still differ in the same way. All differences go one step together, for a batch costs what a
 //! statement does.
 
-use crate::case::{Body, Case, Expr, From, Query, Statement, Style};
+use crate::case::{Body, Case, Expr, From, Join, On, Query, Statement, Style};
 use crate::engine::{Answer, Engine};
 use crate::grammar::World;
 use crate::postgres::Postgres;
@@ -43,6 +43,49 @@ fn expr_steps(expr: &Expr) -> Vec<Expr> {
         }
     }
     all
+}
+
+fn from_steps(from: &From) -> Vec<From> {
+    match from {
+        From::Nothing => Vec::new(),
+        From::Table(name, Some(_)) => vec![From::Table(name.clone(), None)],
+        From::Table(..) => vec![From::Nothing],
+        From::Query(inner, alias) => {
+            let steps = query_steps(inner).into_iter();
+            let steps = steps.map(|inner| From::Query(Box::new(inner), alias.clone()));
+            std::iter::once(From::Nothing).chain(steps).collect()
+        }
+        From::Join(join) => {
+            let mut all = vec![join.left.clone(), join.right.clone()];
+            let mut step = |change: &dyn Fn(&mut Join)| {
+                let mut join = join.clone();
+                change(&mut join);
+                all.push(From::Join(join));
+            };
+            step(&|j| j.word = "JOIN");
+            let sides = |from| {
+                let steps = from_steps(from).into_iter();
+                steps.filter(|from| !matches!(from, From::Nothing))
+            };
+            sides(&join.left).for_each(|side| step(&|j| j.left = side.clone()));
+            sides(&join.right).for_each(|side| step(&|j| j.right = side.clone()));
+            if let On::Conditions(conditions) = &join.on {
+                for (n, (key, one)) in conditions.iter().enumerate() {
+                    let mut fewer = conditions.clone();
+                    fewer.remove(n);
+                    if fewer.iter().any(|(key, _)| *key) {
+                        step(&|j| j.on = On::Conditions(fewer.clone()));
+                    }
+                    for one in expr_steps(one) {
+                        let mut conditions = conditions.clone();
+                        conditions[n] = (*key, one);
+                        step(&|j| j.on = On::Conditions(conditions.clone()));
+                    }
+                }
+            }
+            all
+        }
+    }
 }
 
 fn query_steps(query: &Query) -> Vec<Query> {
@@ -109,27 +152,11 @@ fn query_steps(query: &Query) -> Vec<Query> {
                     select(&items, from, old, *distinct);
                 }
             }
-            match from {
-                From::Nothing => {}
-                From::Table(name, Some(_)) => {
-                    select(items, &From::Table(name.clone(), None), old, *distinct)
-                }
-                From::Table(..) => select(items, &From::Nothing, old, *distinct),
-                From::Query(inner, alias) => {
-                    select(items, &From::Nothing, old, *distinct);
-                    step(&|q| *q = (**inner).clone());
-                    for inner in query_steps(inner) {
-                        let from = From::Query(Box::new(inner), alias.clone());
-                        let (items, filter) = (items.clone(), filter.clone());
-                        let body = Body::Select {
-                            distinct: *distinct,
-                            items,
-                            from,
-                            filter,
-                        };
-                        step(&|q| q.body = body.clone());
-                    }
-                }
+            for from in from_steps(from) {
+                select(items, &from, old, *distinct);
+            }
+            if let From::Query(inner, _) = from {
+                step(&|q| *q = (**inner).clone());
             }
         }
         Body::Values(rows) => {

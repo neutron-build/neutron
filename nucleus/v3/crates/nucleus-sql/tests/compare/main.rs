@@ -532,9 +532,37 @@ fn a_line_excuses_only_what_it_names() {
             assert_eq!(told, Verdict::Differs, "{}: {sql}", line.name);
         }
     }
-    let join = of("SELECT 1 FROM g1 JOIN g2 ON true", "inner join", false);
-    let told = judge(&join, &error("0A000", "not supported yet: a join"));
+    let join = of("SELECT 1 FROM g1, g2 WHERE true", "cross join", false);
+    let without = "not supported yet: a join without an equality of its two sides";
+    let told = judge(&join, &error("0A000", without));
     assert!(matches!(told, Verdict::Meant(n) if INTENDED[n].name == "a join"));
+    // The rows of a join come in any order, and so do their errors; no answer is one of them.
+    let raised = [
+        error("22003", "a"),
+        error("22012", "b"),
+        error("42883", "c"),
+    ];
+    for (sql, one, other, meant) in [
+        ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, Some(1), true),
+        ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, None, false),
+        ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, Some(2), false),
+        ("SELECT 1 FROM g1", 0, Some(1), false),
+    ] {
+        let case = of(sql, "", false);
+        let answer =
+            |at: Option<usize>| at.map_or(Ok(case.fenced.clone()), |at| raised[at].clone());
+        for (theirs, ours) in [(Some(one), other), (other, Some(one))] {
+            // It is the fenced statement's error that counts: the other may be the planner's.
+            for plain in [theirs, None] {
+                let mut asked = case.clone();
+                asked.plain = answer(plain).unwrap();
+                asked.fenced = answer(theirs).unwrap();
+                let told = judge(&asked, &answer(ours));
+                let meant = meant || ours.is_none() && plain.is_none();
+                assert_eq!(told != Verdict::Differs, meant, "{sql} {told:?}");
+            }
+        }
+    }
     // A function without a kernel, and `SELECT *` where a table is.
     let text = error("0A000", "not supported yet: the function with OID 999999");
     assert_eq!(

@@ -1,0 +1,2715 @@
+# PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2), seed 1, 2 worlds of 60
+W
+T	g0	id	23	a	23	b	23	s	25	Mixed Case	16	select	25
+T	g1	id	23	a	23	b	23	s	25	Mixed Case	1043	select	23	f	25
+R	1	3	2147483647	1	1	0	1
+R	2	-1	46341	1	1	0	42
+R	3	2	-2147483648	0	1	\N	 3 
+T	g2	id	23	a	23	b	23	s	25	Mixed Case	1043	select	1043
+R	1	\N	1	1		42
+R	2	3	-1	1	\N	42
+R	3	2	2147483646	-7	1	42
+R	4	7	\N	 3 	x 	42
+R	5	1	46341	1	1	1
+R	6	7	10	0		x
+R	7	2	46341	42		1
+R	8	2	0	-7	1	\N
+R	9	2	\N	42	x	42
+T	g3	id	23	a	23	b	23	s	25	Mixed Case	16	select	1043	f	25
+R	1	3	-2147483647	42	f	42	0
+R	2	\N	0	42	f	 	 3 
+R	3	0	2147483647	42	t		42
+R	4	2	2147483646	-7	f		1
+R	5	7	7	\N	f	 	0
+R	6	7	10	 3 	f	42	42
+R	7	7	2147483647	\N	\N	42	\N
+G	CASE {U} WHEN {U} THEN {T} WHEN {U} THEN {T} ELSE {T} END
+G	FROM subquery
+G	FROM table
+G	LEFT JOIN
+G	ON keys
+G	RIGHT JOIN
+G	USING
+G	WHERE
+G	a join in a join
+G	a key of a join
+G	int4 < int4
+G	int4 = int4
+G	int4::text
+G	int4gt(int4, int4)
+Q	SELECT CASE CAST('t' AS boolean) WHEN v.x3 THEN false WHEN v.x3 THEN v.x3 ELSE false END AS x0, 0 AS y1 FROM (SELECT NULL::integer AS x0, j2."select"::text AS a1, '1'::character varying AS "Mixed Case2", ('7' < $1) AS x3 FROM g2 AS j1 LEFT JOIN (g1 AS j2 RIGHT JOIN g1 AS j3 USING (s) LEFT JOIN g0 AS j4 ON j2.b = j4.a) ON j1.a = j3.id WHERE int4gt(j2.b, j3.id)) v WHERE (x0 = x0)	-	\N	0 1 2 3 4 5 6 7 8 9 10 11 12 13
+P	23	-1
+C	x0	boolean	y1	integer
+G	({T} IN ({T}))
+G	({bool} AND {bool})
+G	({bool} IS TRUE)
+G	({bool} OR {bool})
+G	CASE WHEN {bool} THEN {T} WHEN {bool} THEN {T} END
+G	JOIN
+G	ON keys and conditions
+G	coalesce({T}, {T})
+G	int4 % int4
+G	int4 * int4
+G	int4 + int4
+G	int4 - int4
+G	int4 / int4
+G	int4 <= int4
+G	int4 <> int4
+G	int4 >= int4
+G	int4eq(int4, int4)
+G	nullif({T}, {T})
+Q	SELECT (coalesce(NULL::boolean, true) OR (true IN ($1))) AS y0, '42'::character varying, CASE WHEN (j2.b < j1.id) THEN (j1.b / j2.a) WHEN ('f' AND $2) THEN ($3 * j1.id) END AS "Mixed Case2", CASE int4eq(j1.a, j2.a) WHEN false THEN nullif(j1.b, j2.b) WHEN (j1.id <= j1.b) THEN j2.id ELSE (j2.id - j2.b) END AS id3 FROM g2 AS j1 JOIN g2 AS j2 ON ((false OR 'f') IS TRUE) AND j2.s = j1.s AND ((j1.id + j2.b) <> ($4 / j1.b)) WHERE (((j1.b % (-1)) <> (j1.b / j2.a)) AND (coalesce(j1.b, CAST('0' AS integer)) >= (j2.id * j2.id)))	-	\N	14 15 16 17 18 0 2 19 20 7 9 21 22 23 24 25 26 10 27 28 29 30 31
+P	16	f	16	f	23	\N	23	-1
+C	y0	boolean	varchar	character varying	Mixed Case2	integer	id3	integer
+G	({bool} AND {bool} AND {bool})
+G	({bool} OR {bool} OR {bool})
+G	CASE WHEN {bool} THEN {T} ELSE {T} END
+G	FETCH FIRST
+G	FULL JOIN
+G	VALUES
+G	coalesce({T}, {T}, {T})
+G	int4le(int4, int4)
+G	int4mul(int4, int4)
+G	text::integer
+G	text::text
+G	varchar::text
+Q	SELECT j3.b, j1.s AS "Mixed Case1", (coalesce(CASE WHEN j3."Mixed Case" THEN j1.id ELSE j3.b END, CASE WHEN 't' THEN 1 ELSE 2 END) % '0'::text::integer) AS x2 FROM g2 AS j1 LEFT JOIN ((SELECT (CASE WHEN v.id1 THEN $1 ELSE $2 END + int4mul(2, $3)) AS "Mixed Case0", CASE WHEN v.id1 THEN v.y0 ELSE v.y0 END::text AS x1, CASE WHEN v.id1 THEN ' '::character varying ELSE NULL::character varying END::text AS a2 FROM (SELECT j2.s::text AS y0, j1.column2 AS id1 FROM (VALUES (2, NULL::boolean, NULL) FETCH FIRST (NULL::integer) ROWS ONLY) j1 FULL JOIN g2 AS j2 ON (j1.column2 AND $4 AND $5) AND j1.column3 = j2.b) v WHERE int4le($6, CASE WHEN $7 THEN 1 WHEN v.id1 THEN '0' END)) j2 LEFT JOIN g3 AS j3 ON coalesce($8, j2."Mixed Case0", j2."Mixed Case0") = j3.a) ON j3.id = j1.a AND (true OR 'f' OR j3."Mixed Case")	-	\N	32 33 34 18 35 1 2 36 3 4 20 37 7 8 9 21 38 22 24 12 39 40 41 42 43
+P	23	7	23	-1	23	46341	16	t	16	\N	23	1	16	t	23	7
+M	FETCH FIRST, a parenthesis
+E	42883	operator does not exist: text = integer
+G	({T} IS NOT NULL)
+G	({T} IS NULL)
+G	bool <> bool
+G	bool = bool
+G	bool::boolean
+G	booleq(bool, bool)
+G	int4ne(int4, int4)
+Q	SELECT CASE WHEN j1."Mixed Case" THEN coalesce('0'::text, CASE WHEN j4."Mixed Case" THEN j4.f ELSE j4.f END) WHEN (NULL::boolean <> j1."Mixed Case") THEN CASE WHEN (j1.b <> 0) THEN j1.s::text ELSE j4.f::text END END AS id0 FROM g3 AS j1 JOIN ((SELECT CASE WHEN a1::boolean THEN ("Mixed Case0" - CAST('2' AS integer)) WHEN booleq(false, CAST('f' AS boolean)) THEN CASE WHEN a1 THEN "Mixed Case0" WHEN a1 THEN 7 END END AS x0, coalesce(coalesce('42', $1), '1_000'::text, CASE a1 WHEN $2 THEN $3 WHEN 'f' THEN '0'::text ELSE 'no'::text END) AS "Mixed Case1" FROM (SELECT CASE (j1.s IS NOT NULL) WHEN int4ne(CAST('1' AS integer), j1.id) THEN coalesce($4, j1.a) WHEN ($5 IS NULL) THEN CASE j2."Mixed Case" WHEN j2."Mixed Case" THEN j2.b WHEN true THEN CAST('2' AS integer) ELSE CAST('7' AS integer) END ELSE j1.a END AS "Mixed Case0", (j1.b >= ((-1) - $6)) AS a1 FROM g2 AS j1 FULL JOIN g3 AS j2 ON j2.b = CASE WHEN $7 THEN '46341' ELSE j1.id END) v) j2 LEFT JOIN g3 AS j3 ON (j3.id >= CAST('0' AS integer)) AND j2."Mixed Case1" = j3.s) ON j1."Mixed Case" = j3."Mixed Case" JOIN g3 AS j4 ON j4.id = j2.x0 AND ((j3.a <= j1.b) AND (j1."Mixed Case" IS NOT NULL)) WHERE booleq(NULL::boolean, (j1."Mixed Case" = j1."Mixed Case"))	-	\N	44 45 15 34 18 0 1 2 36 19 3 4 20 7 8 9 46 47 48 49 21 38 25 27 28 29 50 42
+P	25	-7	16	t	25	-7	23	2	1043	42	23	2	16	f
+C	id0	text
+G	({T} IS NOT DISTINCT FROM {T})
+G	int4::integer
+Q	SELECT (j2.b / j2.a::integer) AS y0, j2.s FROM (SELECT (46341 - j1.b) AS y0, (j2.a + j1.a) AS a1, nullif(j2.a, j2.b) AS id2 FROM g2 AS j1 LEFT JOIN g2 AS j2 USING (s)) j1 RIGHT JOIN g1 AS j2 ON j1.a1 = j2.b AND nullif(j1.id2, j1.y0) = j2.id WHERE (j2.a IS NOT DISTINCT FROM j1.a1)	-	\N	51 1 2 3 4 5 6 7 9 24 25 26 52 31
+C	y0	integer	s	text
+G	(NOT {bool})
+G	({T} IS DISTINCT FROM {T})
+G	NATURAL
+G	int4 > int4
+G	int4mi(int4, int4)
+Q	SELECT ('-1' <> $1), CAST('2' AS integer) FROM (SELECT int4ne(3, x0) AS a0, NULL::text AS x1, x1 AS y2, CAST('42' AS text) AS x3 FROM (SELECT int4mi(($2 * j3.a), j3.s::integer) AS x0, (CASE WHEN j4."Mixed Case" THEN j2.id WHEN j4."Mixed Case" THEN j4.b END = j4.a) AS x1 FROM (SELECT (CASE "Mixed Case" WHEN ('x' IS NULL) THEN CASE WHEN true THEN id ELSE 10 END WHEN int4ne(b, id) THEN q.a ELSE CASE id WHEN id THEN $3 WHEN q.a THEN q.a ELSE b END END + CAST(NULL AS integer)) AS a0, coalesce(id::text, CASE WHEN (false = "Mixed Case") THEN coalesce("select", q.s) WHEN (NOT "Mixed Case") THEN '0'::text::text END) AS "Mixed Case1", CASE WHEN "Mixed Case" THEN ((q.a % NULL::integer) > 2) WHEN int4gt(q.a, CASE id WHEN q.a THEN '7' WHEN (-2147483648) THEN id ELSE 2147483647 END) THEN (int4eq($4, NULL::integer) IS DISTINCT FROM (q.a > $5)) END AS "Mixed Case2" FROM g0 AS q) j1 LEFT JOIN (g0 AS j2 NATURAL JOIN g0 AS j3 LEFT JOIN g0 AS j4 ON j3.b = j4.a) ON ((j4.b IS DISTINCT FROM j3.id) IS NOT DISTINCT FROM (j2.b = j4.id)) AND j3.b = j1.a0 AND (j3."Mixed Case" AND j1."Mixed Case2") AND j1.a0 = j3.id WHERE (CASE WHEN (j2."Mixed Case" IS NULL) THEN CASE j2.b WHEN 1 THEN CAST('x' AS character varying) WHEN j4.a THEN $6 ELSE 'x'::character varying END ELSE $7 END IS NULL)) v WHERE (((x0 * 2147483647) % CASE WHEN x1 THEN x0 ELSE x0 END) = (nullif(NULL::integer, x0) + CASE WHEN x1 THEN $8 ELSE x0 END))) v	-	\N	53 54 51 45 15 34 18 0 1 2 19 3 55 4 20 7 8 9 47 21 22 23 24 28 11 56 12 30 13 57 50 31 41 42
+P	23	0	23	3	23	2	23	3	23	-2147483648	1043	\N	1043	1	23	0
+C	?column?	boolean	int4	integer
+G	({bool} IS FALSE)
+G	int4pl(int4, int4)
+Q	SELECT CASE WHEN 'f' THEN '-7'::text ELSE j2.f END AS y0, j1.column2, (j1.column1 / 0), int4pl(j3.a, j2.b) FROM (VALUES ($1, '1'::text, 2147483647), (7, ' 3 '::text, $2), (7, ' 3 '::text, NULL::integer), (0, '1'::text, CAST('2' AS integer))) j1 JOIN g3 AS j2 ON j2.b = j1.column3 AND j1.column2::integer = j2.a AND CASE WHEN false THEN $3 ELSE j2."Mixed Case" END FULL JOIN g2 AS j3 ON booleq(CASE $4 WHEN j2.a THEN j2."Mixed Case" WHEN $5 THEN j2."Mixed Case" ELSE j2."Mixed Case" END, j2."Mixed Case") AND j2.s = CASE false WHEN false THEN '1'::text WHEN $6 THEN j3.s ELSE j3.s END AND ((j2."Mixed Case" <> j2."Mixed Case") AND (j2."Mixed Case" IS FALSE))	-	\N	15 58 34 0 1 2 36 19 20 37 8 9 46 49 26 59 41
+P	23	2	23	0	16	t	23	0	23	2	16	t
+M	as written
+E	0A000	FULL JOIN is only supported with merge-joinable or hash-joinable join conditions
+F	SELECT CASE WHEN $1 THEN CAST($2 AS text) ELSE j2.f END AS y0, j1.column2, (j1.column1 / $3), int4pl(j3.a, j2.b) FROM (WITH m1 AS MATERIALIZED (VALUES ($4, CAST($5 AS text), $6), ($7, CAST($8 AS text), $9), ($10, CAST($11 AS text), CAST($12 AS integer)), ($13, CAST($14 AS text), CAST($15 AS integer))) SELECT * FROM m1 OFFSET 0) j1 JOIN g3 AS j2 ON j2.b = j1.column3 AND j1.column2::integer = j2.a AND CASE WHEN num_nulls(j1, j2) >= 0 THEN (CASE WHEN $16 THEN $17 ELSE j2."Mixed Case" END) IS TRUE ELSE false END FULL JOIN g2 AS j3 ON j2.s = CASE $18 WHEN $19 THEN CAST($20 AS text) WHEN $21 THEN j3.s ELSE j3.s END AND CASE WHEN num_nulls(j1, j2, j3) >= 0 THEN CASE WHEN booleq(CASE $22 WHEN j2.a THEN j2."Mixed Case" WHEN $23 THEN j2."Mixed Case" ELSE j2."Mixed Case" END, j2."Mixed Case") THEN CASE WHEN (j2."Mixed Case" <> j2."Mixed Case") THEN ((j2."Mixed Case" IS FALSE)) IS TRUE ELSE false END ELSE false END ELSE false END
+P	705	f	25	-7	23	0	23	2	25	1	23	2147483647	23	7	25	 3 	23	0	23	7	25	 3 	23	\N	23	0	25	1	23	2	16	f	16	t	16	f	16	f	25	1	16	t	23	0	23	2
+C	y0	text	column2	text	?column?	integer	int4pl	integer
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+r	\N	\N	\N	\N
+G	INSERT
+G	LIMIT
+G	OFFSET
+G	boolne(bool, bool)
+G	int4div(int4, int4)
+G	text::boolean
+Q	INSERT INTO g3 SELECT ((0 % j1.id) / CASE WHEN j3.a2 THEN j2.column1 WHEN 't' THEN 0 END) AS "Mixed Case0", int4div(CASE WHEN j3.a2 THEN j2.column2 WHEN j3.a2 THEN j1.id END, (j1.a * $1)) AS id1, CAST('1' AS integer) AS a2, CASE WHEN j3.a2 THEN 46341 WHEN j3.a2 THEN (-2147483647) END::text AS "Mixed Case3", boolne(true, (CAST('1' AS integer) <= j2.column1)) AS x4, CASE WHEN (NULL::integer = j1.a) THEN coalesce(j1."Mixed Case", j1."Mixed Case", j1."Mixed Case") WHEN true THEN coalesce(j1."select", j1."Mixed Case") END AS x5, j1."Mixed Case"::text::text AS id6 FROM g2 AS j1 FULL JOIN ((VALUES (1, $2), (2, CAST('7' AS integer)), (0, $3), (2147483647, '-2147483648') OFFSET 1) j2 FULL JOIN (SELECT CASE CAST('t' AS boolean) WHEN $4 THEN 1 WHEN true THEN b ELSE 2 END AS "Mixed Case0", int4mi(a, (-1)) AS id1, ("select" >= CAST('1' AS integer)) AS a2 FROM g1 AS q WHERE int4ne('-1', 7) LIMIT 3 OFFSET 1) j3 ON j2.column2 = j3.id1 AND NULL::text::boolean AND (j3."Mixed Case0" <= j2.column2)) ON j1.id = j2.column1 AND ($5 IS NULL)	-	g3	45 18 0 1 2 36 60 61 62 20 37 7 8 9 63 21 38 22 23 26 27 11 29 12 64 57 50 65 42 43
+P	23	10	23	-1	23	3	16	\N	16	f
+M	writes
+E	22012	division by zero
+G	({T} BETWEEN {T} AND {T})
+G	ORDER BY
+G	UNION
+G	int4lt(int4, int4)
+G	int8(int4)
+G	text::character varying
+G	varchar::character varying
+Q	SELECT NULL AS x0 FROM g0 AS j1 FULL JOIN (SELECT ($1 * CAST(NULL AS integer)) AS "Mixed Case0", $2 AS x1 FROM ((SELECT (NOT ((b <> id) = "Mixed Case")) AS x0, int8(id) AS "Mixed Case1", CASE WHEN int4lt((-1), a) THEN CASE WHEN "Mixed Case" THEN "select" WHEN CAST('t' AS boolean) THEN g0.s END ELSE coalesce(g0.s, "select") END::character varying AS a2 FROM g0) UNION (SELECT CAST('f' AS boolean) AS id0, int8(CASE WHEN $3 THEN 0 WHEN true THEN CAST('7' AS integer) END) AS a1, "Mixed Case"::character varying::character varying AS x2 FROM g1 WHERE (CASE WHEN false THEN g1."select" ELSE b END BETWEEN $4 AND int4pl(0, $5)) ORDER BY 1 DESC, 2 DESC NULLS LAST, 3 DESC NULLS LAST)) v WHERE (CASE x0 WHEN 't' THEN 0 WHEN x0 THEN NULL::integer ELSE '-1' END = '2'::integer)) j2 ON j1.b = j2."Mixed Case0"	-	\N	53 66 34 18 0 1 2 36 4 67 68 7 9 47 21 23 28 11 52 69 59 70 71 72
+P	23	0	23	2147483646	16	\N	23	3	23	1
+M	set operations
+C	x0	text
+G	UNION ALL
+Q	SELECT CASE WHEN ((v.a0 = v.a0) <> NULL::boolean) THEN ((v.a0 % v.a0) - v.a0) WHEN (CASE v.a0 WHEN v.a0 THEN v.a0 WHEN v.a0 THEN v.a0 ELSE v.a0 END <= ('3' - v.a0)) THEN (int4mi(v.a0, v.a0) + CASE v.a2 WHEN v.a2 THEN 3 WHEN 'NULL'::character varying THEN v.a0 ELSE v.a0 END) END AS a0, true, coalesce(v.a2, coalesce(v.a2, v.a2, v.a2))::character varying FROM ((SELECT CASE WHEN ($1 <= CASE WHEN $2 THEN j2.id ELSE j1.b END) THEN j1.a ELSE coalesce(0, (2 / 2)) END AS a0, CASE WHEN (CASE WHEN 't' THEN j2.id ELSE 3 END IS NULL) THEN j1.f WHEN ((j2.b IS NOT DISTINCT FROM j2.id) AND 'f') THEN j1.f END AS id1, coalesce(CASE WHEN (false IS NOT DISTINCT FROM false) THEN j2."Mixed Case"::character varying WHEN ($3 <> j2.a) THEN j2."Mixed Case"::character varying END, CASE WHEN $4 THEN j2."select"::character varying ELSE CASE WHEN true THEN j2."select" WHEN true THEN j1."Mixed Case" END END) AS a2 FROM g1 AS j1 JOIN g2 AS j2 ON j2.b = j1.b AND (j2."Mixed Case" IS NOT NULL) RIGHT JOIN (SELECT CASE WHEN "Mixed Case" THEN CASE NULL::boolean WHEN ("Mixed Case" IS NOT DISTINCT FROM $5) THEN b WHEN int4gt(id, 7) THEN (b + id) ELSE b END ELSE CASE WHEN (id < b) THEN nullif(CAST(NULL AS integer), a) ELSE ($6 * (-1)) END END AS a0, coalesce(CASE coalesce((-1), id, a) WHEN CASE WHEN true THEN b ELSE a END THEN (id - b) WHEN int4pl(a, id) THEN CAST('46341' AS integer) ELSE (id + 3) END, CASE WHEN (false IS DISTINCT FROM true) THEN (id - id) ELSE '7' END) AS x1 FROM g3) j3 ON j3.x1 = j1."select" WHERE int4gt((j1.a + j1.b), int4pl(CAST('3' AS integer), $7))) UNION ALL (VALUES (($8 * $9), 'x'::character varying::text, CASE WHEN false THEN 'x'::character varying WHEN true THEN $10 END))) v	-	\N	54 51 44 45 15 34 18 0 1 2 19 4 20 5 73 37 7 8 9 46 21 38 22 23 24 25 26 10 27 28 11 13 57 59 31 72 43
+P	23	-1	16	\N	23	\N	16	f	16	f	23	0	23	-1	23	-1	23	-1	1043	\N
+M	set operations
+E	22003	integer out of range
+F	SELECT CASE WHEN ((v.a0 = v.a0) <> CAST($1 AS boolean)) THEN ((v.a0 % v.a0) - v.a0) WHEN (CASE v.a0 WHEN v.a0 THEN v.a0 WHEN v.a0 THEN v.a0 ELSE v.a0 END <= ($2 - v.a0)) THEN (int4mi(v.a0, v.a0) + CASE v.a2 WHEN v.a2 THEN $3 WHEN CAST($4 AS character varying) THEN v.a0 ELSE v.a0 END) END AS a0, $5, coalesce(v.a2, coalesce(v.a2, v.a2, v.a2))::character varying FROM (WITH m1 AS MATERIALIZED ((SELECT CASE WHEN ($6 <= CASE WHEN $7 THEN j2.id ELSE j1.b END) THEN j1.a ELSE coalesce($8, ($9 / $10)) END AS a0, CASE WHEN (CASE WHEN $11 THEN j2.id ELSE $12 END IS NULL) THEN j1.f WHEN ((j2.b IS NOT DISTINCT FROM j2.id) AND $13) THEN j1.f END AS id1, coalesce(CASE WHEN ($14 IS NOT DISTINCT FROM $15) THEN j2."Mixed Case"::character varying WHEN ($16 <> j2.a) THEN j2."Mixed Case"::character varying END, CASE WHEN $17 THEN j2."select"::character varying ELSE CASE WHEN $18 THEN j2."select" WHEN $19 THEN j1."Mixed Case" END END) AS a2 FROM g1 AS j1 JOIN g2 AS j2 ON j2.b = j1.b AND CASE WHEN num_nulls(j1, j2) >= 0 THEN ((j2."Mixed Case" IS NOT NULL)) IS TRUE ELSE false END RIGHT JOIN (WITH m2 AS MATERIALIZED (SELECT CASE WHEN "Mixed Case" THEN CASE CAST($20 AS boolean) WHEN ("Mixed Case" IS NOT DISTINCT FROM $21) THEN b WHEN int4gt(id, $22) THEN (b + id) ELSE b END ELSE CASE WHEN (id < b) THEN nullif(CAST($23 AS integer), a) ELSE ($24 * $25) END END AS a0, coalesce(CASE coalesce($26, id, a) WHEN CASE WHEN $27 THEN b ELSE a END THEN (id - b) WHEN int4pl(a, id) THEN CAST($28 AS integer) ELSE (id + $29) END, CASE WHEN ($30 IS DISTINCT FROM $31) THEN (id - id) ELSE $32 END) AS x1 FROM g3) SELECT * FROM m2 OFFSET 0) j3 ON j3.x1 = j1."select" WHERE CASE WHEN num_nulls(j1, j2, j3) >= 0 THEN (int4gt((j1.a + j1.b), int4pl(CAST($33 AS integer), $34))) IS TRUE ELSE false END) UNION ALL (VALUES (($35 * $36), CAST($37 AS character varying)::text, CASE WHEN $38 THEN CAST($39 AS character varying) WHEN $40 THEN $41 END))) SELECT * FROM m1 OFFSET 0) v
+P	16	\N	705	3	23	3	1043	NULL	16	t	23	-1	16	\N	23	0	23	2	23	2	705	t	23	3	705	f	16	f	16	f	23	\N	16	f	16	t	16	t	16	\N	16	f	23	7	23	\N	23	0	23	-1	23	-1	16	t	23	46341	23	3	16	f	16	t	705	7	23	3	23	-1	23	-1	23	-1	1043	x	16	f	1043	x	16	t	1043	\N
+C	a0	integer	?column?	boolean	coalesce	character varying
+r	1	t	\N
+G	INTERSECT
+G	int4ge(int4, int4)
+Q	SELECT nullif((j1.b % j1.b), (j1.b % j1.b))::text, (j1."Mixed Case" <> booleq(int4ge(j1.b, j2.a0), j1."Mixed Case"::boolean)) AS id1 FROM g3 AS j1 LEFT JOIN ((SELECT int4mi($1, '3') AS a0, (CAST('2147483647' AS integer) * $2) AS id1 FROM (SELECT (q."Mixed Case" = $3) AS y0 FROM g3 AS q WHERE (b >= CASE WHEN q."Mixed Case" THEN id WHEN true THEN NULL::integer END)) v WHERE int4ge((-1), CASE WHEN false THEN (-1) ELSE CAST('3' AS integer) END)::boolean) INTERSECT (SELECT coalesce(($4 + j2.id), CASE WHEN j4."Mixed Case" THEN j1.b ELSE $5 END) AS y0, int4mi(CASE WHEN j3."Mixed Case" THEN j2.a WHEN 'f' THEN j4.a END, coalesce(CAST('1' AS integer), j4.id, $6)) AS id1 FROM g0 AS j1 LEFT JOIN (g3 AS j2 FULL JOIN g3 AS j3 ON j2.b = j3.a) ON boolne(false, j2."Mixed Case") AND j2.a = coalesce(3, NULL, j1.id) AND j1.id = j3.id JOIN g3 AS j4 ON j4.s = j1."select" AND j2.b = j4.a AND (true AND j2."Mixed Case") WHERE (j1.b IS NOT NULL))) j2 ON j2.a0 = j1.a	-	\N	44 15 34 18 1 2 36 74 19 3 4 20 7 8 9 46 47 48 49 63 21 38 22 23 24 29 12 75 57 31
+P	23	0	23	2	16	f	23	1	23	0	23	-1
+M	set operations
+E	22003	integer out of range
+F	SELECT nullif((j1.b % j1.b), (j1.b % j1.b))::text, (j1."Mixed Case" <> booleq(int4ge(j1.b, j2.a0), j1."Mixed Case"::boolean)) AS id1 FROM g3 AS j1 LEFT JOIN (WITH m1 AS MATERIALIZED ((SELECT int4mi($1, $2) AS a0, (CAST($3 AS integer) * $4) AS id1 FROM (WITH m2 AS MATERIALIZED (SELECT (q."Mixed Case" = $5) AS y0 FROM g3 AS q WHERE ((b >= CASE WHEN q."Mixed Case" THEN id WHEN $6 THEN CAST($7 AS integer) END)) IS TRUE) SELECT * FROM m2 OFFSET 0) v WHERE (int4ge($8, CASE WHEN $9 THEN $10 ELSE CAST($11 AS integer) END)::boolean) IS TRUE) INTERSECT (SELECT coalesce(($12 + j2.id), CASE WHEN j4."Mixed Case" THEN j1.b ELSE $13 END) AS y0, int4mi(CASE WHEN j3."Mixed Case" THEN j2.a WHEN $14 THEN j4.a END, coalesce(CAST($15 AS integer), j4.id, $16)) AS id1 FROM g0 AS j1 LEFT JOIN (g3 AS j2 FULL JOIN g3 AS j3 ON j2.b = j3.a) ON j2.a = coalesce($17, $18, j1.id) AND j1.id = j3.id AND CASE WHEN num_nulls(j1, j2, j3) >= 0 THEN (boolne($19, j2."Mixed Case")) IS TRUE ELSE false END JOIN g3 AS j4 ON j4.s = j1."select" AND j2.b = j4.a AND CASE WHEN num_nulls(j1, j2, j3, j4) >= 0 THEN CASE WHEN $20 THEN (j2."Mixed Case") IS TRUE ELSE false END ELSE false END WHERE CASE WHEN num_nulls(j1, j2, j3, j4) >= 0 THEN CASE WHEN $21 THEN CASE WHEN j2."Mixed Case" THEN ((j1.b IS NOT NULL)) IS TRUE ELSE false END ELSE false END ELSE false END)) SELECT * FROM m1 OFFSET 0) j2 ON j2.a0 = j1.a
+P	23	0	705	3	23	2147483647	23	2	16	f	16	t	23	\N	23	-1	16	f	23	-1	23	3	23	1	23	0	705	f	23	1	23	-1	23	3	705	\N	16	f	16	t	16	t
+E	22012	division by zero
+G	two errors in a join
+Q	SELECT CASE r.id WHEN 1 THEN 1 / (r.id - 1) ELSE 2147483647 + r.id END FROM g3 AS l FULL JOIN g1 AS r ON l.id = 0 - r.id	-	\N	76
+M	another error of a join
+E	22003	integer out of range
+G	a long join
+Q	SELECT l.id, r.id FROM g3 AS l FULL JOIN g3 AS r ON l.id = r.id + 5	-	\N	77
+C	id	integer	id	integer
+r	\N	3
+r	\N	4
+r	\N	5
+r	\N	6
+r	\N	7
+r	1	\N
+r	2	\N
+r	3	\N
+r	4	\N
+r	5	\N
+r	6	1
+r	7	2
+Q	SELECT l.id, r.id FROM g1 AS l LEFT JOIN g3 AS r ON l.a = r.a AND r.id <> 1027	-	\N	77
+C	id	integer	id	integer
+r	1	1
+r	2	\N
+r	3	4
+Q	SELECT int4mi((j2.b * j2.id), nullif(j1.a, j1.a)) AS "Mixed Case0", j1.b AS "Mixed Case1", ($1 / j1.id) FROM g3 AS j1 FULL JOIN g0 AS j2 ON ((j2.b % j1.a) >= j1.b) AND j1.id = j2.a	-	\N	2 36 20 9 22 23 26 29 57 31
+P	23	7
+C	Mixed Case0	integer	Mixed Case1	integer	?column?	integer
+r	\N	-2147483647	7
+r	\N	0	3
+r	\N	10	1
+r	\N	2147483646	1
+r	\N	2147483647	1
+r	\N	2147483647	2
+r	\N	7	1
+Q	SELECT CASE WHEN int4ne(2::integer, ($1 + j3.a)) THEN (CASE WHEN j1."Mixed Case" THEN j1.b WHEN j1."Mixed Case" THEN j1.b END - ($2 / j3.b)) ELSE j1.id END AS a0 FROM g0 AS j1 FULL JOIN (g1 AS j2 LEFT JOIN g2 AS j3 ON j2.b = j3.a AND true AND j2."Mixed Case" = j3.s::character varying AND ($3 >= j3.id)) ON int4ne(int4mi(j2.b, j1.id), j3.b) AND int4mi(7, j1.a) = j3.a	-	\N	34 18 2 36 3 20 8 9 24 25 26 29 52 57 50 71
+P	23	\N	23	0	23	3
+C	a0	integer
+r	\N
+r	\N
+r	\N
+G	({bool} IS NOT FALSE)
+Q	SELECT (j1.a2 % j1.a2) FROM (SELECT CASE ('f' IS TRUE) WHEN true THEN int4mul(0, b) WHEN CAST('f' AS boolean) THEN int4mul(1, a) ELSE coalesce(b, q.id) END AS x0, (coalesce(a, 0) < ($1 - b)) AS "Mixed Case1", int4mul(coalesce(a, a), (q.id % b)) AS a2 FROM g2 AS q WHERE booleq(false, CAST('t' AS boolean)) LIMIT $2) j1 FULL JOIN g3 AS j2 ON j2.b = j1.x0 AND (j2.b IS NOT NULL) AND (($3 AND j2."Mixed Case") IS NOT FALSE)	-	\N	44 15 78 16 0 1 2 36 61 20 7 9 49 21 22 25 10 40
+P	23	7	23	1	16	t
+C	?column?	integer
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT CASE (CAST(NULL AS integer) * 0) WHEN j1.id THEN CASE j1.id WHEN j1.b THEN j3.y1 WHEN j3.y1 THEN $1 ELSE j2.id END WHEN (j1.a * j1.id) THEN j2.b ELSE (j2.a % 10) END, CAST(NULL AS bigint) AS "Mixed Case1" FROM g1 AS j1 FULL JOIN (g3 AS j2 RIGHT JOIN (SELECT CASE true WHEN false THEN (-1) WHEN false THEN b ELSE $2 END AS id0, ' 3 '::text::integer AS y1 FROM g1) j3 ON j2.a = j3.y1 AND j2."Mixed Case") ON j1.f = j2.s WHERE int4le(CASE WHEN j2."Mixed Case" THEN j1.id ELSE 0 END, j1.s::integer)	-	\N	34 0 1 2 36 4 20 5 7 8 9 22 23 39 41
+P	23	7	23	3
+C	case	integer	Mixed Case1	bigint
+r	\N	\N
+r	\N	\N
+r	\N	\N
+Q	SELECT false FROM g0 AS j1 FULL JOIN g3 AS j2 ON j1.id = j2.a AND (j2."Mixed Case" IS FALSE) AND (NOT j1."Mixed Case")	-	\N	53 58 2 36 20 9
+C	?column?	boolean
+r	f
+r	f
+r	f
+r	f
+r	f
+r	f
+r	f
+Q	SELECT int8(j1.b) AS id0 FROM g3 AS j1 FULL JOIN (SELECT g0.b::integer AS id0, g0.s::text AS y1, CASE g0."Mixed Case" WHEN g0."Mixed Case" THEN g0.b WHEN $1 THEN id ELSE id END AS "Mixed Case2" FROM g0 LIMIT 4) j2 ON CASE (j1."Mixed Case" <> j1."Mixed Case") WHEN int4eq(j1.b, j1.b) THEN (j1."Mixed Case" IS NULL) WHEN (CAST('t' AS boolean) = true) THEN (j2."Mixed Case2" BETWEEN '1' AND j1.b) ELSE int4ne(j1.b, j2.id0) END AND (j1.b > nullif(CAST('3' AS integer), j1.id)) AND j1.b = (j2."Mixed Case2" * $2)	-	\N	66 45 0 1 2 36 61 20 9 46 47 23 56 52 30 50 70 31 42
+P	16	t	23	7
+C	id0	bigint
+r	-2147483647
+r	0
+r	10
+r	2147483646
+r	2147483647
+r	2147483647
+r	7
+Q	SELECT int4eq(((0 % 2) * coalesce(CAST('0' AS integer), j2.a)), j1.a), $1 AS id1, coalesce('x '::character varying, j2.s::character varying)::text FROM g2 AS j1 NATURAL FULL JOIN g2 AS j2 WHERE ('-7'::text IS NOT NULL)	-	\N	44 2 36 55 7 21 22 23 30 71 43
+P	16	f
+C	int4eq	boolean	id1	boolean	coalesce	text
+r	\N	f	x 
+r	\N	f	x 
+r	\N	f	x 
+r	\N	f	x 
+r	\N	f	x 
+r	\N	f	x 
+r	f	f	x 
+r	f	f	x 
+r	f	f	x 
+r	f	f	x 
+r	f	f	x 
+r	f	f	x 
+r	f	f	x 
+r	f	f	x 
+G	int4mod(int4, int4)
+Q	SELECT (int4mi(nullif(j2."select", $1), coalesce(j2.id, 0, j1.id)) / CASE WHEN int4le(j1.id, j2.id) THEN coalesce(j2.id, j2.b) WHEN int4gt(j1.a, j1.b) THEN (j2.a % j1.a) END), (j1.a % CASE WHEN j1.f::boolean THEN CASE j1."Mixed Case" WHEN j1."Mixed Case" THEN 7 WHEN j1."Mixed Case" THEN (-1) ELSE CAST('2' AS integer) END ELSE CASE j2."select" WHEN 3 THEN j2."select" WHEN j2.b THEN j2.a ELSE $2 END END) AS id1, int4div(int4mod(CASE WHEN j1."Mixed Case" THEN CAST('2147483647' AS integer) WHEN true THEN 10 END, ((-2147483647) % j1.a)), $3) FROM g3 AS j1 FULL JOIN g1 AS j2 ON j1.id = j2.id AND j1."select" = j2."Mixed Case" WHERE (j1."Mixed Case" IS NULL)	-	\N	45 34 18 0 2 36 4 7 9 21 38 22 26 64 13 39 57 79 31 65
+P	23	\N	23	7	23	2
+C	?column?	integer	id1	integer	int4div	integer
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	0	0
+Q	SELECT j1.a, nullif(int4mi(j2.id, j1.b), 3)::text AS y1, (((j1.b = j2.a) AND CAST('t' AS boolean)) = (NOT (j1.id < j2.id))) AS a2 FROM g1 AS j1 FULL JOIN g2 AS j2 ON ($1 AND (j1."select" > j2.b) AND (CAST('0' AS integer) < j2.b)) AND j1."Mixed Case" = j2."select"	-	\N	53 32 15 2 36 20 9 47 10 11 56 12 57 31
+P	16	f
+C	a	integer	y1	text	a2	boolean
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	-1	\N	\N
+r	2	\N	\N
+r	3	\N	\N
+Q	SELECT NULL::bigint, CASE WHEN NULL::boolean THEN j1.b WHEN false THEN 7 END, CAST(NULL AS bigint) AS a2 FROM g1 AS j1 NATURAL FULL JOIN g1 AS j2	-	\N	18 2 36 55
+C	int8	bigint	case	integer	a2	bigint
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+Q	SELECT CASE WHEN j1."Mixed Case" THEN j1."select" ELSE j2."Mixed Case" END, (j1."Mixed Case" OR $1 OR j1."Mixed Case") AS x1, int4le(j1.id, j1.a), nullif(j1.id, 7) AS y3 FROM g3 AS j1 FULL JOIN g2 AS j2 ON j2.b = j1.a WHERE (j2.id <> j1.b)	-	\N	33 34 2 36 4 7 9 28 39 31
+P	16	f
+C	Mixed Case	character varying	x1	boolean	int4le	boolean	y3	integer
+r		t	f	3
+Q	SELECT j2."Mixed Case1", CASE j1.a WHEN $1 THEN CAST('1' AS text)::text WHEN ($2 / j1.a) THEN CASE WHEN $3 THEN j1.s ELSE j1.s END ELSE CASE j1.a WHEN j2."Mixed Case0" THEN '42'::text WHEN j2."Mixed Case0" THEN j1.s ELSE j2."Mixed Case1" END END FROM g2 AS j1 FULL JOIN (SELECT 0 AS "Mixed Case0", CASE $4 WHEN $5 THEN f WHEN $6 THEN f ELSE s END AS "Mixed Case1" FROM g1 AS q LIMIT NULL::integer) j2 ON j1.id = j2."Mixed Case0" AND $7	-	\N	34 0 1 2 36 61 20 9 26 42
+P	23	2	23	\N	16	t	16	f	16	f	16	f	16	t
+C	Mixed Case1	text	Mixed Case1	text
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	1
+r	\N	1
+r	\N	1
+r	\N	1
+r	 3 	 3 
+r	1	1
+r	42	42
+Q	SELECT CASE j3."Mixed Case" WHEN $1 THEN j1.id WHEN j3."Mixed Case" THEN j3.b ELSE j1.id END AS "Mixed Case0", NULL::bigint FROM g1 AS j1 FULL JOIN ((SELECT (CASE WHEN NULL::boolean THEN g3.id ELSE g3.id END + nullif(g3.a, $2)) AS id0, s AS a1 FROM g3) j2 LEFT JOIN g0 AS j3 ON j3."Mixed Case" AND nullif(j2.id0, j2.id0) = j3.b AND true) ON j3."Mixed Case" AND j3.a = j1."select" AND j3.id = j1."select"	-	\N	34 0 1 2 36 3 20 8 9 24 31
+P	16	t	23	-1
+C	Mixed Case0	integer	int8	bigint
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	1	\N
+r	2	\N
+r	3	\N
+Q	SELECT (-1)::text FROM (SELECT j1.id::integer AS id0 FROM g2 AS j1 FULL JOIN g2 AS j2 USING (b) WHERE true) v WHERE (false IS DISTINCT FROM ((id0 % id0) = id0))	-	\N	54 1 2 36 6 7 22 11 52 12
+C	text	text
+r	-1
+r	-1
+G	no FROM
+Q	SELECT j2.a AS x0, ((j2.id - j1.a0) + int4mi(2, j2.b)) FROM (SELECT (CASE WHEN true THEN 2 WHEN NULL THEN $1 END * coalesce(0, '7', (-1))) AS a0, ('1' / 7) AS id1) j1 FULL JOIN g2 AS j2 ON (CAST('42' AS character varying) IS NULL) AND j1.id1 = j2.a	-	\N	45 18 1 2 36 20 9 38 23 24 25 26 57 80
+P	23	7
+C	x0	integer	?column?	integer
+r	\N	\N
+r	\N	\N
+r	1	\N
+r	2	\N
+r	2	\N
+r	2	\N
+r	2	\N
+r	3	\N
+r	7	\N
+r	7	\N
+Q	SELECT j1."Mixed Case" AS "Mixed Case0" FROM g3 AS j1 FULL JOIN (SELECT (y0 + '3') AS id0, (CAST('0' AS integer) / y2) AS x1 FROM (SELECT (a / g3.b) AS y0, a AS y1, CASE WHEN $1 THEN NULL::integer ELSE NULL::integer END AS y2 FROM g3 WHERE (a > g3.b) LIMIT 3) v) j2 ON j1.id = j2.id0 AND (2147483646 / j1.id) = j2.id0 RIGHT JOIN g3 AS j3 ON (j1."Mixed Case" = j1."Mixed Case") = (j3."Mixed Case" <> j3."Mixed Case") AND int4gt(int4mul(0, j1.b), CASE WHEN j3."Mixed Case" THEN j1.a ELSE j2.x1 END)	-	\N	34 1 2 36 61 4 20 5 7 8 9 46 47 24 26 56 13 40
+P	16	f
+C	Mixed Case0	boolean
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT (CASE j2."Mixed Case" WHEN false THEN '-1' WHEN 'f' THEN j1.a ELSE j1.id END IS NULL) AS x0, CASE WHEN (j2.a <> 1) THEN j2.f::text ELSE CASE j1."Mixed Case" WHEN false THEN j1.s WHEN j1."Mixed Case" THEN j2.s ELSE j2.f END END AS id1 FROM g0 AS j1 FULL JOIN g3 AS j2 ON j1."Mixed Case" = j2."Mixed Case" AND j2.id = j1.a WHERE true	-	\N	45 34 0 2 36 4 7 9 28 42
+C	x0	boolean	id1	text
+r	f	 3 
+r	f	0
+r	f	0
+r	f	1
+r	f	42
+r	t	\N
+r	t	42
+Q	SELECT $1::text FROM g3 AS j1 FULL JOIN (g3 AS j2 JOIN (SELECT CASE WHEN "Mixed Case" THEN q.id ELSE 1 END AS "Mixed Case0", CASE WHEN false THEN q.id WHEN CAST('t' AS boolean) THEN q.a END AS a1 FROM g3 AS q) j3 ON j2.b = j3.a1 LEFT JOIN g2 AS j4 ON j4.a = j2.id) ON CASE WHEN true THEN false ELSE (j3."Mixed Case0" > j4.a) END AND j4."select" = j1."select" LEFT JOIN (SELECT 2::integer AS id0, int4pl(2, NULL) AS x1, ('-1' * 7) AS id2 WHERE ((NULL::integer / $2) <= int4pl('0', NULL::integer))) j5 ON j1."Mixed Case" AND j4.b = j5.x1 AND j5.x1 = j4.b AND int4le(NULL::integer, int4div(NULL::integer, j3.a1))	-	\N	34 18 1 2 36 19 3 4 20 7 8 9 23 26 27 56 52 12 64 39 59 80
+P	23	2	23	7
+C	text	text
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+Q	SELECT 0, int4mi(CASE $1 WHEN $2 THEN 7 WHEN (-1) THEN 2 ELSE '7' END, (j2.a / j1."select")) AS a1, j2."Mixed Case" AS "Mixed Case2" FROM g1 AS j1 FULL JOIN g0 AS j2 ON (j2.b / 7) = j1.b	-	\N	0 2 36 4 9 26 57
+P	23	1	23	46341
+C	?column?	integer	a1	integer	Mixed Case2	boolean
+r	0	\N	\N
+r	0	\N	\N
+r	0	\N	\N
+Q	SELECT j3."select"::character varying::character varying AS y0, (CASE WHEN j3."Mixed Case" THEN j1.a WHEN j3."Mixed Case" THEN j3.b END <= CASE WHEN j3."Mixed Case" THEN j3.a WHEN NULL THEN j1.id END) AS y1 FROM g1 AS j1 JOIN (g2 AS j2 LEFT JOIN g3 AS j3 ON j3.a = j2.b) ON j1."Mixed Case" = j2."Mixed Case" AND j2.s = j1.f AND $1	-	\N	18 2 19 3 4 20 8 9 27 72
+P	16	t
+C	y0	character varying	y1	boolean
+r	\N	\N
+Q	SELECT (false = ((-1) >= j2.id)), (CASE WHEN CAST('t' AS boolean) THEN $1 ELSE j1.b END - CASE WHEN CAST('f' AS boolean) THEN j2."select" ELSE NULL::integer END) FROM g1 AS j1 JOIN g1 AS j2 ON j1.a = j2.id	-	\N	34 2 19 4 9 47 25 29
+P	23	3
+C	?column?	boolean	?column?	integer
+r	t	\N
+r	t	\N
+Q	SELECT j3.b AS x0 FROM g1 AS j1 LEFT JOIN ((SELECT (j1.b % CASE j2.b WHEN 7 THEN j1.id WHEN $1 THEN j1.a ELSE j1.a END) AS x0, boolne(j1.s::boolean, true) AS "Mixed Case1" FROM g1 AS j1 JOIN g0 AS j2 ON j1.a = (j2.id - 2)) j2 LEFT JOIN g3 AS j3 ON j2."Mixed Case1" = j3."Mixed Case" AND j2.x0 = j3.b) ON j3.b = j1.a AND nullif(j3."Mixed Case", false) AND (coalesce('x'::character varying, j3."select", j3."select") IS NULL)	-	\N	45 0 1 2 19 3 4 20 8 9 63 38 22 25 31 65
+P	23	0
+C	x0	integer
+r	\N
+r	\N
+r	\N
+Q	SELECT CASE WHEN j2."Mixed Case" THEN 'f' ELSE j1."Mixed Case" END AS "Mixed Case0" FROM g3 AS j1 NATURAL JOIN g3 AS j2 WHERE ((j1.a < (j2.b % j1.id)) <> int4ge(CASE id WHEN 3 THEN j1.id WHEN b THEN j2.a ELSE '3' END, s::integer))	-	\N	34 0 2 19 55 7 46 22 10 75 41
+C	Mixed Case0	boolean
+r	f
+r	f
+r	f
+Q	SELECT j1."Mixed Case" AS id0, CASE j1."Mixed Case" WHEN j1."Mixed Case" THEN j1.a WHEN j1."Mixed Case" THEN j1.b ELSE j1.a END AS a1 FROM g3 AS j1 JOIN g2 AS j2 ON CASE WHEN j1."Mixed Case" THEN j1."select" WHEN j1."Mixed Case" THEN $1 END = j2."Mixed Case" AND $2 AND CASE j1."Mixed Case" WHEN false THEN j1."Mixed Case" WHEN j1."Mixed Case" THEN j1."Mixed Case" ELSE $3 END	-	\N	18 0 2 19 20 9
+P	1043	1	16	t	16	f
+C	id0	boolean	a1	integer
+r	t	0
+r	t	0
+r	t	0
+Q	SELECT j2.f AS y0, booleq(int4gt(j1.b, 3), (j1.id <= j1.b)), CASE WHEN (j1.a > j2.id) THEN (2147483647 % j3.b) WHEN NULL::boolean THEN j1.b END, 1 FROM g2 AS j1 LEFT JOIN g1 AS j2 ON j1."select" = j2."Mixed Case" AND (false OR (1 <= j2.id)) JOIN g1 AS j3 ON j1."Mixed Case" = j3."Mixed Case" WHERE (true IS NOT DISTINCT FROM CAST('t' AS boolean))::boolean	-	\N	51 17 18 2 19 3 4 20 7 8 9 48 49 22 27 56 13
+C	y0	text	booleq	boolean	case	integer	?column?	integer
+r	\N	t	\N	1
+r	\N	t	\N	1
+r	\N	t	\N	1
+r	\N	t	\N	1
+r	\N	t	\N	1
+r	\N	t	\N	1
+r	 3 	t	\N	1
+r	 3 	t	\N	1
+r	 3 	t	\N	1
+r	1	t	\N	1
+r	1	t	\N	1
+r	1	t	\N	1
+r	42	t	\N	1
+r	42	t	\N	1
+r	42	t	\N	1
+Q	SELECT (j1.x0 < (nullif(1, j2.a) + int4mul(j2.b, j1.x0))) FROM (SELECT CASE WHEN false THEN a ELSE "select" END AS x0, "select"::text AS id1 FROM g1) j1 JOIN g2 AS j2 ON j1.x0 = j2.b	-	\N	34 1 2 19 4 9 24 10 12 40 31
+C	?column?	boolean
+r	t
+r	t
+Q	SELECT coalesce(CASE (j1.b > j2.a) WHEN (NOT true) THEN CASE WHEN 'f' THEN ' 3 '::text WHEN $1 THEN j1.s END WHEN ($2 <> j1.id) THEN j1.s::text ELSE j1.s::text END, CASE CASE WHEN CAST('f' AS boolean) THEN j2.b WHEN $3 THEN 0 END WHEN j1.id THEN CASE WHEN true THEN ' 3 '::text ELSE j2.s END WHEN j1.id THEN CAST('0' AS integer)::text ELSE $4::text END, j2.s) AS "Mixed Case0", CASE false WHEN CAST('t' AS boolean) THEN j1."Mixed Case" WHEN false THEN j1."Mixed Case" ELSE j1."Mixed Case" END::character varying::text FROM g2 AS j1 JOIN g2 AS j2 ON j1.id = j2.id	-	\N	53 34 18 0 2 19 4 9 38 28 56 12 42 72 43
+P	16	t	23	10	16	t	25	\N
+C	Mixed Case0	text	Mixed Case	text
+r	 3 	x 
+r	-7	1
+r	-7	1
+r	0	
+r	1	\N
+r	1	
+r	1	1
+r	42	
+r	42	x
+Q	SELECT (false OR $1), coalesce(j1.a, j3.a, j1.a), $2::text AS y2, int8(j1."select") FROM g1 AS j1 JOIN (SELECT $3 AS y0, v.a0 AS y1 FROM (SELECT g2.s::integer AS a0, true AS id1 FROM g2 LIMIT 2) v WHERE (NULL::text::text::boolean IS NOT FALSE) LIMIT $4) j2 ON j2.y0 = j1.a AND j1.f::integer = j2.y1 FULL JOIN g3 AS j3 ON (7 <> j3.a) AND (j3.s IS NULL) AND j1.id = j3.a WHERE $5	-	\N	45 78 17 1 2 36 19 61 4 20 7 8 9 38 28 70 65 41 42
+P	16	f	25	0	23	3	23	1	16	t
+C	?column?	boolean	coalesce	integer	y2	text	int8	bigint
+r	f	\N	0	\N
+r	f	0	0	\N
+r	f	2	0	\N
+r	f	3	0	\N
+r	f	3	0	0
+r	f	7	0	\N
+r	f	7	0	\N
+r	f	7	0	\N
+Q	SELECT CASE WHEN int4lt((-2147483648), j3.id) THEN coalesce(j1."Mixed Case", 'x'::character varying) WHEN int4le(j1.b, j2.id) THEN CASE WHEN $1 THEN j3."Mixed Case" ELSE j2."Mixed Case" END END AS y0 FROM g2 AS j1 JOIN g2 AS j2 USING (b) JOIN g1 AS j3 ON j2.id = j3.id	-	\N	34 18 2 19 4 6 8 9 21 39 69
+P	16	\N
+C	y0	character varying
+r	
+r	1
+r	x
+Q	SELECT 2 AS x0, $1, 1 FROM (VALUES (CASE WHEN boolne(NULL::boolean, false) THEN int4mod($2, 46341) WHEN (CAST('2147483647' AS integer) > (-1)) THEN coalesce($3, 7) END, NULL::bigint)) j1 JOIN g2 AS j2 ON j2.a = CASE WHEN $4 THEN j1.column1 ELSE 1 END	-	\N	34 18 1 2 19 4 37 9 63 21 56 79
+P	16	f	23	2	23	-1	16	f
+C	x0	integer	?column?	boolean	?column?	integer
+r	2	f	1
+Q	SELECT (j3.id > j1.b) AS x0, CASE j2.a WHEN j1.a THEN j2.a WHEN j1.id THEN j3.id ELSE j3.b END, $1 FROM g3 AS j1 JOIN g2 AS j2 ON ((j1.b / j1.id) >= (j1.a - j1.b)) AND j2.b = j1.a FULL JOIN g2 AS j3 ON (j3."Mixed Case"::text IS NULL) AND j2.b = j3.b	-	\N	45 0 2 36 19 20 8 9 25 26 56 29 43
+P	23	3
+M	as written
+E	22003	integer out of range
+F	SELECT (j3.id > j1.b) AS x0, CASE j2.a WHEN j1.a THEN j2.a WHEN j1.id THEN j3.id ELSE j3.b END, $1 FROM g3 AS j1 JOIN g2 AS j2 ON j2.b = j1.a AND CASE WHEN num_nulls(j1, j2) >= 0 THEN (((j1.b / j1.id) >= (j1.a - j1.b))) IS TRUE ELSE false END FULL JOIN g2 AS j3 ON j2.b = j3.b AND CASE WHEN num_nulls(j1, j2, j3) >= 0 THEN ((j3."Mixed Case"::text IS NULL)) IS TRUE ELSE false END
+P	23	3
+C	x0	boolean	b	integer	?column?	integer
+r	\N	\N	3
+r	\N	\N	3
+r	\N	\N	3
+r	\N	-1	3
+r	\N	0	3
+r	\N	1	3
+r	\N	10	3
+r	\N	2147483646	3
+r	\N	46341	3
+r	\N	46341	3
+Q	SELECT ((j2.id % CAST('7' AS integer)) + CASE WHEN j2."Mixed Case" THEN j2.id ELSE j2.id END)::text AS y0 FROM g3 AS j1 JOIN g3 AS j2 ON ((j1.id <> j1.id) OR true OR ($1 <> 1)) AND j2."Mixed Case" AND j2.s = j1.s WHERE ((7 / CASE WHEN j2."Mixed Case" THEN j1.id ELSE $2 END) >= coalesce((j2.b % j2.id), coalesce(j2.id, j1.id)))	-	\N	33 34 2 19 20 7 9 21 22 24 26 28 29 12
+P	23	7	23	3
+C	y0	text
+r	6
+r	6
+r	6
+Q	SELECT coalesce(j1.s, j2.s), int4gt(j1.b, j2.a), (3 < j1.id) FROM g3 AS j1 JOIN g2 AS j2 ON j2.id = j1.b	-	\N	2 19 4 9 21 10 13
+C	coalesce	text	int4gt	boolean	?column?	boolean
+r	42	t	t
+Q	SELECT $1::character varying AS "Mixed Case0", '-7'::text AS y1, (j2.id % j1.b) FROM g3 AS j1 JOIN g3 AS j2 ON j2.a = j1.a	-	\N	2 19 4 9 22 72
+P	1043	 
+C	Mixed Case0	character varying	y1	text	?column?	integer
+r	 	-7	0
+r	 	-7	1
+r	 	-7	3
+r	 	-7	4
+r	 	-7	5
+r	 	-7	5
+r	 	-7	5
+r	 	-7	6
+r	 	-7	6
+r	 	-7	6
+r	 	-7	7
+r	 	-7	7
+Q	SELECT int4ge(a0, a0) AS a0 FROM (SELECT CASE WHEN coalesce($1, j1."Mixed Case", j2."Mixed Case") THEN ($2 * j2.b) ELSE (j1.b / j1.a) END AS a0 FROM g3 AS j1 JOIN g3 AS j2 ON j2."select" = j1."select" AND (nullif(j2.b, j2.a) <= CASE WHEN NULL::boolean THEN $3 ELSE j1.b END) AND (j1.id > j2.a) LEFT JOIN (SELECT (v.y0 % v.y0) AS "Mixed Case0", NULL::bigint AS "Mixed Case1", $4::text AS x2 FROM (SELECT (g1."select" / 2147483646) AS y0 FROM g1 LIMIT 2) v WHERE coalesce(($5 IS NULL), CASE WHEN CAST('t' AS boolean) THEN $6 ELSE $7 END)) j3 ON (j2.a > j2.id) AND (j1."Mixed Case" <> 'f') AND j1.s = j3.x2) v	-	\N	45 34 1 2 19 3 61 20 7 8 9 46 21 38 22 23 26 27 56 12 75 31
+P	16	t	23	0	23	\N	23	3	1043	x	16	f	16	f
+C	a0	boolean
+r	t
+r	t
+r	t
+r	t
+r	t
+Q	SELECT (true AND $1 AND CAST('t' AS boolean)) FROM g2 AS j1 NATURAL JOIN g2 AS j2 WHERE ($2 IS NOT NULL)	-	\N	44 32 2 19 55 7
+P	16	t	25	42
+C	?column?	boolean
+r	t
+r	t
+r	t
+r	t
+Q	SELECT NULL::bigint, j1.f AS x1 FROM g3 AS j1 JOIN g2 AS j2 ON j2.s = j1.s	-	\N	2 19 4 9
+C	int8	bigint	x1	text
+r	\N	 3 
+r	\N	 3 
+r	\N	0
+r	\N	0
+r	\N	1
+r	\N	1
+r	\N	42
+r	\N	42
+r	\N	42
+Q	SELECT coalesce(j1.a::text, CASE WHEN true THEN j2."select" WHEN 'f' THEN NULL::character varying END::text) AS y0, ($1 IS NOT FALSE) AS x1, CASE WHEN ($2 IS NOT NULL) THEN CASE WHEN (false IS NULL) THEN coalesce(j2.s, ' 3 '::text, s) WHEN (j2.id = j1.b) THEN j1."Mixed Case"::text END ELSE CASE WHEN true THEN '2' WHEN false THEN j2.b END::text END, 1 AS a3 FROM g2 AS j1 NATURAL LEFT JOIN g2 AS j2	-	\N	44 45 78 34 18 2 3 55 21 38 11 12 43
+P	16	\N	1043	42
+C	y0	text	x1	boolean	case	text	a3	integer
+r	\N	t	\N	1
+r	1	t	\N	1
+r	2	t	\N	1
+r	2	t	\N	1
+r	2	t	\N	1
+r	2	t	\N	1
+r	3	t	\N	1
+r	7	t	\N	1
+r	7	t	\N	1
+Q	SELECT int4lt((CASE j1.a WHEN j1.id THEN j1.a WHEN j1.a THEN 7 ELSE j2.a END + CASE 1 WHEN j1.id THEN j1.b WHEN j2.id THEN j1.b ELSE j1.id END), CASE WHEN (j2."Mixed Case" OR j2."Mixed Case") THEN $1 ELSE (j1.a + 3) END) FROM g3 AS j1 LEFT JOIN g0 AS j2 ON coalesce(j1."Mixed Case", j2."Mixed Case") AND j1.s = j2."select"	-	\N	17 34 0 2 3 20 9 21 24 69
+P	23	2
+C	int4lt	boolean
+r	\N
+r	f
+r	f
+r	f
+r	f
+r	f
+r	t
+Q	SELECT CASE WHEN v.x1 THEN v.x3 WHEN v.x1 THEN 46341 END AS x0 FROM (SELECT nullif(j1."select", j1.b) AS x0, false AS x1, 7 AS x2, $1 AS x3 FROM g1 AS j1 LEFT JOIN g1 AS j2 ON (j1."select" < j1.a) AND j2.b = j1.id) v	-	\N	18 1 2 3 20 9 10 31
+P	23	7
+C	x0	integer
+r	\N
+r	\N
+r	\N
+Q	SELECT j1.b AS x0 FROM g2 AS j1 LEFT JOIN g2 AS j2 ON j1.b = j2.b AND j2.s = j1.s::text AND (0 > 0)	-	\N	2 3 20 9 56 42
+C	x0	integer
+r	\N
+r	\N
+r	-1
+r	0
+r	1
+r	10
+r	2147483646
+r	46341
+r	46341
+Q	SELECT nullif((j1.a + j1.a), j2.b), CASE WHEN $1 THEN coalesce(j1."select"::text, coalesce(j2.s, j2.s, j1.s)) ELSE coalesce(CASE WHEN true THEN j2.s ELSE j1.s END, j1.a::text) END AS a1 FROM g2 AS j1 LEFT JOIN g2 AS j2 ON j1.s = j2.s AND int4le(j1.id, $2) AND j1.a = j2.b WHERE true	-	\N	34 2 3 20 7 9 21 38 24 12 39 31 43
+P	16	f	23	-1
+C	nullif	integer	a1	text
+r	\N	\N
+r	14	7
+r	14	7
+r	2	1
+r	4	2
+r	4	2
+r	4	2
+r	4	2
+r	6	3
+Q	SELECT ("Mixed Case3" * v.a2) AS id0, ("Mixed Case3" / 1), int4ge(v.a2, v.a2) AS "Mixed Case2", "Mixed Case1" FROM (SELECT NULL::boolean AS a0, CASE WHEN (false::boolean AND ((-1) < 2147483646)) THEN j1.s::text::text ELSE CASE WHEN false THEN CASE WHEN false THEN j2.s ELSE j1.s END ELSE '42'::character varying::text END END AS "Mixed Case1", j2.id AS a2, j1.id AS "Mixed Case3" FROM g2 AS j1 LEFT JOIN g2 AS j2 ON j1.s = j2.s WHERE true) v WHERE ('f' OR $1)	-	\N	15 17 34 1 2 3 4 7 9 48 23 26 10 75 42 43
+P	16	t
+C	id0	integer	?column?	integer	Mixed Case2	boolean	Mixed Case1	text
+r	1	1	t	42
+r	10	2	t	42
+r	10	5	t	42
+r	16	4	t	42
+r	2	1	t	42
+r	2	2	t	42
+r	24	3	t	42
+r	24	8	t	42
+r	25	5	t	42
+r	36	6	t	42
+r	4	2	t	42
+r	49	7	t	42
+r	5	1	t	42
+r	5	5	t	42
+r	63	7	t	42
+r	63	9	t	42
+r	64	8	t	42
+r	81	9	t	42
+r	9	3	t	42
+Q	SELECT j1."select"::character varying::character varying::text AS id0, j2."select" AS a1 FROM g2 AS j1 LEFT JOIN g1 AS j2 ON coalesce(j2.b, $1) = j1.id AND j2.s = j1.s AND boolne(CAST('t' AS boolean), false)	-	\N	2 3 20 9 63 21 72 43
+P	23	1
+C	id0	text	a1	integer
+r	\N	\N
+r	1	\N
+r	1	\N
+r	42	\N
+r	42	\N
+r	42	\N
+r	42	\N
+r	42	\N
+r	x	\N
+Q	SELECT $1 FROM g3 AS j1 LEFT JOIN g2 AS j2 ON ($2 AND (j1."Mixed Case" <> j1."Mixed Case")) AND j1.id = j2.b	-	\N	15 2 3 20 9 46
+P	20	\N	16	t
+C	?column?	bigint
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT int4ge(j2."Mixed Case2", j2."Mixed Case2") AS x0, j1.f AS id1, int4mul(j2."Mixed Case1", j2."Mixed Case0") AS a2 FROM g3 AS j1 LEFT JOIN (SELECT "select" AS "Mixed Case0", CASE (CASE true WHEN $1 THEN a WHEN $2 THEN b ELSE "select" END BETWEEN int4mi(0, b) AND (id / id)) WHEN ((false IS NOT NULL) AND ($3 > $4)) THEN CASE WHEN boolne($5, true) THEN 2147483647 ELSE int4pl(b, a) END WHEN int4le(a::integer, a) THEN coalesce("select", (0 - id)) ELSE a END AS "Mixed Case1", id AS "Mixed Case2" FROM g1 WHERE coalesce((b > id), false)) j2 ON int4lt(j1.a, j2."Mixed Case2") AND j1.id = j2."Mixed Case0" AND j2."Mixed Case2" = coalesce(j1.a, j1.id)	-	\N	66 44 15 34 0 1 2 3 20 7 9 63 21 25 26 56 52 75 39 69 57 40 59
+P	16	t	16	t	23	2147483647	23	0	16	f
+C	x0	boolean	id1	text	a2	integer
+r	\N	\N	\N
+r	\N	 3 	\N
+r	\N	0	\N
+r	\N	0	\N
+r	\N	1	\N
+r	\N	42	\N
+r	\N	42	\N
+Q	SELECT NULL::boolean, CASE j1.a WHEN CASE WHEN CASE WHEN false THEN $1 WHEN $2 THEN 't' END THEN $3 WHEN int4le($4, id) THEN coalesce(j1.id, 0) END THEN CASE WHEN true THEN CASE WHEN NULL THEN j2.s WHEN 'f' THEN s END ELSE s::text END WHEN ((j1.b % a) - CASE WHEN 't' THEN j2.b ELSE j2.b END) THEN CASE WHEN (j2.a >= 2147483646) THEN j2.s::text ELSE CASE j2.b WHEN j2.a THEN j1.s WHEN CAST('1' AS integer) THEN j2.s ELSE j1.s END END ELSE coalesce(j2.s, $5::text, 'TRUE'::text) END AS y1, ((j1.b <= (j2.a - a)) IS NOT NULL), CAST(NULL AS bigint) FROM g2 AS j1 NATURAL LEFT JOIN g2 AS j2	-	\N	44 34 18 0 2 3 55 21 38 22 25 27 29 39 42
+P	16	t	16	t	23	1	23	-1	25	42
+C	bool	boolean	y1	text	?column?	boolean	int8	bigint
+r	\N	\N	t	\N
+r	\N	-7	t	\N
+r	\N	0	t	\N
+r	\N	42	f	\N
+r	\N	42	f	\N
+r	\N	42	f	\N
+r	\N	42	f	\N
+r	\N	42	f	\N
+r	\N	42	t	\N
+Q	SELECT j2.a FROM g2 AS j1 RIGHT JOIN g2 AS j2 ON j1.id = j2.id LEFT JOIN g3 AS j3 ON j3.s = j1.s	-	\N	2 3 4 5 8 9
+C	a	integer
+r	\N
+r	1
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	3
+r	7
+r	7
+Q	SELECT coalesce('+5', NULL::text) AS id0 FROM g3 AS j1 LEFT JOIN (g3 AS j2 LEFT JOIN (SELECT int4mi(CASE WHEN false THEN (-1) ELSE $1 END, (NULL::integer + $2)) AS a0, NULL::bigint AS a1 WHERE true) j3 ON coalesce(true, j2."Mixed Case") AND (CAST('1' AS integer) <> j2.a) AND j2.b = j3.a0) ON j1.b = j3.a0 AND j1."Mixed Case" AND j2.id = j1.b	-	\N	34 1 2 3 20 7 8 9 21 24 28 57 80
+P	23	0	23	2
+C	id0	text
+r	+5
+r	+5
+r	+5
+r	+5
+r	+5
+r	+5
+r	+5
+Q	SELECT j3."select"::character varying AS y0, j2.a AS x1, (j3.a > j2."select") AS id2, j3.s::character varying FROM g0 AS j1 FULL JOIN (g1 AS j2 LEFT JOIN g3 AS j3 ON (j3."select" IS NOT NULL) AND j2.b = j3.a) ON (j3."select"::character varying IS NOT NULL) AND j1.id = ($1 + j3.id) AND (j1."Mixed Case" IN (j3."Mixed Case")) WHERE int4ne($2, 1)	-	\N	14 44 2 36 3 20 7 8 9 24 56 50 71 72
+P	23	1	23	46341
+C	y0	character varying	x1	integer	id2	boolean	s	character varying
+r	\N	-1	\N	\N
+r	\N	2	\N	\N
+r	\N	3	\N	\N
+Q	SELECT j2.b::text FROM g2 AS j1 NATURAL JOIN g2 AS j2 WHERE CASE WHEN $1 THEN (false IN (false)) ELSE $2 END	-	\N	14 34 2 19 55 7 12
+P	16	t	16	t
+C	b	text
+r	10
+r	2147483646
+r	46341
+r	46341
+Q	SELECT true AS a0, NULL::bigint AS y1, 1 FROM g2 AS j1 NATURAL FULL JOIN g2 AS j2	-	\N	2 36 55
+C	a0	boolean	y1	bigint	?column?	integer
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+r	t	\N	1
+Q	SELECT j1.s AS x0 FROM g2 AS j1 NATURAL JOIN g2 AS j2	-	\N	2 19 55
+C	x0	text
+r	-7
+r	0
+r	1
+r	42
+Q	SELECT boolne((j2.s IS NULL), ('42'::character varying::text IS NULL)), CASE WHEN (($1 <> $2) IS NULL) THEN $3 WHEN (j2."Mixed Case" IS NULL) THEN CASE WHEN ($4 <> true) THEN CASE CAST('0' AS integer) WHEN 7 THEN '0'::text WHEN j3."Mixed Case0" THEN j1.s ELSE $5 END ELSE j1."Mixed Case"::text END END FROM g1 AS j1 NATURAL LEFT JOIN g1 AS j2 LEFT JOIN (SELECT 3 AS "Mixed Case0", '1'::character varying::text::text AS y1, 1 AS x2 WHERE (((-1) - 0) = CASE WHEN CAST('f' AS boolean) THEN $6 ELSE 0 END)) j3 ON j3."Mixed Case0" = CASE j1.b WHEN j2.a THEN j1.id WHEN $7 THEN j1."select" ELSE j1.id END AND j3.y1 = j2.s AND (j2.s IS NULL)	-	\N	45 34 18 0 1 2 3 55 20 7 8 9 46 63 25 11 80 42 43
+P	16	t	16	f	25	 3 	16	f	25	1	23	-2147483647	23	2
+C	boolne	boolean	case	text
+r	f	\N
+r	f	\N
+r	t	1
+Q	SELECT $1 AS y0, f AS "Mixed Case1", CASE $2 WHEN $3 THEN ' 3 '::text WHEN $4 THEN j2.s ELSE j2.s END AS "Mixed Case2" FROM g1 AS j1 NATURAL FULL JOIN g1 AS j2	-	\N	0 2 36 55
+P	23	3	16	f	16	f	16	f
+C	y0	integer	Mixed Case1	text	Mixed Case2	text
+r	3	 3 	 3 
+r	3	 3 	 3 
+r	3	1	 3 
+r	3	42	 3 
+Q	SELECT true FROM g2 AS j1 NATURAL RIGHT JOIN g2 AS j2 WHERE ("select" IS NULL)	-	\N	45 2 55 5 7
+C	?column?	boolean
+r	t
+Q	SELECT f AS a0, (CASE WHEN $1 THEN j2.s WHEN $2 THEN f END::integer - (j2.a * (j2.id * $3))) AS "Mixed Case1", NULL::integer AS y2 FROM g3 AS j1 NATURAL LEFT JOIN g3 AS j2 WHERE j2."Mixed Case"	-	\N	18 2 3 55 7 23 25 41
+P	16	f	16	f	23	0
+C	a0	text	Mixed Case1	integer	y2	integer
+r	42	\N	\N
+Q	SELECT boolne(NULL::boolean, NULL::boolean) AS y0, $1 AS a1, (id <> j1.b), NULL::bigint FROM g2 AS j1 NATURAL LEFT JOIN g2 AS j2 WHERE (3 IS NOT NULL)	-	\N	44 2 3 55 7 63 28
+P	16	f
+C	y0	boolean	a1	boolean	?column?	boolean	int8	bigint
+r	\N	f	\N	\N
+r	\N	f	\N	\N
+r	\N	f	f	\N
+r	\N	f	t	\N
+r	\N	f	t	\N
+r	\N	f	t	\N
+r	\N	f	t	\N
+r	\N	f	t	\N
+r	\N	f	t	\N
+Q	SELECT CASE WHEN ($1 >= j1.a) THEN j2.id WHEN (j2.a > j1.b) THEN j2.a::integer END, nullif(7, $2::integer) AS x1, CASE int4gt(2, CAST('0' AS integer)) WHEN (j2."Mixed Case" OR NULL::boolean OR j3."Mixed Case") THEN j1.s WHEN ('t' = true) THEN j1."select"::text ELSE '1'::character varying::text END FROM g3 AS j1 LEFT JOIN (g0 AS j2 NATURAL FULL JOIN g0 AS j3) ON (j3."select" IS NULL) AND (j1.id >= j1.id) AND j1.a = (j3.id % j2.id)	-	\N	45 33 18 0 2 36 3 55 20 8 9 47 22 56 29 52 13 31 43
+P	23	2	23	3
+C	case	integer	x1	integer	case	text
+r	\N	7	
+r	\N	7	
+r	\N	7	 
+r	\N	7	 
+r	\N	7	42
+r	\N	7	42
+r	\N	7	42
+Q	SELECT (CASE WHEN CAST('t' AS boolean) THEN j2."select" ELSE "select" END < coalesce(j1."select", $1, j2.a)) AS x0, j2."select", CASE WHEN ($2 <> false) THEN CASE WHEN true THEN j1.a ELSE j2."select" END ELSE (NULL::integer * j1.a) END AS y2, j2.a FROM g1 AS j1 NATURAL LEFT JOIN g1 AS j2 WHERE (j1.b > "select")	-	\N	34 2 3 55 7 46 38 23 10 56
+P	23	3	16	t
+C	x0	boolean	select	integer	y2	integer	a	integer
+r	f	0	-1	-1
+r	f	0	3	3
+Q	SELECT s, ((j1.id * int4mod(j2.a, CAST('1' AS integer))) % j1.a) FROM g2 AS j1 NATURAL LEFT JOIN g2 AS j2	-	\N	2 3 55 22 23 79
+C	s	text	?column?	integer
+r	 3 	\N
+r	-7	\N
+r	-7	0
+r	0	0
+r	1	\N
+r	1	\N
+r	1	0
+r	42	\N
+r	42	0
+Q	SELECT CASE WHEN (b < a) THEN coalesce(j2.id, j2.a) WHEN "Mixed Case" THEN CASE j2."Mixed Case" WHEN "Mixed Case" THEN '-1' WHEN j1."Mixed Case" THEN j2.id ELSE 1 END END AS id0 FROM g3 AS j1 NATURAL JOIN g3 AS j2	-	\N	18 0 2 19 55 21 10
+C	id0	integer
+r	\N
+r	\N
+r	-1
+r	1
+Q	SELECT CASE WHEN j1."Mixed Case" THEN j2.a ELSE j2.id END AS id0, CASE WHEN j2."Mixed Case" THEN a ELSE j1.id END AS x1, (CAST('3' AS integer) <> a) FROM g3 AS j1 NATURAL LEFT JOIN g3 AS j2	-	\N	34 2 3 55 28
+C	id0	integer	x1	integer	?column?	boolean
+r	\N	2	\N
+r	\N	5	t
+r	\N	7	t
+r	0	0	t
+r	1	1	f
+r	4	4	t
+r	6	6	t
+Q	SELECT CASE WHEN $1 THEN j2.s ELSE '42'::text END, (j1."Mixed Case" AND j2."Mixed Case"), CASE WHEN true THEN $2 ELSE b END AS y2, 'x '::text FROM g3 AS j1 NATURAL JOIN g3 AS j2 WHERE nullif((j2."Mixed Case" IS NOT NULL), (j2.b < 10))	-	\N	44 15 34 2 19 55 7 10 31 43
+P	16	t	23	2
+C	case	text	?column?	boolean	y2	integer	text	text
+r	 3 	f	2	x 
+r	-7	f	2	x 
+r	42	t	2	x 
+Q	SELECT j1."Mixed Case"::character varying, int4le(j1.a, 0) FROM g1 AS j1 RIGHT JOIN (SELECT a AS y0, g2.b AS "Mixed Case1" FROM g2 LIMIT 3) j2 ON $1 AND j1.b = j2.y0	-	\N	1 2 61 20 5 9 39 72
+P	16	f
+C	Mixed Case	character varying	int4le	boolean
+r	\N	\N
+r	\N	\N
+r	\N	\N
+Q	SELECT int4mul(CASE WHEN true THEN j2.id WHEN true THEN j1.id END, (j2.b * j1.id)) AS x0 FROM g0 AS j1 RIGHT JOIN g3 AS j2 ON j2.b = j1.b AND boolne(j2."Mixed Case", j1."Mixed Case")	-	\N	18 2 20 5 9 63 23 40
+C	x0	integer
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT false AS "Mixed Case0", CASE WHEN (CASE WHEN false THEN 'x'::character varying WHEN NULL::boolean THEN '1'::character varying END IS NULL) THEN CASE WHEN false THEN a ELSE j1.id END::text WHEN int4gt($1, coalesce((-2147483647), CAST('0' AS integer))) THEN CASE WHEN (NULL::integer <> 2) THEN j2.s::text WHEN (CAST('t' AS boolean) IS DISTINCT FROM $2) THEN j1.f END END, CASE WHEN $3 THEN j1.b::text::text ELSE CASE $4 WHEN 't' THEN j2.id WHEN true THEN j1."select" ELSE j1."select" END::text END AS id2, (((a % j1.a) % j2.id) = int4div((j1.a - a), '1')) FROM g1 AS j1 RIGHT JOIN g1 AS j2 USING (a) WHERE $5	-	\N	54 45 34 18 0 2 5 6 7 21 22 25 28 11 12 64 13 42
+P	23	2	16	t	16	t	16	f	16	t
+C	Mixed Case0	boolean	case	text	id2	text	?column?	boolean
+r	f	1	2147483647	t
+r	f	2	46341	t
+r	f	3	-2147483648	t
+Q	SELECT CASE CASE WHEN j1."Mixed Case" THEN j1.id WHEN NULL::boolean THEN j2."select" END WHEN coalesce(j1.b, $1) THEN (j1.b + j1.a) WHEN (j2.a + j1.id) THEN j1.a ELSE int4mi($2, j2."select") END, CASE (NULL::integer = j2.id) WHEN CASE NULL::integer WHEN j1.b THEN j1."Mixed Case" WHEN (-2147483647) THEN 'f' ELSE j1."Mixed Case" END THEN int4pl((-1), j1.id) WHEN coalesce(j1."Mixed Case", j1."Mixed Case", j1."Mixed Case") THEN int4mul(2, j1.a) ELSE nullif(j1.id, j1.b) END, ((j1."Mixed Case" = j1."Mixed Case") IS NULL), nullif((j2.id * '1'), CASE WHEN j1."Mixed Case" THEN j1.a WHEN j1."Mixed Case" THEN j1.b END) AS x3 FROM g3 AS j1 RIGHT JOIN g1 AS j2 ON j1.a = j2.a AND j1.b = j2.id	-	\N	45 18 0 2 4 5 9 47 21 38 23 24 11 57 40 59 31
+P	23	7	23	\N
+C	int4mi	integer	nullif	integer	?column?	boolean	x3	integer
+r	\N	\N	t	1
+r	\N	\N	t	2
+r	\N	\N	t	3
+Q	SELECT $1, CASE WHEN NULL THEN CASE WHEN false THEN j1.b WHEN $2 THEN j2.a0 END ELSE j1.a END, CASE $3 WHEN false THEN j2.a0 WHEN $4 THEN j1.id ELSE j2.a0 END::text AS id2, j2.a0 FROM g2 AS j1 FULL JOIN (SELECT j1.a AS a0, coalesce(j2.s, CASE WHEN j2."Mixed Case" THEN NULL::text ELSE j1.s END) AS a1 FROM g2 AS j1 RIGHT JOIN g3 AS j2 ON (j2.b > $5) AND j1.s = j2.f WHERE int4eq(coalesce(3, '3'), (1 % CAST('-1' AS integer)))) j2 ON int4le(CASE WHEN NULL::boolean THEN $6 WHEN $7 THEN j1.id END, j2.a1::integer) AND CASE false WHEN $8 THEN 1 WHEN false THEN j1.id ELSE j1.b END = j2.a0 AND ('f' AND NULL::boolean)	-	\N	15 34 18 0 1 2 36 20 5 7 9 21 22 56 12 30 39 41
+P	20	\N	16	t	16	t	16	t	23	-1	23	-1	16	t	16	f
+C	?column?	bigint	a	integer	id2	text	a0	integer
+r	\N	\N	1	\N
+r	\N	1	5	\N
+r	\N	2	3	\N
+r	\N	2	7	\N
+r	\N	2	8	\N
+r	\N	2	9	\N
+r	\N	3	2	\N
+r	\N	7	4	\N
+r	\N	7	6	\N
+Q	SELECT (0 * int4mi(0, j2."Mixed Case0")), '42'::character varying, ((j1.id / 1) % nullif(j2."Mixed Case0", j1.id)), CASE (j2."Mixed Case0" < j2.y2) WHEN (j1.s IS NOT NULL) THEN coalesce(j2.x1, j2.x1, $1) WHEN int4lt('7', j2."Mixed Case0") THEN (1 <> j1.b) ELSE ($2 IS TRUE) END AS y3 FROM g2 AS j1 RIGHT JOIN (SELECT a AS "Mixed Case0", (CASE WHEN CAST('t' AS boolean) THEN g2.id WHEN 't' THEN g2.id END BETWEEN CASE WHEN true THEN $3 WHEN true THEN b END AND (a - g2.id)) AS x1, int4mul(b, a)::integer AS y2 FROM g2 WHERE ("select" IS NULL)) j2 ON j2.x1 AND (j1.b >= 1) AND j1.a = j2."Mixed Case0" WHERE boolne(CAST('t' AS boolean), false)	-	\N	66 44 45 16 18 0 1 2 20 5 7 9 63 38 22 23 25 26 10 28 29 52 69 57 40 31 71
+P	16	t	16	f	23	1
+C	?column?	integer	varchar	character varying	?column?	integer	y3	boolean
+r	0	42	\N	f
+Q	SELECT (7 IS NOT NULL), CASE WHEN 'f' THEN true ELSE false END AS id1, int8(j1."select") AS "Mixed Case2" FROM g1 AS j1 RIGHT JOIN g2 AS j2 ON int4gt(j2.s::integer, CASE CAST('t' AS boolean) WHEN false THEN 7 WHEN $1 THEN j2.b ELSE 0 END) AND j2.s = j1.s AND (CASE true WHEN true THEN $2 WHEN NULL::boolean THEN false ELSE $3 END <> (j1."select" > 3)) WHERE ((j1.a + j2.b) IS NOT DISTINCT FROM int4mod(j1.id, j2.a))	-	\N	51 44 34 0 2 20 5 7 9 46 24 56 13 79 70 41
+P	16	f	16	f	16	f
+C	?column?	boolean	id1	boolean	Mixed Case2	bigint
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+r	t	f	\N
+Q	SELECT j1.id, j1.b AS x1, nullif(j1.a, (CAST('-1' AS integer) - j2.a))::integer, j1."select"::character varying::text::integer AS id3 FROM g0 AS j1 RIGHT JOIN g3 AS j2 ON CASE int4le($1, j2.b) WHEN ($2 OR true) THEN (j2.id <> j2.b) WHEN ($3 IS NULL) THEN (j2."select" IS NULL) ELSE (j1."Mixed Case" OR j1."Mixed Case" OR j2."Mixed Case") END AND j2."Mixed Case" AND j2.id = j1.a WHERE j2."Mixed Case"	-	\N	45 33 17 0 2 20 5 7 9 25 28 52 39 31 71 41 43
+P	23	2	16	f	25	1
+C	id	integer	x1	integer	nullif	integer	id3	integer
+r	\N	\N	\N	\N
+Q	SELECT CASE (j1.b + j1.id) WHEN (j2.a0 * j1.id) THEN coalesce(CAST('1' AS integer), $1) WHEN nullif(j2.a1, j1.a) THEN 7 ELSE 2 END::integer FROM g0 AS j1 RIGHT JOIN (SELECT nullif(q.id, $2::integer) AS a0, (int4pl(q."select", 0) - q.id) AS a1 FROM g1 AS q FETCH FIRST 1 ROWS ONLY) j2 ON j2.a0 = j1.s::integer AND ($3 IS NULL) AND (coalesce(0, j1.a) < (j2.a0 / j1.id))	-	\N	45 0 35 1 2 20 5 9 21 23 24 25 26 10 52 59 31 41
+P	23	1	25	42	1043	42
+C	int4	integer
+r	2
+Q	SELECT '1' AS a0, $1 AS "Mixed Case1" FROM (SELECT $2 AS a0, NULL::character varying::text AS x1) j1 RIGHT JOIN g3 AS j2 ON j1.a0 = j2.b AND j1.x1 = j2.f AND ((j2.b <= j1.a0) IS NOT NULL) AND (nullif(j2.a, j1.a0) <= nullif(j2.b, j2.b))	-	\N	44 1 2 20 5 9 27 80 31 43
+P	20	\N	23	1
+C	a0	text	Mixed Case1	bigint
+r	1	\N
+r	1	\N
+r	1	\N
+r	1	\N
+r	1	\N
+r	1	\N
+r	1	\N
+Q	SELECT j3.s::text AS id0, (j1."Mixed Case" IN (true)), ('1' * j1.a) AS y2, (j3."Mixed Case" AND j3."Mixed Case") FROM g3 AS j1 FULL JOIN g1 AS j2 ON ((NULL::integer <> $1) OR j1."Mixed Case") AND (j1."Mixed Case" OR j1."Mixed Case") AND j1.b = j2."select" RIGHT JOIN g3 AS j3 ON (j2."Mixed Case" IS NOT NULL) AND CASE j1."Mixed Case" WHEN false THEN j1.b WHEN j1."Mixed Case" THEN j2.a ELSE j2."select" END = j3.b AND j1.a = j3.b	-	\N	14 44 15 17 0 2 36 20 5 8 9 23 28 42
+P	23	\N
+C	id0	text	?column?	boolean	y2	integer	?column?	boolean
+r	\N	\N	\N	\N
+r	\N	\N	\N	f
+r	 3 	\N	\N	f
+r	-7	\N	\N	f
+r	42	\N	\N	f
+r	42	\N	\N	f
+r	42	\N	\N	t
+Q	SELECT CASE j2."select" WHEN j2.a THEN coalesce(j2.f, j2.s) WHEN j2.id THEN j2.a::text ELSE '0'::text END AS id0, int8(CASE j3."Mixed Case" WHEN j3."Mixed Case" THEN j2."select" WHEN 't' THEN j1.a ELSE j3.b END), 7, nullif(CASE j2.b WHEN NULL::integer THEN $1 WHEN 0 THEN j3.b ELSE '7' END, CASE CAST('t' AS boolean) WHEN j3."Mixed Case" THEN j2.b WHEN j3."Mixed Case" THEN 1 ELSE j3.id END) FROM g2 AS j1 LEFT JOIN g1 AS j2 ON (CAST(NULL AS integer) > $2) AND true AND j1.a = j2."select" RIGHT JOIN g3 AS j3 ON j2.id = j3.a	-	\N	0 2 3 4 20 5 8 9 21 56 12 70 31
+P	23	7	23	-2147483647
+C	id0	text	int8	bigint	?column?	integer	nullif	integer
+r	0	\N	7	7
+r	0	\N	7	7
+r	0	\N	7	7
+r	0	\N	7	7
+r	0	\N	7	7
+r	0	\N	7	7
+r	0	2147483647	7	\N
+Q	SELECT (j1.b > j2.a), (j1.id >= j2.a) AS id1 FROM g3 AS j1 RIGHT JOIN g2 AS j2 ON j2.id = CASE WHEN j1."Mixed Case" THEN j1.id ELSE j1.id END WHERE ((j1."Mixed Case" IS TRUE) AND (j1."Mixed Case" = j1."Mixed Case"))	-	\N	15 16 34 2 4 5 7 9 47 56 29
+C	?column?	boolean	id1	boolean
+r	t	t
+Q	SELECT coalesce(CASE WHEN j1.a1 THEN j2.b ELSE $1 END, ($2 % j2.id)), (j2."select" - j2.id)::integer, $3 FROM (SELECT 1::text::integer AS "Mixed Case0", (CAST('f' AS boolean) OR q."Mixed Case") AS a1 FROM g3 AS q LIMIT NULL::integer) j1 RIGHT JOIN g1 AS j2 ON (j2."select" <> CASE j1.a1 WHEN j1.a1 THEN j2.id WHEN j1.a1 THEN j2.id ELSE j2.b END) AND j2.a = j1."Mixed Case0"	-	\N	17 34 0 1 2 61 20 5 9 21 22 25 28 52 12 41
+P	23	3	23	-1	23	3
+C	coalesce	integer	int4	integer	?column?	integer
+r	3	\N	3
+r	3	-1	3
+r	3	-2	3
+Q	SELECT int4mul(j2.a, '2') FROM g0 AS j1 RIGHT JOIN g1 AS j2 ON ((j1."Mixed Case" OR true OR j1."Mixed Case") <> j1."Mixed Case") AND (NOT j1."Mixed Case") AND j1.id = j2.b	-	\N	53 33 2 20 5 9 46 40
+C	int4mul	integer
+r	-2
+r	4
+r	6
+Q	SELECT NULL::bigint FROM g3 AS j1 LEFT JOIN (g0 AS j2 RIGHT JOIN g3 AS j3 ON nullif(j2.b, j2.a) = j3.a) ON j1.b = j3.b WHERE CASE WHEN (j2.b < j3.b) THEN (((-1) + j3.b) >= (j2.a + j3.a)) ELSE ((j1."Mixed Case" IS DISTINCT FROM j3."Mixed Case") IS NOT NULL) END	-	\N	54 44 34 2 3 4 5 7 8 9 24 10 29 31
+C	int8	bigint
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT false, ((j2."Mixed Case" IS DISTINCT FROM (j1."Mixed Case" IS NULL)) = (CASE WHEN j2."Mixed Case" THEN j1.b ELSE (-1) END <= nullif(id, $1))) AS x1 FROM g3 AS j1 FULL JOIN g3 AS j2 USING (id) WHERE ((coalesce($2, '0') >= j1.b) = int4ne(CASE j2.a WHEN $3 THEN NULL::integer WHEN j1.a THEN j1.id ELSE j2.id END, j2.a))	-	\N	54 45 34 0 2 36 6 7 47 21 27 29 50 31
+P	23	-1	23	2	23	0
+C	?column?	boolean	x1	boolean
+r	f	f
+r	f	t
+G	({T} NOT BETWEEN {T} AND {T})
+Q	SELECT (int4le(j1.b, j2."select") = ($1 IS NOT NULL)), j2.b AS id1 FROM g0 AS j1 FULL JOIN (g1 AS j2 FULL JOIN g1 AS j3 USING (s)) ON j2."select" = j1.b AND booleq((j3.id NOT BETWEEN j3."select" AND j3."select"), int4gt($2, j2.a)) AND (j1."Mixed Case" OR j1."Mixed Case") WHERE ((j2.a * j1.a) IS NULL)	-	\N	44 45 81 17 2 36 20 6 7 8 9 47 49 23 13 39
+P	23	10	23	0
+C	?column?	boolean	id1	integer
+r	\N	-2147483648
+r	\N	2147483647
+r	\N	2147483647
+r	\N	46341
+r	\N	46341
+Q	SELECT CAST('of' AS text) AS y0, (j1.a + j1.id) FROM g2 AS j1 JOIN g2 AS j2 USING (b)	-	\N	2 19 6 24
+C	y0	text	?column?	integer
+r	of	\N
+r	of	10
+r	of	13
+r	of	5
+r	of	5
+r	of	6
+r	of	6
+r	of	9
+r	of	9
+Q	SELECT (j2.b % 3), $1 AS "Mixed Case1", int8(j2.id) FROM g3 AS j1 LEFT JOIN g3 AS j2 USING (s, a)	-	\N	2 3 6 22 70
+P	20	\N
+C	?column?	integer	Mixed Case1	bigint	int8	bigint
+r	\N	\N	\N
+r	\N	\N	\N
+r	\N	\N	\N
+r	-1	\N	1
+r	0	\N	4
+r	1	\N	3
+r	1	\N	6
+Q	SELECT j2.id AS a0 FROM g3 AS j1 JOIN g3 AS j2 USING (s) WHERE ((-1) <= 0)	-	\N	2 19 6 7 27
+C	a0	integer
+r	1
+r	1
+r	1
+r	2
+r	2
+r	2
+r	3
+r	3
+r	3
+r	4
+r	6
+Q	SELECT "Mixed Case1"::text FROM (SELECT '"' AS x0, ((nullif(46341, 2) - $1) + ((7 % 2) * (2 * $2))) AS "Mixed Case1", (((NOT a1) IS NOT DISTINCT FROM ($3 <= 3)) IS DISTINCT FROM a1) AS id2 FROM (SELECT int8(j2.b) AS "Mixed Case0", (NULL::boolean <> false) AS a1 FROM g2 AS j1 LEFT JOIN g2 AS j2 USING (s) WHERE int4le(j2.a, j2.a)) v) v WHERE (CASE ("Mixed Case1" IS NOT DISTINCT FROM "Mixed Case1") WHEN id2 THEN id2 WHEN coalesce(id2, id2, $4) THEN int4lt("Mixed Case1", $5) ELSE ("Mixed Case1" <> "Mixed Case1") END IS NOT NULL)	-	\N	53 54 51 44 0 1 2 3 6 7 46 38 22 23 24 25 27 28 12 39 69 70 31
+P	23	0	23	\N	23	3	16	t	23	-1
+C	Mixed Case1	text
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT (j3.s::text::boolean IS NULL) AS x0 FROM g3 AS j1 RIGHT JOIN (g1 AS j2 LEFT JOIN g1 AS j3 USING (b)) ON j1.a = j2.a AND (j1."Mixed Case" IS NOT FALSE) WHERE (j2."Mixed Case" IS NOT NULL)	-	\N	44 45 78 2 3 20 5 6 7 8 9 65 42
+C	x0	boolean
+r	f
+r	f
+r	f
+Q	SELECT CASE WHEN $1 THEN j1.f ELSE j1.f END AS "Mixed Case0", int4mi(j1.a, CAST(NULL AS integer)), j1.b::text AS "Mixed Case2", $2 FROM g3 AS j1 JOIN g3 AS j2 USING (s) WHERE (NOT int4gt((j1.a * $3), j1.a::integer))	-	\N	53 34 2 19 6 7 23 52 12 13 57
+P	16	t	20	\N	23	7
+C	Mixed Case0	text	int4mi	integer	Mixed Case2	text	?column?	bigint
+r	42	\N	2147483647	\N
+r	42	\N	2147483647	\N
+r	42	\N	2147483647	\N
+Q	SELECT nullif(2147483647, j2.b), (j1.id IS NULL), CASE WHEN $1 THEN j1.a ELSE (-1) END AS id2, int4le(j2.b, j1.a) FROM g2 AS j1 JOIN g2 AS j2 USING (a) WHERE (7 >= j2.a)	-	\N	45 34 2 19 6 7 29 39 31
+P	16	f
+C	nullif	integer	?column?	boolean	id2	integer	int4le	boolean
+r	2147483647	f	-1	\N
+r	2147483647	f	-1	\N
+r	2147483647	f	-1	\N
+r	2147483647	f	-1	\N
+r	2147483647	f	-1	\N
+r	2147483647	f	-1	\N
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	f
+r	2147483647	f	-1	t
+r	2147483647	f	-1	t
+r	2147483647	f	-1	t
+r	2147483647	f	-1	t
+r	2147483647	f	-1	t
+Q	SELECT CASE j1."Mixed Case" WHEN j2."Mixed Case" THEN j1.s WHEN j1."Mixed Case" THEN ' 3 '::text ELSE j3.s END, j2.a::integer, (j2.a NOT BETWEEN j1.a AND j2.id) AS id2 FROM g0 AS j1 FULL JOIN g0 AS j2 USING (a) RIGHT JOIN g2 AS j3 ON booleq((j2."Mixed Case" <> j2."Mixed Case"), (j3.b >= j1.a)) AND (j3.b > j2.id) AND j3.a = j1.b	-	\N	81 0 2 36 20 5 6 8 9 46 49 56 29 52
+C	s	text	a	integer	id2	boolean
+r	 3 	\N	\N
+r	-7	\N	\N
+r	-7	\N	\N
+r	0	\N	\N
+r	1	\N	\N
+r	1	\N	\N
+r	1	\N	\N
+r	42	\N	\N
+r	42	\N	\N
+Q	SELECT '3' FROM g2 AS j1 RIGHT JOIN g2 AS j2 USING (s) RIGHT JOIN g3 AS j3 ON j1."select" = j3."select"	-	\N	2 4 5 6 8 9
+C	?column?	text
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+r	3
+Q	SELECT $1 AS "Mixed Case0", j2.id FROM g3 AS j1 LEFT JOIN g3 AS j2 USING (s)	-	\N	2 3 6
+P	25	\N
+C	Mixed Case0	text	id	integer
+r	\N	\N
+r	\N	\N
+r	\N	1
+r	\N	1
+r	\N	1
+r	\N	2
+r	\N	2
+r	\N	2
+r	\N	3
+r	\N	3
+r	\N	3
+r	\N	4
+r	\N	6
+Q	SELECT (1 <> '1'), 't'::text::text AS a1 FROM g2 AS j1 RIGHT JOIN g2 AS j2 USING (s, a) LEFT JOIN g0 AS j3 ON j1.a = j3.b	-	\N	2 3 4 5 6 8 9 28 42
+C	?column?	boolean	a1	text
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+r	f	t
+Q	SELECT a0, coalesce(CASE WHEN int4eq(a0, a0) THEN CASE true WHEN false THEN a0 WHEN $1 THEN a0 ELSE a0 END ELSE (a0 + 2) END, CASE WHEN CAST('f' AS boolean) THEN int4mul(a0, a0) ELSE CASE (-1) WHEN '-1' THEN a0 WHEN a0 THEN a0 ELSE a0 END END, (CAST('1' AS integer) % a0)::integer), $2, ((a0 IS NOT NULL) IS NOT NULL) AS a3 FROM (SELECT ((int4div(j1.b, 7) + nullif(j2.a, j1.id)) + j1.id) AS a0 FROM g3 AS j1 JOIN g3 AS j2 USING (s) WHERE j1."Mixed Case") v	-	\N	44 34 0 1 2 19 6 7 38 22 24 52 64 30 40 31
+P	16	t	1043	x
+C	a0	integer	coalesce	integer	?column?	character varying	a3	boolean
+r	\N	\N	x	t
+r	\N	\N	x	t
+r	306783381	306783381	x	t
+Q	SELECT j2.s FROM g3 AS j1 JOIN g3 AS j2 USING (id) RIGHT JOIN (SELECT coalesce($1, id, 3) AS id0, (NOT g3."Mixed Case") AS id1 FROM g3 WHERE ($2 = g3."Mixed Case") LIMIT $3) j3 ON boolne(j2."Mixed Case", j2."Mixed Case") AND j3.id1 = j1."Mixed Case" AND j1."Mixed Case"	-	\N	53 1 2 19 61 20 5 6 7 8 9 47 63 38
+P	23	-1	16	f	23	1
+C	s	text
+r	\N
+Q	SELECT 'é😀'::character varying, j1.b AS a1, ('t' IS FALSE), NULL FROM g1 AS j1 LEFT JOIN (g1 AS j2 LEFT JOIN g1 AS j3 USING (a, b)) ON j3.s = j1.s AND (j2.a < j1."select") WHERE nullif(int4ge('0', j1."select"), (j3.id <= j1.id))	-	\N	58 2 3 20 6 7 8 9 10 27 75 31
+C	varchar	character varying	a1	integer	?column?	boolean	?column?	text
+r	é😀	2147483647	f	\N
+Q	SELECT int8(coalesce($1, j3.a, 1)) FROM g0 AS j1 RIGHT JOIN (g2 AS j2 RIGHT JOIN g2 AS j3 USING (a, b)) ON booleq(j1."Mixed Case", int4gt(j1.id, j3.a)) AND j1.a = j3.b AND j1.id = j2.a AND j1."Mixed Case" WHERE (j2.b NOT BETWEEN j1.b AND j3.a)	-	\N	81 2 20 5 6 7 8 9 49 38 13 70
+P	23	3
+C	int8	bigint
+r	3
+r	3
+r	3
+r	3
+Q	SELECT (1 <> CASE WHEN CAST('t' AS boolean) THEN $1 ELSE NULL::integer END) AS "Mixed Case0" WHERE (false IN (false)) LIMIT int4mod((0 % $2), int4mul($3, 2))	o	\N	14 34 61 7 22 28 79 40 80
+P	23	-1	23	0	23	3
+E	22012	division by zero
+Q	SELECT $1 FROM g0 AS j1 LEFT JOIN g2 AS j2 ON CAST(NULL AS boolean) AND j1.id = j2.b AND ($2 > j1.id)	-	\N	2 3 20 9 56
+P	1043	42	23	3
+C	?column?	character varying
+Q	SELECT int8(CASE WHEN CAST('f' AS boolean) THEN a ELSE $1 END) AS x0 FROM g1	o	\N	34 2 70
+P	23	7
+C	x0	bigint
+r	7
+r	7
+r	7
+Q	SELECT (CASE WHEN (g3."Mixed Case" OR g3."Mixed Case") THEN 3 ELSE g3.b END = coalesce(int4mi(g3.id, g3.a), (g3.id * g3.id), ($1 - g3.a))) AS id0, g3.id AS y1 FROM g3 LIMIT CASE WHEN CASE WHEN true THEN $2 ELSE 'f' END THEN $3 WHEN ($4 OR 't') THEN (1 / '0') END OFFSET 0	o	\N	17 34 18 2 61 62 38 23 25 26 11 57
+P	23	2	16	f	23	3	16	\N
+E	22012	division by zero
+Q	VALUES (CASE WHEN false THEN 0::text WHEN (true <> false) THEN '42'::character varying::text END, CASE (-1) WHEN 2 THEN ' '::character varying WHEN (-1) THEN $1 ELSE '42'::character varying END::character varying, (($2 >= 7) = $3), CASE WHEN (true IS NOT NULL) THEN '1'::text ELSE $4 END), (CAST('-7' AS text)::integer::text, CASE WHEN (3 = 0) THEN CASE 'f' WHEN NULL::boolean THEN '1' WHEN true THEN 'x'::character varying ELSE '''\\"'::character varying END ELSE coalesce($5, 'x') END, ((NOT true) IS NULL), CASE false WHEN CAST('t' AS boolean) THEN $6 WHEN $7 THEN $8 ELSE '42'::character varying END::text)	o	\N	53 44 45 34 18 0 37 46 47 21 11 29 12 41 72 43
+P	1043	x	23	\N	16	\N	25	-7	1043	\N	1043	x	16	f	1043	1
+E	42883	operator does not exist: text = boolean
+Q	SELECT j2.s::text::character varying AS a0, j2.id, j2.f FROM g1 AS j1 NATURAL FULL JOIN g1 AS j2	-	\N	2 36 55 71 42
+C	a0	character varying	id	integer	f	text
+r	\N	\N	\N
+r	0	3	 3 
+r	1	1	1
+r	1	2	42
+Q	SELECT (g1.b % a) AS id0 FROM g1 WHERE (id IS NOT NULL)	o	\N	44 2 7 22
+C	id0	integer
+r	1
+r	0
+r	0
+Q	SELECT int4div((a / a), id) AS id0 FROM g0 AS j1 NATURAL FULL JOIN g0 AS j2 WHERE CASE j2.id WHEN j1.a THEN j2."Mixed Case" WHEN j2.a THEN j1."Mixed Case" ELSE j1."Mixed Case" END	-	\N	0 2 36 55 7 26 64
+C	id0	integer
+Q	SELECT int4mi(3, $1) WHERE (($2 * CAST('-1' AS integer)) < (2 - 3))	o	\N	7 23 25 10 57 80
+P	23	0	23	7
+C	int4mi	integer
+r	3
+Q	SELECT coalesce(nullif($1, (-1)), coalesce($2, q.a)), coalesce(int4mul(CAST('7' AS integer), NULL::integer), (q.id - q.id)) AS "Mixed Case1", CASE CASE WHEN "Mixed Case" THEN q.id ELSE (-1) END WHEN coalesce(q.b, q.a) THEN int4pl($3, q.b) WHEN int4mod(CAST(NULL AS integer), 46341) THEN int4mod(q.b, 0) ELSE (-1)::integer END, (CASE WHEN "Mixed Case" THEN $4 ELSE q.b END * (3 + q.b)) FROM g0 AS q WHERE "Mixed Case"	o	\N	34 0 2 7 21 23 24 25 52 79 40 59 31
+P	23	-1	23	7	23	\N	23	\N
+C	coalesce	integer	Mixed Case1	integer	case	integer	?column?	integer
+Q	SELECT int8("Mixed Case0") AS "Mixed Case0", coalesce('-7'::text, '42'::text), (false <> false) AS y2, ("Mixed Case0" > 1) FROM (SELECT CASE WHEN false THEN (2147483647 + 2) ELSE (2 % (-1)) END AS "Mixed Case0" FROM (SELECT ('-1' - (-1))::text AS id0 FROM (SELECT (('7' / 7) = (3 / $1)) AS a0 OFFSET NULL::integer FETCH FIRST 4 ROWS ONLY) v) v OFFSET 4) v	o	\N	34 35 1 62 46 21 22 24 25 26 11 56 12 70 80
+P	23	-1
+C	Mixed Case0	bigint	coalesce	text	y2	boolean	?column?	boolean
+Q	SELECT int4lt(CASE WHEN 't' THEN $1 WHEN true THEN 0 END::integer, "select") AS y0 FROM g1 WHERE (int4mod("select", "select") >= a::integer)	o	\N	18 2 7 29 52 69 79
+P	23	7
+E	22012	division by zero
+Q	SELECT (3 / int4mul(('-1' / '-1'), CASE WHEN false THEN NULL::integer ELSE 0 END)) AS x0, (NULL::integer % CASE WHEN boolne(CAST('t' AS boolean), true) THEN ($1 / '7') WHEN ($2 <> NULL::integer) THEN CASE WHEN true THEN $3 ELSE 7 END END), ' 3 '::text AS y2 WHERE (true OR false) FETCH FIRST (((2 / 0) % CASE false WHEN $4 THEN $5 WHEN $6 THEN NULL::integer ELSE $7 END)) ROWS ONLY	o	\N	17 34 18 0 35 7 63 22 26 28 40 80
+P	23	\N	23	2147483647	23	7	16	t	23	7	16	\N	23	2
+M	FETCH FIRST, a parenthesis
+E	42725	operator is not unique: unknown / unknown
+Q	SELECT '-7'::text, int4ne('0', NULL) AS "Mixed Case1", NULL::bigint AS y2 FROM (VALUES (false, CAST(NULL AS boolean)), (true, 't'), ($1, true)) v WHERE (column1 OR v.column2) LIMIT 1	o	\N	17 1 61 37 7 50
+P	16	t
+C	text	text	Mixed Case1	boolean	y2	bigint
+r	-7	\N	\N
+G	wrong: syntax of a clause
+Q	SELECT a FROM WHERE true	-	\N	82
+M	the words of a syntax error
+E	42601	syntax error at or near "WHERE"
+Q	SELECT j3.id, j3."Mixed Case" AS y1 FROM g2 AS j1 LEFT JOIN (SELECT CASE WHEN true THEN 2147483647 WHEN false THEN 2 END AS "Mixed Case0", CASE 3 WHEN '2' THEN ' 3 ' WHEN 7 THEN ' 3 '::text ELSE '0'::text END AS id1, $1::text AS y2 LIMIT $2) j2 ON (j2.id1::integer <> (CAST('2' AS integer) * CAST('3' AS integer))) AND j1.b = j2."Mixed Case0" LEFT JOIN g3 AS j3 ON CASE WHEN true THEN j1."select" ELSE j1."Mixed Case" END = j3."select" AND ((-1) >= j1.b) AND j3."Mixed Case"	-	\N	34 18 0 1 2 3 61 20 8 9 23 28 29 80 41 43
+P	1043	42	23	1
+C	id	integer	y1	boolean
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+Q	SELECT int4mi(int4div(($1 - $2), ($3 - 2147483646)), CASE WHEN (2 <> 0) THEN 1 ELSE coalesce(2, 1) END), $4 AS y1 FROM (SELECT coalesce(CASE WHEN $5 THEN '1'::text::text WHEN int4eq(0, 1) THEN CASE WHEN CAST('t' AS boolean) THEN '1'::text ELSE '1'::text END END, CASE WHEN nullif('t', NULL::boolean) THEN CAST('é' AS text)::text ELSE CASE '0' WHEN 0 THEN '42'::text WHEN $6 THEN '1'::text ELSE '42' END END) AS a0) v	o	\N	34 18 0 1 21 25 28 64 30 57 80 31 42
+P	23	-1	23	7	23	-1	23	0	16	f	23	7
+E	42883	operator does not exist: text = integer
+G	({bool} IS NOT TRUE)
+Q	SELECT int4mul(int4div((id1 % id1), coalesce(id1, 3)), id1) FROM (SELECT coalesce(CASE false WHEN NULL::boolean THEN g2.id WHEN 't' THEN '0' ELSE 3 END, int4pl(a, a)) AS a0, CASE WHEN (true IS NOT TRUE) THEN int4mod(7, b) ELSE (b + NULL::integer) END AS id1 FROM g2) v LIMIT $1	o	\N	83 34 0 1 2 61 21 22 24 64 79 40 59
+P	23	0
+C	int4mul	integer
+G	wrong: WHERE of an integer
+Q	SELECT 1 FROM g0 WHERE 1	o	\N	2 7 84
+E	42804	argument of WHERE must be type boolean, not type integer
+F	SELECT $1 FROM g0 WHERE (1) IS TRUE
+P	23	1
+E	42804	argument of IS TRUE must be type boolean, not type integer
+Q	SELECT CASE WHEN j1."Mixed Case" THEN j1.f ELSE j1.s END, j1."select"::text AS y1 FROM g3 AS j1 LEFT JOIN (SELECT (-2147483647) AS a0, int8(CAST('3' AS integer)) AS y1, CASE 3 WHEN (-1) THEN $1 WHEN '2' THEN NULL::integer ELSE 7 END AS id2 LIMIT 4) j2 ON j1.b = j2.a0 AND int4gt(j2.id2, j2.id2) AND (j1."Mixed Case" <> j1."Mixed Case") WHERE (j1."Mixed Case" AND j1."Mixed Case")	-	\N	15 34 0 1 2 3 61 20 7 9 46 13 70 80 43
+P	23	7
+C	s	text	y1	text
+r	42	
+G	wrong: NOT of a text
+Q	SELECT 1 FROM g2 WHERE (NOT 'a'::text)	o	\N	2 7 85
+E	42804	argument of NOT must be type boolean, not type text
+Q	VALUES ((false = CAST('t' AS boolean)), ($1 <> $2), CASE WHEN CAST('f' AS boolean) THEN '-2147483647' ELSE CAST('1' AS integer) END), ((NOT CAST('f' AS boolean)), ('f' OR NULL::boolean), CASE WHEN false THEN (-1) ELSE (-1) END), (('42'::character varying IS NOT NULL), int4lt($3, '0'), CASE WHEN CAST('t' AS boolean) THEN 1 ELSE 1 END), ((true = $4), int4ge(7, 10), nullif($5, $6))	o	\N	53 44 17 34 37 47 28 75 69 31
+P	23	46341	23	\N	23	3	16	f	23	2147483647	23	1
+C	column1	boolean	column2	boolean	column3	integer
+r	f	\N	1
+r	t	\N	-1
+r	t	f	1
+r	f	f	2147483647
+Q	VALUES (2, $1), ((-1), 0), (1, $2), ($3, CAST('-2147483648' AS integer)) LIMIT $4	o	\N	61 37
+P	23	2	23	\N	23	1	23	1
+C	column1	integer	column2	integer
+r	2	2
+Q	SELECT $1 AS x0 FROM (SELECT int4mod(CASE (false IS NULL) WHEN (q.id >= a) THEN (0 + q.b) WHEN CASE WHEN $2 THEN $3 WHEN true THEN $4 END THEN CASE "select" WHEN (-1) THEN "select" WHEN 0 THEN a ELSE (-1) END ELSE coalesce(2, "select", a) END, CASE ($5 IS NULL) WHEN int4eq(q.b, a) THEN (q.b - a) WHEN (a >= q.id) THEN (q.id / q.id) ELSE (a - CAST('3' AS integer)) END) AS x0 FROM g1 AS q WHERE ($6 AND false AND $7)) v WHERE ($8 <> true)	o	\N	45 32 18 0 1 2 7 46 38 24 25 26 29 30 79
+P	16	t	16	t	16	f	16	f	1043	42	16	f	16	f	16	t
+C	x0	boolean
+Q	SELECT ((NOT $1) IS TRUE), CASE id2 WHEN id2 THEN int4mul(7, CAST('1' AS integer)) WHEN nullif(id2, id2) THEN (id2 - id2) ELSE '0'::text::integer END, (id2 + (id2 + id2)) AS a2 FROM (SELECT int8((a + "select")) AS "Mixed Case0", CASE WHEN (a = g1.id) THEN CASE a WHEN g1.id THEN "Mixed Case" WHEN CAST('2' AS integer) THEN "Mixed Case" ELSE "Mixed Case" END ELSE s::character varying END AS y1, g1.id AS id2 FROM g1 WHERE (CASE WHEN (false OR $2) THEN CASE b WHEN NULL::integer THEN 7 WHEN a THEN 7 ELSE b END ELSE CASE WHEN $3 THEN (-1) ELSE b END END IN (CASE WHEN (b <> $4) THEN b ELSE ("select" - CAST('3' AS integer)) END)) LIMIT 0) v WHERE ((int4pl(id2, id2) >= (id2 % id2)) IS NOT NULL)	o	\N	53 14 44 16 17 34 0 1 2 61 7 22 24 25 28 11 29 40 59 70 31 71 41
+P	16	t	16	t	16	t	23	7
+C	?column?	boolean	case	integer	a2	integer
+Q	SELECT ((b + int4div(a, g3.id)) < a), CASE CASE (b <> NULL::integer) WHEN (' 3 '::text IS NULL) THEN 2 WHEN "Mixed Case" THEN (NULL::integer + g3.id) ELSE CASE WHEN true THEN a WHEN CAST('t' AS boolean) THEN a END END WHEN (int4mul(2, g3.id) / (g3.id * b)) THEN '1'::text WHEN CASE 1 WHEN CASE WHEN "Mixed Case" THEN $1 WHEN "Mixed Case" THEN g3.id END THEN nullif('1', a) WHEN CASE WHEN "Mixed Case" THEN b ELSE a END THEN g3.id ELSE (b % $2) END THEN CASE WHEN "Mixed Case" THEN "select" WHEN "Mixed Case" THEN "select" END::text ELSE '0'::text::character varying::text END AS y1 FROM g3 WHERE (g3.f::boolean <> boolne(("Mixed Case" AND true AND "Mixed Case"), ("Mixed Case" = "Mixed Case")))	o	\N	45 32 34 18 0 2 7 46 47 63 22 23 24 26 10 28 64 40 31 65 71 43
+P	23	2	23	\N
+E	22P02	invalid input syntax for type boolean: " 3 "
+Q	SELECT int4eq(id, b), (b / id), CASE WHEN "Mixed Case" THEN '0'::text ELSE ' 3 '::text END AS a2, ($1 AND "Mixed Case" AND true) FROM g3 AS q	o	\N	32 34 2 26 30
+P	16	t
+C	int4eq	boolean	?column?	integer	a2	text	?column?	boolean
+r	f	-2147483647	 3 	f
+r	f	0	 3 	f
+r	f	715827882	0	t
+r	f	536870911	 3 	f
+r	f	1	 3 	f
+r	f	1	 3 	f
+r	f	306783378	 3 	\N
+Q	SELECT (CASE (1 / '-1') WHEN int4mi($1, $2) THEN coalesce(2, NULL::integer, 2) WHEN nullif($3, NULL::integer) THEN (3 * NULL::integer) ELSE CASE (-2147483647) WHEN 2 THEN (-1) WHEN 2 THEN '3' ELSE $4 END END IS NULL) AS "Mixed Case0", y0 FROM (SELECT coalesce(s, s) AS y0, $5 AS y1, ($6 IS NOT TRUE) AS x2 FROM g2 AS q) v LIMIT ((3 + 1) / CASE NULL::boolean WHEN true THEN (-2147483648) WHEN $7 THEN 1 ELSE 2 END)	o	\N	45 83 0 1 2 61 21 38 23 24 26 57 31
+P	23	3	23	3	23	-2147483648	23	2	16	t	16	t	16	t
+C	Mixed Case0	boolean	y0	text
+r	f	1
+r	f	1
+Q	SELECT (2 % j2.b) AS a0 FROM g3 AS j1 RIGHT JOIN g2 AS j2 ON j1.b = j2.id AND (int4mod($1, $2) NOT BETWEEN CASE WHEN $3 THEN j1.a ELSE j2.a END AND j2.b) WHERE int4gt(int4mul(j2.a, j2.id), coalesce((-1), j1.b))	-	\N	81 34 2 20 5 7 9 21 22 13 79 40
+P	23	3	23	2	16	f
+E	22012	division by zero
+Q	SELECT CASE WHEN (false = CAST('f' AS boolean)) THEN nullif(j1.a, j2.b) ELSE (j3."select" % j2.b) END FROM g1 AS j1 FULL JOIN g2 AS j2 ON j1.id = j2.id LEFT JOIN g1 AS j3 ON j2.id = coalesce(j3.b, '3', 1) AND ((j2.b % j3.a) <= CASE WHEN CAST('f' AS boolean) THEN j1.id WHEN true THEN j2.id END)	-	\N	34 18 2 36 3 4 20 8 9 47 38 22 27 31
+C	case	integer
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	2
+r	3
+Q	SELECT NULL::bigint, NULL::character varying::character varying	o	\N	80 72
+C	int8	bigint	varchar	character varying
+r	\N	\N
+Q	SELECT $1::text AS "Mixed Case0" FROM (SELECT ("select" % g1.id) AS x0 FROM g1) v	o	\N	1 2 22 42
+P	25	 3 
+C	Mixed Case0	text
+r	 3 
+r	 3 
+r	 3 
+G	wrong: aggregate in WHERE
+Q	SELECT 1 FROM g2 WHERE (count(*) > 0)	o	\N	2 7 86
+E	42803	aggregate functions are not allowed in WHERE
+Q	SELECT '1'::character varying::text AS y0, CASE (j2.id > j1.b) WHEN (false IS NOT NULL) THEN j1.id::text WHEN (NOT j2."Mixed Case") THEN j2.s::text ELSE NULL::character varying::text END FROM g0 AS j1 JOIN g0 AS j2 ON j1."Mixed Case" = j2."Mixed Case" WHERE (j1."Mixed Case" AND j1."Mixed Case")	-	\N	53 44 15 0 2 19 4 7 9 56 12 42 43
+C	y0	text	case	text
+Q	SELECT j1."select" AS a0, j1.b AS id1, ((CASE $1 WHEN true THEN j1.id WHEN $2 THEN j1.b ELSE j1.id END * j1.a::integer) <= CASE NULL::boolean WHEN NULL::boolean THEN j1.b WHEN CAST('t' AS boolean) THEN 2147483646 ELSE 1 END::integer) AS "Mixed Case2" FROM g2 AS j1 FULL JOIN (SELECT '1' AS a0, '1'::character varying::text::text AS id1 WHERE coalesce(('f' IS NOT DISTINCT FROM $3), $4)) j2 ON j2.a0 = coalesce(j1.a, 1)	-	\N	51 0 1 2 36 4 7 9 21 23 27 52 80 42 43
+P	16	f	16	t	16	t	16	t
+E	42883	operator does not exist: text = integer
+G	BETWEEN SYMMETRIC, a parenthesis
+Q	SELECT a BETWEEN SYMMETRIC (b) AND ((g1.id / g1.a) % (CAST('-2147483647' AS integer) * g1.a)) FROM g1	-	\N	87 22 23 26
+M	BETWEEN SYMMETRIC, a parenthesis
+E	22003	integer out of range
+Q	SELECT ''::character varying AS x0, 'x'::character varying, g3.a FROM g3	o	\N	2
+C	x0	character varying	varchar	character varying	a	integer
+r		x	3
+r		x	\N
+r		x	0
+r		x	2
+r		x	7
+r		x	7
+r		x	7
+Q	SELECT v.x1 AS x0, (CAST(NULL AS integer) + 0)::text AS x1, CASE WHEN boolne(id0, $1) THEN coalesce(id2, $2) WHEN (3 IN (7)) THEN v.x1::character varying END FROM (SELECT "Mixed Case" AS id0, g3.s AS x1, 'é😀'::character varying::character varying AS id2 FROM g3) v	o	\N	14 18 1 2 63 21 24 12 71 72
+P	16	t	1043	\N
+C	x0	text	x1	text	case	character varying
+r	42	\N	é😀
+r	42	\N	é😀
+r	42	\N	\N
+r	-7	\N	é😀
+r	\N	\N	é😀
+r	 3 	\N	é😀
+r	\N	\N	\N
+G	wrong: syntax
+Q	SELECT 1, (1 + ) FROM g3	o	\N	2 88
+M	the words of a syntax error
+E	42601	syntax error at or near ")"
+Q	SELECT $1, CASE q."Mixed Case" WHEN $2 THEN id WHEN q."Mixed Case" THEN q.a ELSE q.b END AS a1, q.a FROM g0 AS q	o	\N	0 2
+P	23	\N	16	\N
+C	?column?	integer	a1	integer	a	integer
+G	wrong: unknown schema
+Q	SELECT 1, nosuch.g3.a FROM g3	o	\N	2 89
+E	42P01	invalid reference to FROM-clause entry for table "g3"
+Q	SELECT CASE (-1) WHEN (-1) THEN $1 WHEN 3 THEN 10 ELSE 3 END AS id0, (NULL::integer > 3) AS "Mixed Case1", CASE CAST('-1' AS integer) WHEN '2' THEN 2 WHEN $2 THEN 2 ELSE 2 END	o	\N	0 56 80
+P	23	3	23	1
+C	id0	integer	Mixed Case1	boolean	case	integer
+r	3	\N	2
+Q	SELECT (-1)::text, CASE (CAST('f' AS boolean) = $1) WHEN (true IS NULL) THEN '-7'::text::integer WHEN (a1 >= NULL::integer) THEN int4mi(a0, '1') ELSE a0 END, $2 AS "Mixed Case2" FROM (SELECT ((coalesce(1, CAST('1' AS integer)) * CASE false WHEN false THEN $3 WHEN true THEN 3 ELSE $4 END) * int4div(CASE WHEN 'f' THEN CAST('0' AS integer) ELSE 2 END, ($5 % NULL::integer))) AS a0, 7 AS a1 WHERE (nullif(CASE WHEN 't' THEN $6 WHEN true THEN $7 END, (-1)::integer) <= int4div(2147483647, 0)) LIMIT 2 OFFSET $8) v WHERE (a0 >= 3)	o	\N	45 34 18 0 1 61 62 7 47 21 22 23 27 29 52 12 64 57 80 31 41
+P	16	\N	20	\N	23	7	23	\N	23	\N	23	1	23	\N	23	-2147483647
+M	as written
+E	22012	division by zero
+F	SELECT $1::text, CASE (CAST($2 AS boolean) = $3) WHEN ($4 IS NULL) THEN CAST($5 AS text)::integer WHEN (a1 >= CAST($6 AS integer)) THEN int4mi(a0, $7) ELSE a0 END, $8 AS "Mixed Case2" FROM (WITH m1 AS MATERIALIZED (SELECT ((coalesce($9, CAST($10 AS integer)) * CASE $11 WHEN $12 THEN $13 WHEN $14 THEN $15 ELSE $16 END) * int4div(CASE WHEN $17 THEN CAST($18 AS integer) ELSE $19 END, ($20 % CAST($21 AS integer)))) AS a0, $22 AS a1 WHERE ((nullif(CASE WHEN $23 THEN $24 WHEN $25 THEN $26 END, $27::integer) <= int4div($28, $29))) IS TRUE LIMIT $30 OFFSET $31) SELECT * FROM m1 OFFSET 0) v WHERE ((a0 >= $32)) IS TRUE
+P	23	-1	16	f	16	\N	16	t	25	-7	23	\N	705	1	20	\N	23	1	23	1	16	f	16	f	23	7	16	t	23	3	23	\N	705	f	23	0	23	2	23	\N	23	\N	23	7	705	t	23	1	16	t	23	\N	23	-1	23	2147483647	23	0	23	2	23	-2147483647	23	3
+E	2201X	OFFSET must not be negative
+Q	SELECT (-1) AS "Mixed Case0", coalesce(id::text, s::text) AS "Mixed Case1", (($1 <= g3.b) OR (g3."Mixed Case" IS NULL) OR (id < g3.b)) AS "Mixed Case2" FROM g3	o	\N	45 33 2 21 10 27 12 42
+P	23	1
+C	Mixed Case0	integer	Mixed Case1	text	Mixed Case2	boolean
+r	-1	1	f
+r	-1	2	f
+r	-1	3	t
+r	-1	4	t
+r	-1	5	t
+r	-1	6	t
+r	-1	7	t
+G	DELETE
+Q	DELETE FROM g3 WHERE true	-	g3	90
+M	writes
+C
+A
+Q	SELECT (true AND true AND true), (CAST('3' AS integer) >= 3) AS a1 WHERE (false = CAST('t' AS boolean)) LIMIT (-1)	o	\N	32 61 7 47 29 80
+E	2201W	LIMIT must not be negative
+Q	VALUES (NULL::bigint, (($1 <> $2) IS FALSE)), (int8((0 * NULL)), true), (NULL::bigint, (($3 IS NOT DISTINCT FROM '1') OR ('0' > 3) OR false))	o	\N	51 58 33 37 46 23 56 70
+P	16	f	16	t	23	0
+C	column1	bigint	column2	boolean
+r	\N	f
+r	\N	t
+r	\N	f
+Q	SELECT false AS "Mixed Case0", (CASE WHEN false THEN column2 ELSE CAST(NULL AS integer) END % int4mod(column1, column2)) AS a1, (coalesce(column2, column1, column1) / CASE WHEN $1 THEN '3' WHEN 'f' THEN column1 END), coalesce(column2::text, CASE WHEN CAST('t' AS boolean) THEN NULL::text WHEN true THEN '1'::text END) AS a3 FROM (VALUES ($2, 7)) v WHERE (((NULL::integer + $3) % coalesce('-1', 1)) IS NOT DISTINCT FROM int4mul(coalesce(7, 3), (NULL + 2)))	o	\N	51 34 18 1 37 7 21 38 22 24 26 12 79 40
+P	16	t	23	0	23	-2147483647
+C	Mixed Case0	boolean	a1	integer	?column?	integer	a3	text
+r	f	\N	2	7
+Q	SELECT "Mixed Case"::text, id, 0::text AS x2, CAST('0' AS text) AS y3 FROM g1	o	\N	2 12 43
+C	Mixed Case	text	id	integer	x2	text	y3	text
+r	1	1	0	0
+r	1	2	0	0
+r	1	3	0	0
+Q	SELECT (NULL::integer * (-2147483648)), CASE j2."Mixed Case" WHEN j2."Mixed Case" THEN 0 WHEN j2."Mixed Case" THEN j2.a ELSE j2.a END AS x1 FROM (SELECT nullif(int4mod(0, $1), 1) AS "Mixed Case0", ($2 + g3.id) AS y1, g3."select" AS a2 FROM g3 WHERE (b = nullif((a % NULL::integer), s::integer)) LIMIT 1 OFFSET $3) j1 LEFT JOIN g3 AS j2 ON j1.y1 = j2.b AND NULL::boolean WHERE int4lt(int4mul(j1."Mixed Case0", j2.id), CASE j1.y1 WHEN j2.a THEN j1.y1 WHEN j2.a THEN j2.id ELSE j1."Mixed Case0" END)	-	\N	0 1 2 3 61 62 20 7 9 22 23 24 11 69 79 40 31 41
+P	23	0	23	\N	23	1
+M	as written
+E	22012	division by zero
+F	SELECT (CAST($1 AS integer) * $2), CASE j2."Mixed Case" WHEN j2."Mixed Case" THEN $3 WHEN j2."Mixed Case" THEN j2.a ELSE j2.a END AS x1 FROM (WITH m1 AS MATERIALIZED (SELECT nullif(int4mod($4, $5), $6) AS "Mixed Case0", ($7 + g3.id) AS y1, g3."select" AS a2 FROM g3 WHERE ((b = nullif((a % CAST($8 AS integer)), s::integer))) IS TRUE LIMIT $9 OFFSET $10) SELECT * FROM m1 OFFSET 0) j1 LEFT JOIN g3 AS j2 ON j1.y1 = j2.b AND CASE WHEN num_nulls(j1, j2) >= 0 THEN (CAST($11 AS boolean)) IS TRUE ELSE false END WHERE CASE WHEN num_nulls(j1, j2) >= 0 THEN (int4lt(int4mul(j1."Mixed Case0", j2.id), CASE j1.y1 WHEN j2.a THEN j1.y1 WHEN j2.a THEN j2.id ELSE j1."Mixed Case0" END)) IS TRUE ELSE false END
+P	23	\N	23	-2147483648	23	0	23	0	23	0	23	1	23	\N	23	\N	23	1	23	1	16	\N
+C	?column?	integer	x1	integer
+Q	SELECT CASE WHEN true THEN 1 ELSE $1 END AS id0	o	\N	34 80
+P	23	-1
+C	id0	integer
+r	1
+Q	SELECT CASE false WHEN 'f' THEN f WHEN $1 THEN s ELSE s END AS "Mixed Case0", s AS y1 FROM g1 WHERE ("Mixed Case" IS NOT NULL)	o	\N	44 0 2 7
+P	16	f
+C	Mixed Case0	text	y1	text
+r	1	1
+r	42	1
+r	 3 	0
+G	wrong: wrong number of arguments
+Q	SELECT 1, int4pl(1) FROM g3	o	\N	2 91
+E	42883	function int4pl(integer) does not exist
+Q	SELECT ''::integer	o	\N	80
+E	22P02	invalid input syntax for type integer: ""
+Q	SELECT j1."Mixed Case", boolne(j1."Mixed Case", (int4mi(j1.a, j1.id) > (j2.y0 + j1.a))) AS x1 FROM g0 AS j1 FULL JOIN (SELECT (int4mod(q.b, q.a) * CASE WHEN $1 THEN q."select" WHEN NULL::boolean THEN q.id END) AS y0, int8(q.b) AS id1 FROM g1 AS q WHERE (q.id::text IS NULL)) j2 ON j1.a = j2.y0 AND CASE j1.a WHEN j1.b THEN CAST('-2147483647' AS integer) WHEN j1.id THEN (-1) ELSE j1.b END = j2.y0 AND ($2 IS NULL)	-	\N	45 18 0 1 2 36 20 7 9 63 23 24 56 12 57 79 70
+P	16	\N	23	2
+C	Mixed Case	boolean	x1	boolean
+Q	SELECT coalesce(1, NULL)::text AS id0, "select"::character varying::text FROM g2 WHERE ('7' < CASE WHEN NULL::boolean THEN $1 ELSE id END) FETCH FIRST 0 ROWS ONLY	o	\N	34 35 2 7 21 10 12 72 43
+P	23	2
+C	id0	text	select	text
+Q	SELECT int4div(NULL::integer, a), int4mi(b, b) AS x1, CASE "Mixed Case" WHEN "Mixed Case" THEN f WHEN "Mixed Case" THEN '1e3'::text ELSE g3.s END AS "Mixed Case2", int4mi(a, b) FROM g3	o	\N	0 2 64 57
+E	22003	integer out of range
+Q	SELECT ('0' / $1) AS "Mixed Case0" FROM (SELECT g2.s AS id0, ($2 IS NOT TRUE) AS x1, CASE WHEN $3 THEN g2.s ELSE g2.s END AS a2 FROM g2) v	o	\N	83 34 1 2 26
+P	23	-1	16	f	16	\N
+C	Mixed Case0	integer
+r	0
+r	0
+r	0
+r	0
+r	0
+r	0
+r	0
+r	0
+r	0
+Q	SELECT "select", int4le(b, 1) FROM g0 WHERE ('-7'::text IS NOT NULL)	o	\N	44 2 7 39
+C	select	text	int4le	boolean
+Q	SELECT (CASE WHEN true::boolean THEN int4mul(g2.a, g2.a) ELSE CASE WHEN $1 THEN g2.a WHEN false THEN CAST('0' AS integer) END END <= CASE (NULL::boolean AND NULL::boolean) WHEN int4eq(g2.a, 2) THEN (id - id) WHEN ($2 AND $3 AND NULL::boolean) THEN g2.a ELSE CASE WHEN true THEN b ELSE 7 END END) AS "Mixed Case0", s FROM g2 LIMIT 2	o	\N	32 15 34 18 0 2 61 48 25 27 30 40
+P	16	\N	16	f	16	f
+C	Mixed Case0	boolean	s	text
+r	\N	1
+r	f	1
+W
+T	g0	id	23	a	23	b	23	s	25
+T	g1	id	23	a	23	b	23	s	25	Mixed Case	25
+R	1	\N	7	1	0o17
+R	2	1	2147483646	42	\\N
+R	3	2	-1	-7	
+R	4	1	\N	42	\N
+T	g2	id	23	a	23	b	23	s	25	Mixed Case	16
+R	1	-1	46341	42	f
+R	2	-1	10	 3 	t
+R	3	-1	2147483647	\N	t
+T	g3	id	23	a	23	b	23	s	25	Mixed Case	23	select	25	f	16	h	23
+R	1	7	3	 3 	-2147483647	no	t	0
+R	2	3	0	 3 	\N	\N	t	0
+R	3	2	-2147483647	0	2147483646	ye	\N	3
+R	4	\N	2	-7	0	\N	f	10
+R	5	\N	3	-7	-1	 a	t	2
+R	6	7	-2147483648	0	2147483647		t	46341
+R	7	2	2147483647	\N	0	3\n	t	46341
+R	8	7	2147483647	\N	2147483646	tr	f	7
+R	9	-1	2147483646	 3 	2147483647	😀	f	7
+R	10	-1	0	-7	-2147483647	\N	\N	-1
+R	11	2	-2147483647	0	\N	t	f	\N
+R	12	3	2147483647	 3 	3	3\n	f	2
+R	13	1	-2147483648	0	46341	0	t	7
+R	14	2	10	 3 	-2147483648	3\n	f	2147483647
+R	15	1	3	\N	46341	o	t	2
+R	16	3	-1	1	\N	1.0	f	7
+R	17	2	-2147483647	\N	0	NULL	f	2
+R	18	1	2	42	-2147483647	'	f	\N
+R	19	1	2	 3 	-2147483648	2147483647	t	-2147483648
+R	20	3	-1	 3 	-2147483647	3	t	46341
+R	21	7	2	 3 	10	a	t	\N
+R	22	7	-2147483647	-7	2147483646	2147483647	f	-2147483647
+R	23	\N	46341	 3 	2147483646	A	f	-2147483648
+R	24	\N	\N	42	\N	é	t	7
+R	25	3	0	42	-2147483647	3	f	2
+R	26	1	-2147483647	-7	0	no	f	46341
+R	27	7	10	42	3	a\tb	t	2147483646
+R	28	-1	1	0	46341	_	f	\N
+R	29	-1	\N	1	-2147483648	\N	f	-2147483647
+R	30	2	3	-7	2147483646	_	t	1
+R	31	7	0	0	2147483647	_1	t	-2147483648
+R	32	7	10	 3 	7	\N	f	\N
+R	33	3	2147483647	1	2147483647	0x1F	t	3
+R	34	-1	\N	\N	-2147483648	null	t	2147483646
+R	35	3	46341	42	2147483646	'	t	-1
+R	36	2	1	-7	7	1e3	f	-1
+R	37	7	-1	-7	46341	1.0	f	3
+R	38	2	-2147483648	-7	2147483647	é	t	2147483647
+R	39	1	2147483647	0	2147483647	﻿1	f	-1
+R	40	2	-2147483647	42	-2147483647	1	\N	0
+R	41	\N	2147483647	0	\N	o	\N	3
+R	42	2	-2147483648	1	7	\N	t	46341
+R	43	0	2147483647	 3 	2147483647	-2147483648	t	1
+R	44	3	-2147483647	-7	46341	n	t	0
+R	45	0	-2147483647	 3 	10	1	t	2147483646
+R	46	7	-1	1	-1	1e3	\N	2147483646
+R	47	3	-2147483648	\N	10	İ	f	-2147483647
+R	48	-1	-1	0	2	a 	t	-2147483647
+R	49	7	7	\N	46341	2147483648	f	3
+R	50	7	7	-7	2	NULL	t	10
+R	51	-1	3	-7	-1	-7	\N	2147483646
+R	52	-1	2	0	7	ß	f	2147483647
+R	53	7	2147483646	1	1	é	f	0
+R	54	\N	2147483647	 3 	46341	ab	t	\N
+R	55	0	3	 3 	2147483646	of	\N	-1
+R	56	-1	2	42	2147483647	TRUE	t	10
+R	57	7	3	 3 	\N	 3 	f	2147483647
+R	58	-1	2	0	2147483647	\N	f	2147483646
+R	59	2	1	1	2147483646	1	t	0
+R	60	2	0	 3 	1	null	t	0
+R	61	2	2	\N	2	on	f	7
+R	62	-1	-1	42	7	o	f	\N
+R	63	2	2147483646	\N	\N	ab	t	2147483647
+R	64	3	46341	 3 	-2147483648	null	t	2147483647
+R	65	7	1	1	2147483646	-7	\N	-2147483648
+R	66	2	3	1	0	tr	t	3
+R	67	2	-2147483647	42	2	1_000	\N	0
+R	68	-1	7	 3 	-2147483648	-0b11	t	3
+R	69	1	46341	 3 	\N	a	f	\N
+R	70	2	\N	42	-1	+5	t	\N
+R	71	3	0	 3 	2	'	f	3
+R	72	1	0	-7	10	"	f	2
+R	73	2	\N	0	2147483646	ß	t	-1
+R	74	\N	3	-7	0	2147483648	f	10
+R	75	-1	-1	1	46341	3\n	f	10
+R	76	-1	2	\N	-2147483647	\N	t	3
+R	77	0	1	0	2147483647	o	t	46341
+R	78	0	2	0	7	2147483647	t	2147483646
+R	79	2	2	 3 	3	é	t	\N
+R	80	\N	2147483646	42	0	2147483647	t	3
+R	81	2	3	1	-1	😀	t	-2147483648
+R	82	7	3	0	-2147483648	1	f	-1
+R	83	\N	2	\N	-2147483648	null	f	2147483646
+R	84	2	-1	0	2147483646	no	t	2147483646
+R	85	\N	2	0	2147483646	\N	f	2
+R	86	2	2147483647	1	3	a\nb	f	2147483647
+R	87	1	2147483646	\N	1	a 	f	2
+R	88	2	-2147483647	-7	46341	a	t	2147483646
+R	89	3	10	 3 	1	0x	t	-2147483647
+R	90	\N	2	1	7	1__0	t	2147483647
+R	91	2	2147483647	 3 	3	 3 	t	46341
+R	92	7	2147483647	 3 	0	a	t	1
+R	93	-1	46341	-7	46341	2147483647	f	-2147483647
+R	94	7	46341	0	2147483647	2147483648	f	-2147483647
+R	95	7	-2147483647	-7	-2147483648	\N	f	2
+R	96	2	10	 3 	\N	3	f	1
+R	97	0	\N	42	46341	1_000	t	7
+R	98	-1	3	 3 	3	n	f	3
+R	99	3	3	0	-1	-2147483648	t	\N
+R	100	1	2	0	1		\N	-1
+R	101	0	10	\N	7	a\tb	f	-2147483647
+R	102	\N	46341	42	7	😀	f	2147483647
+R	103	\N	\N	-7	0	a\nb	\N	-2147483648
+R	104	3	10	1	-2147483647	n	f	-2147483647
+R	105	\N	2	0	46341	o	f	0
+R	106	0	-1	1	\N	😀	t	0
+R	107	7	0	1	2147483647	o	f	0
+R	108	-1	-2147483647	0	7	﻿1	t	1
+R	109	-1	0	0	\N	-2147483649	f	1
+R	110	0	-1	 3 	\N	2147483648	t	\N
+R	111	\N	1	-7	2147483647	é	f	7
+R	112	-1	2	0	0	0x1F	f	-2147483647
+R	113	\N	1	0	2	-2147483649	\N	0
+R	114	\N	0	0	-1	- 5	f	\N
+R	115	0	0	-7	\N	ß	f	2
+R	116	2	-1	-7	-2147483648	'	t	\N
+R	117	1	2	-7	-1	-7	t	2147483646
+R	118	\N	10	0	\N	2147483647	t	3
+R	119	2	-1	 3 	46341	-0b11	t	3
+R	120	\N	-1	-7	0	n	f	10
+R	121	\N	1	-7	\N	\N	t	10
+R	122	\N	-2147483648	0	1	\N	\N	10
+R	123	7	2147483647	\N	-2147483648	o	f	2147483647
+R	124	\N	-2147483648	\N	7	2147483648	f	-2147483647
+R	125	-1	2	1	7	2147483648	\N	2
+R	126	-1	\N	0	-1	\N	f	46341
+R	127	3	3	-7	46341	A	\N	1
+R	128	3	\N	 3 	3	1	f	2147483647
+R	129	\N	3	0	1	a 	t	-2147483647
+R	130	-1	-2147483647	-7	2147483646	NULL	f	10
+R	131	-1	3	0	2147483647	 a	f	1
+R	132	2	7	42	3	﻿1	t	-1
+R	133	-1	-1	-7	-1	o	\N	10
+R	134	-1	-2147483647	1	1	42	t	0
+R	135	7	\N	\N	46341	\N	f	7
+R	136	3	2147483647	42	2	 3 	t	2147483647
+R	137	2	0	-7	46341	 a	t	2147483646
+R	138	-1	2147483646	1	2	2147483648	t	10
+R	139	1	-1	42	2147483646	\N	f	2147483647
+R	140	0	1	0	2147483646	\N	t	2147483647
+R	141	7	2147483647	0	1	_	f	3
+R	142	1	\N	42	2	- 5	t	3
+R	143	7	1	 3 	3	\N	\N	46341
+R	144	3	-1	\N	1	﻿1	t	1
+R	145	7	1	1	2	a	t	3
+R	146	-1	7	-7	-2147483648	0o17	t	-2147483647
+R	147	-1	2147483647	 3 	0	 a	t	46341
+R	148	2	3	0	1	 a	\N	\N
+R	149	1	-2147483648	1	1	TRUE	t	2147483646
+R	150	\N	2147483647	42	-2147483647	+5	f	2
+R	151	0	1	0	7	on	t	\N
+R	152	3	0	42	3	 1	t	-1
+R	153	7	\N	1	\N	 3 	t	10
+R	154	0	7	42	46341	0x1F	f	7
+R	155	7	0	0	\N	'	t	2147483646
+R	156	2	2147483647	1	46341	%	t	\N
+R	157	2	-2147483647	42	7	0	t	-2147483647
+R	158	-1	46341	42	-2147483647	'	t	-1
+R	159	0	2	 3 	2	2147483648	\N	10
+R	160	\N	10	 3 	-2147483648	\N	t	7
+R	161	-1	46341	 3 	\N	2147483648	f	-2147483647
+R	162	1	2147483647	\N	-2147483647	\N	f	\N
+R	163	1	1	42	\N	_1	t	0
+R	164	\N	7	0	7	-7	t	1
+R	165	7	-1	\N	7	İ	\N	2147483646
+R	166	\N	2147483647	0	-2147483647	-0b11	t	1
+R	167	3	46341	1	\N	-2147483648	f	46341
+R	168	0	2	 3 	7	n	f	2147483647
+R	169	2	3	 3 	46341	1	\N	46341
+R	170	0	2147483647	 3 	-1	'	\N	\N
+R	171	0	3	0	2	a\tb	f	1
+R	172	0	7	0	2	é	t	\N
+R	173	3	2147483647	-7	46341	a long text, longer than any that a cell would hold beside its length: 0123456789	t	10
+R	174	0	10	42	10	é	t	3
+R	175	0	\N	1	\N	\N	t	46341
+R	176	1	-1	 3 	2147483647	ab	\N	2147483646
+R	177	7	-1	 3 	3	of	t	1
+R	178	0	-1	0	-2147483647	-7	t	1
+R	179	7	0	42	2	TRUE	f	1
+R	180	3	\N	1	2	1.0	f	2147483646
+R	181	1	3	\N	2	 a	t	\N
+R	182	2	\N	42	-2147483647	-7	f	1
+R	183	\N	0	42	10	+5	t	-2147483648
+R	184	2	1	1	-2147483648	3\n	f	-1
+R	185	2	-2147483647	-7	2147483647	-2147483648	t	3
+R	186	3	2147483647	1	2147483646	42	t	-2147483648
+R	187	\N	46341	\N	1	ab	f	\N
+R	188	1	7	0	\N	_	f	3
+R	189	\N	2	42	-2147483648	no	t	3
+R	190	\N	0	42	-2147483648	a long text, longer than any that a cell would hold beside its length: 0123456789	f	\N
+R	191	1	7	1	3	\\	f	\N
+R	192	-1	2147483647	-7	2	-0b11	f	\N
+R	193	\N	7	 3 	2147483646	TRUE	f	2147483647
+R	194	0	46341	\N	2	\N	t	2147483647
+R	195	\N	1	0	2	NULL	f	2147483646
+R	196	7	-2147483648	0	\N	\N	f	3
+R	197	3	2	-7	2147483647	2147483648	t	\N
+R	198	7	-1	42	2147483647	2147483648	\N	\N
+R	199	7	1	-7	\N	 a	t	7
+R	200	3	2	\N	10	t	f	7
+R	201	\N	46341	 3 	3	null	t	10
+R	202	-1	\N	1	\N	tr	f	0
+R	203	3	3	0	0	o	f	3
+R	204	-1	2147483646	1	\N	0x1F	f	-1
+R	205	7	-1	\N	\N	no	t	10
+R	206	2	2147483646	\N	46341	a\nb	f	10
+R	207	-1	-1	 3 	7	 3 	t	\N
+R	208	1	0	42	46341	n	f	7
+R	209	2	10	\N	-1	0x	t	-1
+R	210	7	1	 3 	-2147483648	 1	f	\N
+R	211	-1	0	-7	46341	3	t	-2147483648
+R	212	-1	2147483646	-7	3	t	f	7
+R	213	0	\N	1	3	\\	\N	0
+R	214	\N	46341	0	46341	TRUE	t	\N
+R	215	3	7	 3 	-2147483648	1e3	t	\N
+R	216	-1	-2147483647	 3 	1	0x	f	2147483646
+R	217	-1	2	1	-2147483647	-7	f	2147483647
+R	218	7	46341	42	\N	_1	f	\N
+R	219	1	-1	1	0	no	t	10
+R	220	-1	7	 3 	10	\N	t	7
+R	221	2	-2147483648	\N	\N	-2147483648	t	10
+R	222	1	\N	\N	7	of	t	7
+R	223	7	\N	1	-1	3\n	t	46341
+R	224	0	0	1	\N	ß	t	\N
+R	225	7	2	0	10	😀	\N	-2147483647
+R	226	1	1	42	-2147483648	\\N	\N	10
+R	227	2	2147483646	 3 	-2147483647	 1	t	2147483646
+R	228	2	-2147483647	1	2147483646	o	f	3
+R	229	7	-1	1	10	0x	f	-2147483648
+R	230	0	\N	0	-2147483647	é	\N	1
+R	231	3	7	0	2	-0b11	t	1
+R	232	2	2	 3 	\N	on	f	0
+R	233	0	2147483646	42	\N	a\tb	f	10
+R	234	0	10	1	-1	NULL	t	\N
+R	235	3	46341	 3 	-2147483648	\N	t	46341
+R	236	0	2147483646	42	0	tr	t	0
+R	237	\N	\N	42	2147483646	ß	t	\N
+R	238	1	7	 3 	2147483646	 a	f	\N
+R	239	1	-2147483647	1	\N	 3 	t	46341
+R	240	-1	46341	-7	7	"	f	46341
+R	241	1	\N	\N	2147483646	\N	\N	7
+R	242	-1	10	-7	\N	é	f	10
+R	243	7	2147483647	1	7	ß	\N	1
+R	244	2	2147483646	 3 	10	of	t	\N
+R	245	2	2	42	0	+5	t	2147483646
+R	246	-1	-1	 3 	2147483647	ye	t	-2147483648
+R	247	7	2147483646	-7	\N	é	f	46341
+R	248	3	-2147483647	-7	0	1_000	t	46341
+R	249	-1	46341	1	\N	 3 	f	-1
+R	250	-1	-2147483648	 3 	0	tr	f	2
+R	251	-1	\N	-7	1	"	f	2147483647
+R	252	1	-2147483647	-7	10	\N	t	-2147483648
+R	253	2	2	 3 	0	\N	f	\N
+R	254	2	0	1	0	+5	t	46341
+R	255	3	-2147483647	 3 	1	1_000	f	\N
+R	256	-1	-1	0	2147483647	ye	\N	\N
+R	257	7	10	1	3	\N	f	10
+R	258	3	46341	1	3	\N	f	\N
+R	259	3	2	 3 	2147483646	-2147483648	t	\N
+R	260	2	10	 3 	2147483646	NULL	t	\N
+R	261	\N	3	42	46341	ab	\N	-2147483647
+R	262	1	10	1	2147483647	b	f	0
+R	263	1	7	42	7	\N	\N	3
+R	264	0	3	\N	10	0o17	f	2147483646
+R	265	2	10	0	-2147483648	%	f	0
+R	266	7	2147483646	1	46341	t	f	\N
+R	267	\N	2	42	2147483646	on	f	\N
+R	268	2	2147483646	 3 	3	+5	f	2147483646
+R	269	7	2147483647	\N	-1	 a	f	2147483646
+R	270	0	46341	42	-1	tr	f	46341
+R	271	0	-2147483647	 3 	\N	"	t	-1
+R	272	1	0	1	2147483646	tr	t	1
+R	273	1	10	-7	0	 3 	\N	46341
+R	274	2	2147483647	-7	46341	- 5	t	-2147483648
+R	275	0	-2147483648	42	0	 1	f	3
+R	276	7	46341	1	3	n	f	7
+R	277	1	2147483647	 3 	0	\N	f	\N
+R	278	\N	2147483646	\N	-2147483648	A	f	-1
+R	279	2	10	-7	2	_1	f	-2147483647
+R	280	0	0	42	3	b	\N	10
+R	281	7	10	-7	2	1_000	f	46341
+R	282	1	0	42	-2147483647	é	t	-2147483647
+R	283	\N	1	0	-2147483648	TRUE	f	2
+R	284	1	10	1	-2147483647	2147483647	t	2
+R	285	3	\N	0	2147483647	\N	\N	2
+R	286	3	0	 3 	3	null	\N	2
+R	287	0	\N	\N	-1	\N	t	0
+R	288	3	1	0	-1	b	t	-1
+R	289	-1	10	\N	1	a\nb	t	2147483647
+R	290	0	7	42	-2147483648	﻿1	t	7
+R	291	3	-1	1	2	o	t	2
+R	292	7	-2147483648	1	\N	\N	t	1
+R	293	3	\N	42	2	42	\N	10
+R	294	\N	46341	 3 	1	ß	\N	2147483647
+R	295	-1	\N	 3 	-1	😀	t	\N
+R	296	0	0	1	46341	\N	\N	2147483647
+R	297	7	-1	 3 	0		t	7
+R	298	3	0	\N	3	ab	\N	3
+R	299	1	7	 3 	46341	a\tb	f	3
+R	300	7	-2147483647	 3 	2147483646	1__0	f	0
+R	301	0	\N	 3 	2	1e3	f	1
+R	302	7	\N	0	1	\N	t	-2147483648
+R	303	0	-2147483647	0	10	0x1F	t	7
+R	304	2	3	\N	2147483646	3	f	3
+R	305	3	46341	-7	1	2147483647	t	-2147483648
+R	306	0	-1	\N	-2147483647	İ	f	-2147483648
+R	307	-1	2147483646	-7	0	2147483648	f	10
+R	308	1	10	0	-2147483647	tr	f	\N
+R	309	3	-1	1	\N	t	f	2
+R	310	-1	-2147483648	0	7	-7	t	2147483646
+R	311	7	-1	0	-2147483647	-0b11	f	3
+R	312	1	-2147483647	 3 	2	\N	t	-1
+R	313	3	7	-7	2147483647	+5	f	1
+R	314	\N	-1	42	-2147483647	A	f	10
+R	315	0	3	1	10	no	f	3
+R	316	1	2	-7	10	a\nb	f	0
+R	317	1	2147483647	 3 	7	ß	t	\N
+R	318	0	-2147483648	-7	\N	42	\N	7
+R	319	0	-2147483648	42	-2147483648	\N	f	10
+R	320	7	\N	0	0	İ	t	-2147483648
+R	321	0	0	 3 	2147483647	0x1F	t	2147483647
+R	322	2	2147483646	-7	10	t	f	-2147483648
+R	323	3	-2147483648	42	7	a 	f	2147483646
+R	324	-1	-2147483647	42	0	\N	t	2
+R	325	0	10	-7	0	a 	t	-2147483647
+R	326	\N	2147483646	 3 	46341	on	t	46341
+R	327	\N	7	42	7	n	t	\N
+R	328	2	7	0	2147483647	a long text, longer than any that a cell would hold beside its length: 0123456789	t	10
+R	329	0	3	 3 	\N	of	t	2147483646
+R	330	2	-2147483647	42	\N	n	t	0
+R	331	0	2147483646	\N	-2147483648	 a	f	2147483647
+R	332	3	46341	\N	2	 a	f	1
+R	333	-1	1	1	2	-2147483649	f	10
+R	334	7	\N	1	\N		t	0
+R	335	2	-2147483648	42	1	of	t	2
+R	336	2	\N	1	10	 3 	f	7
+R	337	0	10	1	1	tr	f	-1
+R	338	3	\N	-7	\N	İ	f	2147483646
+R	339	3	2147483646	0	-1	1e3	\N	\N
+R	340	-1	-2147483648	\N	\N	 a	\N	-2147483647
+R	341	7	0	42	-2147483647	of	f	2147483647
+R	342	3	\N	-7	2147483646	 1	f	3
+R	343	\N	2	0	-2147483647	on	t	1
+R	344	2	0	 3 	-2147483648	a\nb	t	-2147483648
+R	345	2	2147483647	 3 	\N	\N	f	-2147483648
+R	346	7	1	0	2147483646	42	f	0
+R	347	\N	-2147483648	 3 	-2147483647	A	t	0
+R	348	0	-1	1	\N	%	t	-2147483647
+R	349	0	1	-7	-1	+5	f	\N
+R	350	-1	10	 3 	-2147483647	A	f	46341
+R	351	-1	46341	 3 	2	\N	t	2
+R	352	7	2	 3 	2147483647	of	t	\N
+R	353	1	-2147483647	0	2147483646	﻿1	t	-2147483647
+R	354	3	46341	42	1	-2147483649	f	10
+R	355	2	0	1	2147483646	null	f	0
+R	356	0	\N	-7	-2147483648	1	f	2
+R	357	0	1	-7	-2147483648	ab	\N	2
+R	358	-1	0	1	10	a\nb	f	-2147483648
+R	359	-1	\N	42	2147483647	\N	t	2
+R	360	0	10	0	\N	ye	f	0
+R	361	2	10	-7	46341	 a	t	\N
+R	362	3	-2147483647	1	7	a\tb	f	1
+R	363	0	3	42	2	-2147483649	f	-2147483647
+R	364	0	10	 3 	0	a 	\N	46341
+R	365	1	-2147483647	\N	\N	\N	\N	3
+R	366	0	-2147483647	-7	46341	3\n	f	1
+R	367	7	0	1	7	-0b11	f	-2147483647
+R	368	1	46341	\N	2147483646	n	f	-2147483647
+R	369	3	0	 3 	-1	😀	f	2147483647
+R	370	1	46341	0	2147483646	no	\N	\N
+R	371	1	2147483647	-7	3	ß	f	-1
+R	372	\N	10	-7	2	\N	t	7
+R	373	\N	\N	 3 	0	a 	t	10
+R	374	1	2147483646	 3 	2	\\	f	-2147483647
+R	375	3	3	 3 	10	t	t	2147483646
+R	376	3	-2147483648	\N	10	﻿1	t	10
+R	377	1	-2147483648	42	\N	_	t	7
+R	378	7	-1	1	0	\N	t	1
+R	379	\N	\N	42	2147483646	2147483647	t	3
+R	380	-1	2147483646	-7	\N	 a	f	-1
+R	381	3	2147483647	-7	1	'	\N	2
+R	382	0	46341	-7	\N	ab	f	2
+R	383	2	-2147483648	1	3	A	t	0
+R	384	2	3	1	3	3	t	0
+R	385	0	2147483647	42	-1	3\n	t	\N
+R	386	0	-2147483648	-7	10	é	t	\N
+R	387	2	2147483646	\N	46341	%	t	1
+R	388	\N	\N	-7	2	1__0	t	2147483646
+R	389	0	2147483646	42	46341	null	f	7
+R	390	3	2147483646	42	2	o	t	0
+R	391	7	0	1	2	b	f	2147483647
+R	392	0	46341	1	-2147483647	"	t	2
+R	393	7	3	42	2147483647	0o17	t	-1
+R	394	-1	-2147483647	1	-2147483647	a long text, longer than any that a cell would hold beside its length: 0123456789	t	-1
+R	395	2	46341	\N	-2147483647	1e3	t	\N
+R	396	3	\N	\N	\N	'	t	-2147483648
+R	397	\N	-1	42	-2147483648	-0b11	f	2
+R	398	0	0	1	1	-2147483649	f	2
+R	399	\N	1	42	46341	é	f	-2147483647
+R	400	1	1	\N	-1	a\tb	t	7
+R	401	-1	\N	 3 	-2147483648	'	t	-1
+R	402	0	2147483646	-7	10	a long text, longer than any that a cell would hold beside its length: 0123456789	\N	10
+R	403	3	1	42	-2147483648	1.0	\N	-2147483647
+R	404	-1	-2147483647	\N	\N	a\nb	t	2147483647
+R	405	-1	-1	1	\N	a\tb	t	46341
+R	406	-1	3	 3 	3	"	t	2147483646
+R	407	7	10	 3 	\N	1_000	f	1
+R	408	7	2147483647	0	0	o	f	10
+R	409	1	46341	-7	\N	İ	\N	2147483646
+R	410	2	-1	42	-2147483647	on	f	\N
+R	411	2	\N	42	10	NULL	\N	-2147483648
+R	412	2	0	42	3	a\nb	\N	2
+R	413	7	7	\N	2	\N	f	1
+R	414	3	\N	-7	1	A	f	\N
+R	415	1	2147483647	42	-2147483647	on	t	1
+R	416	3	3	1	-1	0	f	-2147483647
+R	417	1	10	 3 	7	-7	f	7
+R	418	-1	0	0	2147483647	0x	f	-2147483647
+R	419	1	7	0	10	a\tb	f	\N
+R	420	-1	3	\N	2147483647	42	t	2
+R	421	1	-1	1	-2147483647	\N	t	-1
+R	422	7	2147483647	42	2	A	f	-2147483647
+R	423	1	-1	-7	10		t	\N
+R	424	\N	\N	0	\N	 3 	t	2147483646
+R	425	3	2	42	1	t	f	2
+R	426	-1	1	 3 	-1	-7	f	46341
+R	427	2	\N	-7	2	😀	t	10
+R	428	0	3	1	-2147483647	a\tb	t	\N
+R	429	-1	-1	42	2147483646	b	f	10
+R	430	-1	46341	1	2147483646	+5	t	10
+R	431	2	3	-7	-2147483648	t	f	2147483647
+R	432	3	46341	0	7	tr	f	-2147483648
+R	433	1	-2147483648	 3 	2147483646	\N	f	\N
+R	434	1	46341	1	7	NULL	t	2
+R	435	0	10	1	3	of	t	10
+R	436	3	10	 3 	1	 3 	t	\N
+R	437	0	-2147483648	42	10	a long text, longer than any that a cell would hold beside its length: 0123456789	t	1
+R	438	2	2	 3 	3	0o17	f	\N
+R	439	2	-2147483647	\N	3	1__0	t	3
+R	440	3	\N	0	7	-2147483649	t	1
+R	441	1	\N	 3 	\N	n	f	7
+R	442	0	7	42	46341	no	f	1
+R	443	7	10	 3 	7	a long text, longer than any that a cell would hold beside its length: 0123456789	f	\N
+R	444	3	1	 3 	10	\N	f	\N
+R	445	\N	-2147483648	\N	\N	﻿1	f	2
+R	446	-1	2	0	-2147483647	 1	t	2147483646
+R	447	\N	2147483646	42	2147483647	t	\N	1
+R	448	0	46341	\N	7	1_000	f	\N
+R	449	0	\N	1	\N	é	t	-1
+R	450	-1	2147483646	-7	2	a\nb	f	10
+R	451	2	2	1	\N	 3 	t	46341
+R	452	-1	3	\N	3	-2147483648	t	2
+R	453	3	-2147483647	1	-1	😀	f	\N
+R	454	1	0	 3 	10	of	f	\N
+R	455	0	2	42	2147483646	_	t	46341
+R	456	0	1	 3 	46341	1_000	\N	46341
+R	457	7	46341	\N	-2147483647	A	f	3
+R	458	2	-1	42	46341	٣	t	2147483647
+R	459	3	-1	0	46341	n	f	0
+R	460	-1	2147483647	0	7	'	t	46341
+R	461	-1	10	 3 	7	A	f	-2147483647
+R	462	2	3	1	10	 3 	t	3
+R	463	2	46341	42	-2147483647	1__0	t	2147483646
+R	464	3	2147483646	1	46341	1.0	f	-1
+R	465	7	2	42	\N	o	t	3
+R	466	3	-1	1	-1		f	7
+R	467	3	0	1	1	TRUE	\N	46341
+R	468	1	2147483646	 3 	3	\N	t	2147483646
+R	469	3	46341	-7	7	1	t	1
+R	470	1	\N	42	0	é	t	2
+R	471	3	-2147483648	42	3	+5	f	3
+R	472	2	10	0	46341	a 	t	1
+R	473	3	1	 3 	10	 3 	f	46341
+R	474	\N	\N	0	2	3	t	3
+R	475	3	\N	 3 	3	ß	f	-2147483647
+R	476	3	\N	0	-2147483648	é	t	10
+R	477	0	\N	42	-2147483647	\\N	t	-2147483647
+R	478	1	2147483646	0	7	a 	t	2147483646
+R	479	7	\N	1	2147483646	42	t	\N
+R	480	1	46341	42	10	b	f	2147483646
+R	481	7	3	1	-2147483647	t	t	\N
+R	482	2	\N	\N	1	'	f	0
+R	483	0	7	42	\N	0x	\N	2147483647
+R	484	2	2147483647	0	2147483647	1e3	t	2
+R	485	\N	0	1	\N		t	0
+R	486	-1	46341	42	10	é	f	3
+R	487	1	-2147483648	\N	2147483646	😀	\N	7
+R	488	7	1	-7	\N	_1	t	2147483646
+R	489	\N	7	1	10	\N	t	\N
+R	490	\N	1	 3 	-2147483648	-2147483648	f	-2147483647
+R	491	2	10	0	-1	a	f	1
+R	492	1	0	\N	7	a long text, longer than any that a cell would hold beside its length: 0123456789	t	-2147483647
+R	493	7	1	0	2147483646	 a	t	46341
+R	494	1	2	0	46341	NULL	f	2
+R	495	2	\N	-7	2147483647	-7	f	2147483647
+R	496	2	2147483646	 3 	-2147483648	NULL	t	-2147483647
+R	497	3	-2147483647	1	\N	no	f	-1
+R	498	3	-2147483647	42	-2147483647	2147483647	t	\N
+R	499	\N	3	1	\N	\N	f	0
+R	500	-1	46341	42	0	0x	f	7
+R	501	1	-1	-7	0	"	f	10
+R	502	7	3	1	-2147483647	\N	f	-1
+R	503	2	-2147483647	-7	\N	İ	t	\N
+R	504	\N	-1	-7	2147483646	1	f	-1
+R	505	2	\N	 3 	-1	t	t	\N
+R	506	0	-2147483648	42	\N	3	f	3
+R	507	-1	2	 3 	2147483646	a\tb	t	1
+R	508	-1	2	\N	-1	2147483647	t	-1
+R	509	7	2147483647	42	\N	a\nb	f	7
+R	510	7	46341	 3 	7	\N	t	-2147483647
+R	511	3	7	 3 	10	-2147483648	t	2147483647
+R	512	-1	2	1	\N	 1	t	3
+R	513	3	-2147483648	 3 	\N	of	t	-2147483648
+R	514	7	10	 3 	-1	1	f	2147483646
+R	515	\N	1	 3 	-2147483647	2147483647	f	2147483646
+R	516	0	1	0	\N	0x1F	f	\N
+R	517	1	1	-7	10	ß	f	-2147483648
+R	518	2	2	42	7	 1	f	\N
+R	519	1	-2147483648	-7	46341	ye	t	2
+R	520	3	-1	42	0	t	t	\N
+R	521	3	-1	-7	2147483646	\N	t	2147483647
+R	522	3	\N	42	0	n	f	2
+R	523	7	10	42	-1	1e3	f	2
+R	524	0	\N	\N	10	😀	\N	2
+R	525	0	2	42	3	2147483647	f	2147483647
+R	526	\N	10	-7	2147483647	1__0	t	0
+R	527	-1	0	 3 	0	\N	t	3
+R	528	0	\N	\N	0	ab	f	0
+R	529	7	3	 3 	2147483646	 a	f	2
+R	530	1	2	 3 	2	0	t	-2147483647
+R	531	0	-2147483648	-7	-2147483648	 1	t	\N
+R	532	\N	3	 3 	46341	\N	\N	-2147483647
+R	533	1	0	1	-2147483647	 1	t	2147483647
+R	534	3	2147483646	42	0	\N	t	3
+R	535	7	-2147483647	1	-2147483647	_	f	2
+R	536	2	-1	 3 	2	-7	f	46341
+R	537	-1	46341	0	-2147483647	2147483647	t	\N
+R	538	0	2147483647	42	7	2147483647	f	1
+R	539	7	3	 3 	\N	3\n	f	1
+R	540	\N	0	42	2147483646	- 5	\N	1
+R	541	0	10	42	1	3\n	f	46341
+R	542	2	\N	-7	2	\N	f	\N
+R	543	1	-1	 3 	2	0x1F	t	\N
+R	544	7	46341	\N	2	\\	f	2147483646
+R	545	-1	10	 3 	-2147483647	o	f	7
+R	546	\N	46341	1	2	no	f	1
+R	547	-1	2	\N	-2147483648	-7	t	\N
+R	548	0	0	\N	0	t	f	2147483646
+R	549	0	2147483647	-7	\N	é	t	-2147483648
+R	550	3	7	1	1	t	f	-2147483648
+R	551	2	-2147483647	-7	2147483647	0	t	-1
+R	552	-1	7	\N	-2147483648	_	t	\N
+R	553	0	3	42	\N	﻿1	t	2147483647
+R	554	7	3	1	-2147483647	é	t	7
+R	555	0	-2147483648	 3 	2147483647	of	t	2
+R	556	-1	2147483646	 3 	-2147483647	0x	t	3
+R	557	2	7	\N	2147483646	é	t	0
+R	558	2	2147483647	0	1	3	t	2
+R	559	\N	7	1	-1	_	\N	\N
+R	560	3	46341	 3 	\N	é	t	10
+R	561	-1	10	0	10	٣	f	1
+R	562	0	2147483646	 3 	2147483646	3\n	f	2
+R	563	1	7	-7	10	1__0	t	\N
+R	564	-1	7	-7	3	_	\N	-1
+R	565	7	-1	 3 	2147483646	n	f	3
+R	566	7	-2147483648	1	10	\N	f	2147483647
+R	567	\N	0	42	10	_1	t	46341
+R	568	\N	3	1	-2147483647	\N	f	-2147483647
+R	569	2	10	1	1	42	t	10
+R	570	1	3	42	46341	0	f	0
+R	571	3	1	-7	2147483647	a\nb	f	0
+R	572	2	0	42	\N	of	t	-2147483647
+R	573	1	10	0	2147483646	a 	t	2147483646
+R	574	\N	0	 3 	2147483646	\N	f	1
+R	575	7	7	42	3	3\n	t	-2147483648
+R	576	0	1	42	-2147483647	\N	t	\N
+R	577	2	3	-7	-2147483647	a 	t	-1
+R	578	\N	-2147483648	\N	-2147483648	'	t	2
+R	579	7	-1	-7	2		f	2
+R	580	\N	2147483647	-7	-1	\N	f	0
+R	581	-1	3	\N	10	a\tb	t	2147483647
+R	582	-1	1	 3 	3	😀	f	1
+R	583	7	-2147483647	1	2147483647	%	t	-1
+R	584	0	2147483646	\N	2147483646	TRUE	\N	0
+R	585	0	-1	1	2	-7	t	-1
+R	586	3	3	-7	0	0x	t	2
+R	587	1	3	 3 	0	'	t	-2147483648
+R	588	0	-2147483648	\N	-1	é	f	2147483647
+R	589	0	-2147483648	0	10	 1	t	\N
+R	590	0	1	\N	1	b	\N	-1
+R	591	3	3	 3 	-1	1	\N	46341
+R	592	-1	-2147483647	 3 	0	_1	f	-2147483647
+R	593	7	7	1	7	on	t	46341
+R	594	2	2147483646	-7	-2147483647	of	f	-2147483648
+R	595	3	2	0	0	_	\N	-2147483647
+R	596	7	2	1	10	a\tb	t	7
+R	597	3	46341	42	46341	'	t	\N
+R	598	0	\N	1	0	-2147483649	f	0
+R	599	1	-2147483648	0	7	\N	f	3
+R	600	-1	0	 3 	2147483647	1e3	f	0
+R	601	3	-1	0	-1	0x1F	\N	0
+R	602	-1	10	0	10	0x	f	46341
+R	603	-1	2147483647	 3 	\N	0	t	2147483646
+R	604	0	2147483647	1	1	a long text, longer than any that a cell would hold beside its length: 0123456789	t	2147483646
+R	605	1	2147483646	-7	46341	\N	f	46341
+R	606	1	-2147483648	\N	-2147483648	t	f	1
+R	607	-1	-2147483648	 3 	-1	+5	t	2147483647
+R	608	2	2	-7	-2147483648	null	\N	2
+R	609	1	2147483646	 3 	10	3	\N	2147483646
+R	610	0	-2147483647	0	7	0o17	f	3
+R	611	3	-1	-7	2147483646	\N	t	7
+R	612	3	-2147483648	\N	0	- 5	\N	3
+R	613	-1	1	-7	\N	%	f	2147483646
+R	614	1	-2147483648	 3 	0	ab	f	-1
+R	615	0	7	1	10	\\	f	3
+R	616	3	\N	\N	-1	ye	t	-1
+R	617	2	-1	42	2147483646	of	\N	\N
+R	618	2	3	0	-2147483647	\N	t	2147483647
+R	619	0	10	-7	46341	-7	\N	2
+R	620	-1	0	42	-2147483647	\\N	t	2147483646
+R	621	3	2	0	10	on	f	\N
+R	622	7	46341	1	\N	\\N	t	10
+R	623	7	2147483646	0	2147483647	ß	\N	1
+R	624	\N	-1	42	2147483646	_1	t	3
+R	625	\N	0	1	10	0x	f	-1
+R	626	1	0	 3 	46341	3\n	t	\N
+R	627	3	7	42	46341	of	t	10
+R	628	7	2	 3 	-2147483647	+5	\N	0
+R	629	0	46341	 3 	46341	-0b11	\N	-2147483647
+R	630	\N	\N	 3 	\N	-0b11	f	\N
+R	631	0	46341	-7	46341	\\N	t	2
+R	632	0	0	1	-2147483648	 a	f	2
+R	633	\N	3	 3 	3	0x1F	t	\N
+R	634	7	-2147483647	\N	2147483646	_1	f	2
+R	635	1	10	0	\N	1__0	t	0
+R	636	1	-2147483648	\N	\N	- 5	t	2147483646
+R	637	2	2147483646	42	\N	of	f	1
+R	638	3	1	\N	-2147483648	1__0	f	46341
+R	639	0	\N	1	2147483647	a long text, longer than any that a cell would hold beside its length: 0123456789	f	10
+R	640	-1	1	 3 	1	a 	t	46341
+R	641	1	2147483646	1	2147483646	0o17	t	2
+R	642	1	2147483647	 3 	2147483647	0x	t	-2147483647
+R	643	\N	\N	42	2147483646	0	t	-1
+R	644	3	2147483647	-7	2147483647	a\tb	t	-2147483647
+R	645	\N	-2147483648	-7	\N	+5	t	2
+R	646	1	2147483646	42	-1	3	t	2147483646
+R	647	3	46341	\N	-2147483648	3	t	2
+R	648	3	7	1	-1	TRUE	\N	0
+R	649	1	\N	1	-2147483647	a long text, longer than any that a cell would hold beside its length: 0123456789	t	-2147483647
+R	650	0	\N	 3 	0		f	3
+R	651	-1	46341	\N	\N	+5	t	-1
+R	652	1	2147483646	0	2	\N	t	46341
+R	653	7	1	-7	3	-7	f	\N
+R	654	1	0	 3 	0	ab	t	2
+R	655	\N	2147483646	0	3	\N	f	2147483646
+R	656	0	46341	1	1	no	f	2
+R	657	0	0	 3 	3	\N	f	0
+R	658	3	\N	 3 	2	 1	t	3
+R	659	0	10	\N	1	A	t	2147483646
+R	660	3	10	0	-2147483647	 1	t	7
+R	661	0	2147483647	0	1	\\N	t	0
+R	662	\N	2147483646	42	-1	'	f	0
+R	663	0	10	 3 	1	a\tb	f	-2147483648
+R	664	7	7	 3 	10	null	f	0
+R	665	1	2	42	1	\N	f	1
+R	666	3	-1	 3 	2147483647	\N	t	2147483646
+R	667	1	\N	42	\N	0x1F	t	-2147483647
+R	668	-1	0	 3 	-1	3	t	-2147483647
+R	669	7	7	 3 	2	ab	t	3
+R	670	1	-1	42	7	tr	f	46341
+R	671	7	3	\N	-2147483648	a	t	-2147483648
+R	672	0	3	1	1	null	t	1
+R	673	7	2	1	10	0o17	t	1
+R	674	1	1	1	7	0x1F	t	\N
+R	675	2	\N	\N	\N	-2147483648	f	\N
+R	676	3	\N	42	-2147483647	o	t	10
+R	677	\N	10	0	-2147483648	a	t	7
+R	678	1	46341	42	-2147483647	a long text, longer than any that a cell would hold beside its length: 0123456789	t	46341
+R	679	-1	2147483647	0	-1	-7	t	\N
+R	680	0	-1	 3 	0	é	f	\N
+R	681	7	46341	 3 	0	on	\N	46341
+R	682	-1	7	42	10	-0b11	t	-2147483647
+R	683	\N	-1	0	\N	0x	f	10
+R	684	3	1	0	\N	a 	f	46341
+R	685	7	-1	0	2147483647	o	\N	2147483646
+R	686	-1	2147483646	-7	10	_	f	2
+R	687	0	3	1	2147483647	2147483647	f	-1
+R	688	2	-1	 3 	2	٣	f	\N
+R	689	\N	\N	1	-2147483647	ß	\N	2147483647
+R	690	2	1	 3 	-2147483648	\N	\N	2147483647
+R	691	3	2147483646	-7	2	0	\N	10
+R	692	\N	2147483646	42	46341	-7	f	2147483647
+R	693	2	2	-7	46341	0x	t	10
+R	694	2	1	0	46341	\N	f	46341
+R	695	-1	0	42	0	\N	f	3
+R	696	-1	46341	 3 	2147483646	0o17	\N	-1
+R	697	1	-2147483648	1	46341	n	\N	2
+R	698	3	0	\N	2	2147483648	f	\N
+R	699	0	10	1	2147483647	0x	f	10
+R	700	2	-2147483648	0	2	- 5	f	3
+R	701	7	0	 3 	3	ß	t	7
+R	702	0	-2147483647	42	\N	_	t	\N
+R	703	2	10	 3 	46341	\N	f	\N
+R	704	0	10	42	\N	ß	t	\N
+R	705	2	0	-7	2147483647	1	t	2
+R	706	0	46341	0	\N	ß	t	\N
+R	707	1	2147483647	0	10	-2147483648	t	-1
+R	708	-1	10	\N	\N	1__0	f	1
+R	709	\N	2147483647	42	\N	\\	t	\N
+R	710	2	46341	0	-2147483648	a\nb	f	2147483647
+R	711	1	2147483646	42	3	_	\N	2
+R	712	1	-2147483647	0	\N	a\tb	t	46341
+R	713	3	-1	1	-2147483647	😀	t	2
+R	714	7	-1	 3 	10	\N	\N	\N
+R	715	1	3	1	10	b	t	2147483647
+R	716	3	2147483646	\N	-1	_	t	10
+R	717	\N	\N	42	7	-2147483648	t	-1
+R	718	2	2147483647	0	3	\N	f	3
+R	719	\N	2147483647	0	3	٣	\N	\N
+R	720	-1	46341	0	2147483646	ab	f	\N
+R	721	7	2	42	2147483646	"	t	\N
+R	722	0	-2147483648	1	3	é	t	2147483647
+R	723	3	-1	1	10	a 	f	-2147483648
+R	724	7	3	-7	3	a long text, longer than any that a cell would hold beside its length: 0123456789	f	2
+R	725	3	-2147483647	1	10	1.0	t	2147483647
+R	726	2	1	42	0	2147483648	t	-2147483647
+R	727	-1	2147483647	 3 	-1	TRUE	f	-1
+R	728	0	0	1	2147483647	+5	f	\N
+R	729	1	46341	42	\N	 a	f	\N
+R	730	-1	\N	0	3	t	t	0
+R	731	1	2147483646	0	7	3	f	2
+R	732	3	-1	-7	2	NULL	\N	10
+R	733	-1	1	-7	-2147483647	'	f	3
+R	734	\N	2147483647	 3 	-1	\N	\N	0
+R	735	2	10	0	2	null	f	0
+R	736	3	2	\N	2147483646	+5	f	\N
+R	737	3	10	 3 	\N	b	f	3
+R	738	\N	7	42	1	2147483648	f	7
+R	739	1	-2147483647	\N	-2147483648	2147483648	f	10
+R	740	-1	2	-7	-2147483647	ye	t	1
+R	741	-1	46341	 3 	\N	-2147483648	f	10
+R	742	-1	2	1	2147483646	-7	f	2
+R	743	3	\N	-7	-2147483647	\N	t	2147483646
+R	744	7	0	42	7	a\nb	f	1
+R	745	\N	-2147483647	 3 	10	\N	f	2147483646
+R	746	0	7	1	2147483647	a 	f	\N
+R	747	7	1	 3 	2147483646	b	f	3
+R	748	0	2	1	-2147483647	\N	t	0
+R	749	1	2	1	-2147483648	t	t	\N
+R	750	0	3	1	-2147483647	on	t	7
+R	751	0	10	\N	-2147483647	a\nb	t	3
+R	752	7	2	-7	0	-2147483649	t	2147483646
+R	753	7	\N	1	10	o	\N	0
+R	754	1	10	42	46341	a	\N	2
+R	755	2	10	-7	0	 1	t	2147483646
+R	756	3	2147483647	42	7	-2147483648	t	\N
+R	757	3	\N	0	\N	n	f	46341
+R	758	7	10	 3 	3	İ	f	0
+R	759	2	46341	-7	-2147483648	TRUE	f	46341
+R	760	\N	\N	-7	3	2147483648	t	1
+R	761	\N	10	1	3	ye	f	10
+R	762	-1	10	42	\N	no	t	-1
+R	763	0	3	0	0	a\tb	f	3
+R	764	1	46341	0	-2147483648	1	\N	2147483646
+R	765	3	2	 3 	46341	ß	\N	7
+R	766	7	46341	42	2147483647	\N	f	1
+R	767	0	-2147483647	0	-2147483647	'	f	0
+R	768	3	3	 3 	1		f	1
+R	769	3	-1	0	10	no	f	\N
+R	770	2	2147483647	1	3	a	t	-2147483648
+R	771	1	2147483647	\N	-1	no	t	-2147483647
+R	772	0	46341	-7	2147483647	3	t	1
+R	773	3	2	-7	2147483647	tr	t	7
+R	774	3	0	-7	2	 a	f	10
+R	775	-1	46341	1	0	_	t	2
+R	776	3	-1	42	\N	TRUE	t	-1
+R	777	1	46341	\N	46341	-2147483648	t	3
+R	778	7	-2147483647	42	-1	1__0	f	-2147483648
+R	779	2	\N	-7	\N	n	f	7
+R	780	1	2147483647	0	-2147483647	1	t	-2147483647
+R	781	3	-2147483647	42	7	ye	\N	1
+R	782	2	0	42	3	n	f	2
+R	783	7	10	-7	3	n	f	3
+R	784	2	2147483646	-7	7	o	t	-1
+R	785	7	2147483646	 3 	-1	A	f	2
+R	786	1	2	1	-2147483647	%	t	2
+R	787	2	2147483646	0	2147483647	 a	t	10
+R	788	-1	46341	\N	46341	%	t	10
+R	789	-1	46341	0	10	o	f	-2147483647
+R	790	1	1	0	1	b	t	-2147483647
+R	791	\N	7	1	2147483646	\N	f	0
+R	792	7	-1	0	10	_1	f	-1
+R	793	-1	1	42	-2147483648	 3 	t	1
+R	794	\N	2147483647	 3 	7	TRUE	t	46341
+R	795	2	-2147483647	1	0	\N	t	2147483646
+R	796	3	3	42	2	٣	t	-2147483648
+R	797	1	\N	42	2	1	f	-2147483648
+R	798	2	2147483646	42	0	1_000	t	3
+R	799	3	2	-7	0	٣	f	2147483646
+R	800	0	2147483646	 3 	3	0o17	t	\N
+R	801	1	3	0	-1	- 5	f	46341
+R	802	7	2	1	\N	1e3	f	7
+R	803	2	-1	-7	-2147483648	-0b11	t	\N
+R	804	2	1	\N	10	ye	\N	-1
+R	805	3	2	0	7	no	t	2
+R	806	-1	46341	-7	2147483647	 3 	f	2
+R	807	7	10	 3 	\N	\\N	t	-2147483647
+R	808	\N	2147483646	0	46341	%	t	2147483646
+R	809	3	2147483647	0	2	\\	t	2147483646
+R	810	\N	2147483646	\N	0	of	t	-1
+R	811	1	10	\N	-2147483648	a\nb	t	-1
+R	812	1	1	-7	2147483647	é	f	-2147483648
+R	813	3	-2147483648	42	-1	\\N	t	2147483646
+R	814	\N	\N	\N	0	\N	f	0
+R	815	3	-1	 3 	7	NULL	f	2
+R	816	2	2147483646	1	3	\N	t	-2147483648
+R	817	1	2	1	2147483646	\N	f	1
+R	818	2	2	 3 	0	0o17	t	46341
+R	819	2	\N	-7	10	1__0	t	10
+R	820	\N	7	-7	10	 a	t	\N
+R	821	7	1	-7	3	NULL	t	2
+R	822	0	-1	\N	\N	a\tb	f	-2147483648
+R	823	1	0	0	2147483646	0x1F	t	-2147483648
+R	824	\N	-2147483648	-7	7	_	t	7
+R	825	1	46341	-7	0	tr	f	2147483646
+R	826	\N	2	 3 	\N	-2147483648	\N	2
+R	827	1	46341	1	2147483647	n	f	2
+R	828	2	1	\N	3	\N	t	\N
+R	829	7	-2147483647	 3 	-2147483647	2147483648	f	10
+R	830	-1	-1	-7	-2147483648	\\	f	-2147483648
+R	831	0	1	42	2	%	t	-2147483647
+R	832	-1	7	 3 	3	o	\N	\N
+R	833	0	3	 3 	-2147483648	no	f	46341
+R	834	\N	\N	42	2147483646	ab	t	3
+R	835	-1	-2147483648	42	1	a long text, longer than any that a cell would hold beside its length: 0123456789	t	46341
+R	836	1	2	-7	7	İ	t	-2147483647
+R	837	2	3	0	2	1_000	f	46341
+R	838	-1	1	0	2147483647	\\N	f	2147483646
+R	839	-1	7	 3 	1	\\N	t	\N
+R	840	7	-2147483647	-7	2147483646	٣	t	2147483646
+R	841	7	7	-7	-2147483648	TRUE	\N	7
+R	842	7	-1	0	2147483646	-2147483648	\N	\N
+R	843	-1	\N	0	-1	no	t	\N
+R	844	7	-2147483647	42	7	0x1F	\N	2147483646
+R	845	1	7	 3 	2147483646	\N	\N	2147483646
+R	846	7	\N	0	0	ß	t	46341
+R	847	2	2147483647	-7	0	1__0	f	1
+R	848	3	2	1	0	"	f	0
+R	849	0	46341	1	\N	1.0	f	7
+R	850	2	-2147483648	1	2147483646	42	t	-1
+R	851	\N	-2147483648	-7	2147483646	2147483647	\N	7
+R	852	0	-1	\N	2147483646	é	t	2147483646
+R	853	3	0	-7	-2147483647	_	f	2
+R	854	-1	-2147483648	1	2147483647	\N	f	46341
+R	855	7	3	 3 	1	\N	t	-2147483647
+R	856	\N	\N	 3 	-2147483648	\N	t	3
+R	857	0	0	0	3	3	\N	1
+R	858	0	-2147483648	 3 	2	0x1F	t	-1
+R	859	2	3	42	2	-2147483648	t	\N
+R	860	1	3	 3 	1	\N	t	2
+R	861	7	\N	-7	3	2147483647	f	-2147483647
+R	862	-1	1	 3 	\N	_1	f	-1
+R	863	3	7	42	2147483646	no	f	2
+R	864	-1	7	-7	7	é	t	2
+R	865	3	2147483646	1	7	\N	t	2147483646
+R	866	7	46341	 3 	2147483647	a\tb	t	3
+R	867	7	\N	\N	46341	no	f	-2147483648
+R	868	2	46341	\N	2147483647	-2147483649	f	0
+R	869	3	3	 3 	0	3	t	-2147483647
+R	870	7	2	 3 	2147483646	a\nb	t	7
+R	871	-1	46341	42	2147483647	o	t	-1
+R	872	7	10	 3 	-2147483647	3\n	f	10
+R	873	7	-2147483647	42	2	+5	t	\N
+R	874	\N	\N	-7	2147483647	﻿1	t	2
+R	875	1	-2147483648	42	-1	a 	t	10
+R	876	2	-1	 3 	\N	1__0	t	2
+R	877	0	7	\N	1	on	f	7
+R	878	-1	2147483647	1	2147483646	b	f	2
+R	879	7	-2147483647	1	2147483646	3	t	46341
+R	880	0	2147483647	0	2147483647	3\n	f	1
+R	881	1	0	-7	\N	ye	f	2147483647
+R	882	2	2147483646	 3 	0	﻿1	t	2
+R	883	2	2147483646	1	1	a long text, longer than any that a cell would hold beside its length: 0123456789	t	-2147483648
+R	884	7	2	 3 	2147483647	1e3	f	-2147483648
+R	885	3	2	\N	-2147483648	a long text, longer than any that a cell would hold beside its length: 0123456789	f	0
+R	886	2	-2147483648	0	2147483647	a long text, longer than any that a cell would hold beside its length: 0123456789	f	3
+R	887	7	0	1	7	1e3	\N	-2147483648
+R	888	-1	10	0	7	%	t	7
+R	889	1	46341	-7	7	é	t	2147483646
+R	890	7	46341	42	2	\N	t	-2147483647
+R	891	3	1	0	1	3\n	f	0
+R	892	3	-2147483647	42	1	a\tb	\N	10
+R	893	7	0	0	2147483647	a\tb	t	10
+R	894	\N	46341	1	2147483646	\N	f	2
+R	895	\N	2147483646	0	2147483646	b	f	46341
+R	896	3	1	-7	\N	ß	f	0
+R	897	3	1	42	-2147483647	1__0	f	3
+R	898	1	2147483646	0	2147483647	a\nb	f	2
+R	899	0	2147483647	-7	\N	a 	f	-2147483648
+R	900	1	\N	42	1	a\tb	\N	2
+R	901	0	10	0	2147483646	é	f	1
+R	902	\N	10	1	2147483646	%	t	7
+R	903	2	3	42	-2147483647	0x	t	1
+R	904	7	-2147483648	1	46341	3	t	10
+R	905	-1	0	 3 	-2147483647	1	t	0
+R	906	0	7	-7	10	ab	t	2147483646
+R	907	-1	2147483646	-7	10	t	t	46341
+R	908	3	-2147483648	0	-1	a\nb	t	-2147483647
+R	909	-1	\N	\N	3	a	t	7
+R	910	7	46341	1	2	ß	t	\N
+R	911	-1	1	-7	2147483647	n	t	2147483647
+R	912	-1	\N	1	7	😀	t	-1
+R	913	0	2	 3 	-1	ye	t	\N
+R	914	0	3	 3 	0	0o17	t	\N
+R	915	1	2147483647	-7	2	٣	f	7
+R	916	0	1	-7	\N	- 5	t	3
+R	917	0	10	0	2	 1	f	0
+R	918	\N	10	\N	-2147483647	\\	f	46341
+R	919	0	3	1	46341	-0b11	t	0
+R	920	-1	2147483646	1	1	tr	f	2
+R	921	-1	0	1	\N	 3 	t	-2147483648
+R	922	3	2147483647	1	0	😀	f	\N
+R	923	2	0	0	-2147483647	ye	t	3
+R	924	2	\N	42	1	A	t	1
+R	925	2	3	\N	\N	A	f	2
+R	926	-1	\N	-7	0	on	f	0
+R	927	7	\N	42	2147483646	n	\N	2147483647
+R	928	-1	2147483646	0	1	é	t	-1
+R	929	-1	-1	1	2147483646	3	t	3
+R	930	3	2147483647	\N	1	0o17	\N	46341
+R	931	1	2147483647	 3 	-1	a\nb	\N	-1
+R	932	3	7	0	10	\N	t	3
+R	933	-1	\N	1	2147483647	b	t	1
+R	934	7	\N	\N	46341	A	\N	-2147483648
+R	935	\N	2147483646	\N	2147483647	-7	\N	-2147483648
+R	936	2	7	0	-2147483647	3	f	-2147483647
+R	937	3	2147483647	42	2147483646	3\n	t	46341
+R	938	2	-1	1	-2147483648	-0b11	\N	2147483646
+R	939	7	7	\N	10	é	f	\N
+R	940	1	\N	0	2	a\tb	f	10
+R	941	2	\N	-7	3	\\N	\N	0
+R	942	-1	-1	 3 	10	b	t	0
+R	943	7	2147483647	0	46341	\N	f	1
+R	944	2	2147483647	 3 	\N	\N	t	0
+R	945	2	1	0	2147483647	A	f	2
+R	946	2	3	0	1	no	f	-1
+R	947	-1	\N	1	46341	n	f	-2147483648
+R	948	1	3	 3 	2147483646	1_000	f	3
+R	949	0	-2147483647	1	2	\\	t	-1
+R	950	2	0	42	3	0o17	t	10
+R	951	\N	46341	1	1	 3 	t	7
+R	952	\N	2147483646	 3 	-1	\N	f	2
+R	953	1	-2147483648	 3 	46341	%	f	2147483646
+R	954	-1	\N	 3 	-1	\N	\N	3
+R	955	\N	1	 3 	-2147483647	1	f	3
+R	956	-1	-2147483647	-7	46341	tr	t	0
+R	957	3	2	1	3	3\n	f	3
+R	958	0	2	0	0	1__0	f	0
+R	959	2	46341	 3 	2147483646	2147483647	f	2
+R	960	1	7	0	2147483647	no	f	2147483647
+R	961	7	\N	 3 	-2147483647	é	t	-2147483647
+R	962	0	2147483646	42	0	-2147483649	f	-2147483647
+R	963	7	-2147483647	1	1	é	\N	-2147483647
+R	964	1	3	1	1	A	t	2147483647
+R	965	0	-1	42	2	1	f	\N
+R	966	\N	1	42	2	é	f	-2147483647
+R	967	7	3	-7	\N	﻿1	t	10
+R	968	3	-2147483648	1	3	-0b11	f	46341
+R	969	7	10	-7	\N	0x1F	\N	\N
+R	970	3	-1	0	0	2147483648	t	2
+R	971	0	2147483646	1	0	TRUE	t	0
+R	972	-1	1	42	2	"	t	3
+R	973	1	1	-7	46341	_1	f	\N
+R	974	3	2147483647	 3 	7	n	f	3
+R	975	3	7	0	-2147483647	42	f	3
+R	976	-1	1	1	\N	3	t	10
+R	977	0	-2147483648	0	46341	"	f	-1
+R	978	1	\N	42	2	é	t	2
+R	979	2	2147483647	 3 	2147483646	2147483648	f	-2147483648
+R	980	0	\N	0	0	\N	t	-2147483647
+R	981	3	-2147483648	-7	46341	tr	t	10
+R	982	\N	7	\N	2	tr	t	10
+R	983	\N	\N	42	10	null	t	2147483646
+R	984	0	-1	\N	1	_1	f	\N
+R	985	0	\N	42	1	é	\N	46341
+R	986	3	7	1	\N	0o17	\N	2147483646
+R	987	2	-2147483647	42	2	İ	\N	0
+R	988	2	\N	42	3	\N	t	1
+R	989	1	2147483647	-7	2147483647	_	\N	2147483646
+R	990	-1	10	-7	-2147483648	\\	f	7
+R	991	-1	2147483646	 3 	2	a long text, longer than any that a cell would hold beside its length: 0123456789	t	-2147483647
+R	992	-1	-2147483648	1	2147483646	"	t	-2147483648
+R	993	7	-1	 3 	2	t	\N	10
+R	994	2	0	42	-1	-7	f	-1
+R	995	-1	-1	 3 	46341	İ	t	-2147483648
+R	996	2	7	0	2	ab	f	\N
+R	997	2	-2147483647	0	-2147483647	a\tb	f	2147483646
+R	998	\N	1	\N	\N	b	t	2147483646
+R	999	-1	-2147483648	1	\N	+5	t	-2147483647
+R	1000	\N	-1	42	-1	0x	f	-1
+R	1001	3	3	0	\N		f	\N
+R	1002	-1	-1	-7	-2147483647	\N	t	2
+R	1003	2	0	1	2147483646	\N	\N	1
+R	1004	7	0	42	2147483647	\N	t	2
+R	1005	1	7	1	2147483646	NULL	f	1
+R	1006	0	\N	42	2147483646	"	f	2147483646
+R	1007	\N	2147483647	 3 	-2147483648	\N	f	0
+R	1008	1	0	0	\N	ab	f	-2147483648
+R	1009	0	3	 3 	\N	- 5	f	46341
+R	1010	7	0	0	-2147483648	+5	f	0
+R	1011	\N	-2147483648	 3 	1	TRUE	t	-2147483647
+R	1012	\N	-2147483647	0	1	\N	t	-2147483647
+R	1013	0	-2147483648	 3 	-2147483648	-2147483649	t	1
+R	1014	1	2147483647	42	1	İ	f	10
+R	1015	\N	2	-7	-2147483647	﻿1	t	-2147483647
+R	1016	\N	3	-7	-1	-7	f	2
+R	1017	7	1	-7	2147483646	1__0	f	0
+R	1018	2	10	1	1	+5	f	-1
+R	1019	2	46341	 3 	1	null	f	2
+R	1020	1	-2147483647	0	3	\N	t	-1
+R	1021	\N	\N	0	-2147483648	_1	f	\N
+R	1022	7	46341	-7	-2147483648	b	t	2
+R	1023	7	1	 3 	3	tr	f	\N
+R	1024	-1	46341	1	7	\N	f	46341
+R	1025	0	2147483646	 3 	-1	2147483647	f	10
+R	1026	\N	-1	-7	2	NULL	t	0
+R	1027	7	-2147483647	1	\N	0x	t	2147483647
+R	1028	\N	3	0	10	ab	f	1
+R	1029	1	\N	42	\N	tr	f	0
+R	1030	3	2147483646	\N	2147483646	-2147483649	f	-2147483647
+R	1031	2	\N	 3 	10	a	f	46341
+R	1032	-1	2147483646	0	-1	t	t	\N
+R	1033	-1	3	0	2147483647	é	f	-2147483648
+R	1034	0	2147483647	-7	3	tr	t	\N
+R	1035	1	\N	42	1		f	10
+R	1036	3	1	1	10	1	t	\N
+R	1037	2	2	\N	-2147483647	"	f	46341
+R	1038	\N	10	1	2147483646	\N	f	\N
+R	1039	3	10	42	-1	b	f	46341
+R	1040	0	2	-7	46341	﻿1	f	\N
+R	1041	7	1	-7	\N	é	t	\N
+R	1042	-1	-1	1	10	b	t	7
+R	1043	1	2147483646	1	2	-7	t	10
+R	1044	7	2147483646	1	2	b	\N	7
+R	1045	7	1	42	1	1	t	1
+R	1046	7	7	-7	\N	42	t	2147483646
+R	1047	\N	1	0	7	A	t	2147483647
+R	1048	3	7	1	2	42	f	46341
+R	1049	0	3	0	1	"	t	-2147483647
+R	1050	0	46341	 3 	2147483647	2147483648	t	3
+R	1051	\N	7	\N	2147483646	0	f	46341
+R	1052	3	2	0	2147483646	t	t	0
+R	1053	0	46341	1	2	😀	f	\N
+R	1054	\N	\N	42	46341	\N	f	2147483647
+R	1055	1	-1	 3 	46341	_1	f	7
+R	1056	-1	\N	-7	-1	0x1F	t	10
+R	1057	1	3	1	1	ye	t	3
+R	1058	2	7	42	-2147483648	-2147483649	t	2147483647
+R	1059	-1	10	0	-2147483648	\N	f	-2147483648
+R	1060	\N	-2147483648	0	-2147483647	2147483648	t	-1
+R	1061	-1	46341	\N	10	\N	t	7
+R	1062	0	\N	0	2147483647	0	f	2
+R	1063	2	0	1	2147483646	-0b11	f	2147483646
+R	1064	1	2147483647	\N	10	1_000	f	-2147483647
+R	1065	\N	-2147483647	1	3	tr	t	3
+R	1066	-1	-2147483647	-7	\N	😀	t	3
+R	1067	3	10	\N	\N	o	f	-1
+R	1068	1	-2147483648	 3 	2147483646	n	f	\N
+R	1069	1	-2147483647	42	\N	1__0	t	\N
+R	1070	\N	0	\N	-1	1.0	t	3
+R	1071	-1	-1	0	7	%	f	\N
+R	1072	0	2147483646	-7	2147483646	٣	t	\N
+R	1073	0	46341	0	10	\N	f	-1
+R	1074	-1	3	1	2	TRUE	t	2147483647
+R	1075	3	-2147483647	42	46341	t	t	-2147483647
+R	1076	2	1	1	7	null	t	1
+R	1077	-1	\N	1	-1	\N	t	1
+R	1078	-1	3	-7	46341	-2147483648	f	46341
+R	1079	7	\N	-7	2	\N	f	7
+R	1080	7	10	 3 	7	ß	t	-2147483647
+R	1081	0	2147483647	\N	0	 a	\N	10
+R	1082	3	\N	-7	-2147483647	0o17	f	-1
+R	1083	3	-2147483648	1	2147483646	a 	f	2147483646
+R	1084	2	7	0	46341	3	t	2147483646
+R	1085	3	3	0	\N	0x	\N	2147483646
+R	1086	7	10	1	\N	a long text, longer than any that a cell would hold beside its length: 0123456789	f	2
+R	1087	1	7	42	0	2147483647	t	2
+R	1088	3	7	\N	46341	a	f	7
+R	1089	1	2147483647	1	3	NULL	f	-2147483647
+R	1090	-1	2147483646	42	2147483647	3	f	46341
+R	1091	0	-2147483648	 3 	7	 3 	t	2147483647
+R	1092	1	1	0	-1	 1	f	\N
+R	1093	-1	7	42	2	\N	f	2147483646
+R	1094	0	3	42	-2147483647	0o17	\N	-2147483647
+R	1095	2	\N	\N	2	 a	t	7
+R	1096	7	2	\N	2147483647	o	f	\N
+R	1097	7	2147483646	0	2147483646	\N	f	-2147483648
+R	1098	7	2	0	\N	1e3	t	2147483647
+R	1099	-1	\N	0	\N	\N	t	10
+R	1100	7	1	-7	2147483646	-0b11	t	7
+Q	SELECT CASE r.id WHEN 1 THEN 1 / (r.id - 1) ELSE 2147483647 + r.id END FROM g3 AS l FULL JOIN g1 AS r ON l.id = 0 - r.id	-	\N	76
+M	another error of a join
+E	22003	integer out of range
+Q	SELECT l.id, r.id FROM g3 AS l FULL JOIN g3 AS r ON l.id = r.id + 5	-	\N	77
+C	id	integer	id	integer
+r	rows	1105	4e2917fdeef2cb31
+Q	SELECT l.id, r.id FROM g1 AS l LEFT JOIN g3 AS r ON l.a = r.a AND r.id <> 1027	-	\N	77
+C	id	integer	id	integer
+r	rows	465	86de5450c6055f77
+Q	SELECT (((3 % $1) - int4mul(0, j2.a)) - j2.a) AS "Mixed Case0", j2.b FROM g2 AS j1 LEFT JOIN g2 AS j2 ON (coalesce(CAST('f' AS boolean), j1."Mixed Case") IS NULL) AND CASE j1.a WHEN j1.b THEN j1.id WHEN $2 THEN j1.id ELSE j1.b END = j2.b WHERE (1 <> j1.b)	-	\N	45 0 2 3 20 7 9 21 22 25 28 40
+P	23	7	23	1
+C	Mixed Case0	integer	b	integer
+r	\N	\N
+r	\N	\N
+r	\N	\N
+Q	SELECT $1 FROM (SELECT j1."Mixed Case"::text AS y0, false AS id1, CASE WHEN ((j1.a + j1.a) >= (j1.a * j1.id)) THEN coalesce(coalesce(j2.id, j2.id, j2.b), j2.a::integer) ELSE (CASE WHEN CAST('f' AS boolean) THEN j2.b WHEN 'f' THEN j2.id END + (j2.b - j1.id)) END AS a2, NULL::bigint AS a3 FROM g1 AS j1 JOIN g2 AS j2 ON j2.b = j1.b) v	-	\N	34 18 1 2 19 4 9 21 38 23 24 25 29 52 42
+P	20	\N
+C	?column?	bigint
+G	LIMIT in a subquery
+Q	SELECT n FROM (SELECT $1 AS n FROM g3 LIMIT 4) v OFFSET 1 LIMIT ALL	-	\N	92
+P	23	\N
+C	n	integer
+r	\N
+r	\N
+r	\N
+Q	SELECT 'a'::text, (g1.b - (-1)) FROM g1 WHERE booleq((CAST('f' AS boolean) IS TRUE), (g1.b <= $1))	o	\N	16 2 7 49 25 27
+P	23	3
+C	text	text	?column?	integer
+r	a	8
+r	a	2147483647
+G	wrong: ungrouped column
+Q	SELECT a, count(*) FROM g0	-	\N	93
+E	42803	column "g0.a" must appear in the GROUP BY clause or be used in an aggregate function
+Q	SELECT (v.x1 IS DISTINCT FROM NULL::boolean) AS a0, '2', int4ne(0, 7), CAST(NULL AS bigint) FROM (SELECT s::text AS y0, ("Mixed Case" OR "Mixed Case") AS x1 FROM g2 WHERE ($1 OR $2)) v	o	\N	54 17 1 2 7 50 42
+P	16	t	16	f
+C	a0	boolean	?column?	text	int4ne	boolean	int8	bigint
+r	t	2	t	\N
+r	t	2	t	\N
+r	t	2	t	\N
+Q	SELECT $1 AS x0, (coalesce(j1.b, 10, $2) + j1.a) FROM g1 AS j1 JOIN g1 AS j2 ON (j1.id IS NULL) AND (CASE j2.a WHEN NULL THEN $3 WHEN j1.a THEN j2.b ELSE NULL::integer END <= j1.a) AND j1.s = j2."Mixed Case" WHERE (j1.id <= j1.b)	-	\N	45 0 2 19 20 7 9 38 24 27
+P	20	\N	23	3	23	\N
+C	x0	bigint	?column?	integer
+Q	SELECT j2.b::text::text AS x0, int4mod(CASE WHEN j2."Mixed Case" THEN j2.id WHEN j2."Mixed Case" THEN 7 END, CASE j1.b WHEN 1 THEN j2.id WHEN CAST('7' AS integer) THEN j2.id ELSE $1 END) FROM g1 AS j1 LEFT JOIN g2 AS j2 ON j2.a = j1.id AND (int4ge(j1.id, j2.a) OR j2."Mixed Case")	-	\N	17 18 0 2 3 20 9 12 75 79 42
+P	23	2
+C	x0	text	int4mod	integer
+r	\N	\N
+r	\N	\N
+r	\N	\N
+r	\N	\N
+Q	SELECT 1, (1 + ) FROM g1	o	\N	2 88
+M	the words of a syntax error
+E	42601	syntax error at or near ")"
+Q	SELECT (true IS NOT TRUE), CASE WHEN f THEN $1 WHEN f THEN g3.h END AS id1, g3.id, s::text AS a3 FROM g3 LIMIT ((10 + $2) * int4div($3, $4))	o	\N	83 18 2 61 23 24 64 42
+P	23	0	23	-2147483648	23	3	23	2
+E	2201W	LIMIT must not be negative
+Q	SELECT false, ('t' AND (true <> CAST('f' AS boolean))) AS x1, 7 AS x2 FROM (SELECT int4mul(2, 1) AS a0, ($1 / 3) AS a1, (NULL::integer % '2') AS y2, nullif(CAST('0' AS integer), 3) AS "Mixed Case3" FROM (SELECT '1'::text::text::text::text AS a0, '-7'::text AS id1, a0 AS "Mixed Case2" FROM (SELECT int8(g1.id) AS a0, (false IS NOT TRUE) AS a1 FROM g1) v) v WHERE false) v WHERE ((2 * v.a0) IS NULL) OFFSET NULL::integer	o	\N	45 15 83 1 2 62 7 46 22 23 26 40 70 31 42
+P	23	3
+C	?column?	boolean	x1	boolean	x2	integer
+Q	SELECT ((-1) * CAST('7' AS integer)), (NULL::integer / coalesce((-1), $1)) AS id1, coalesce(int4mul($2, CAST('0' AS integer)), ($3 - '3')) AS x2, (CASE 3 WHEN (-2147483648) THEN $4 WHEN NULL::integer THEN $5 ELSE 0 END * CASE WHEN 't' THEN NULL ELSE (-1) END) AS id3 FROM (SELECT s AS y0, coalesce(CASE WHEN f THEN "select" ELSE "select" END, a::text, 'x'::character varying::text) AS "Mixed Case1" FROM g3 WHERE (id < h) OFFSET 4) v	o	\N	34 0 1 2 62 7 21 38 23 25 26 10 12 40 43
+P	23	\N	23	2147483647	23	7	23	1	23	3
+C	?column?	integer	id1	integer	x2	integer	id3	integer
+r	rows	224	fd96379e91ca9f25
+Q	SELECT int4pl(int4mul(CASE WHEN j2."Mixed Case" THEN j2.a ELSE j2.b END, CASE WHEN j2."Mixed Case" THEN '3' ELSE j1.id END), coalesce(CASE WHEN j2."Mixed Case" THEN j2.a WHEN true THEN j2.id END, (j2.a - $1), (j1.b % 3))) FROM g0 AS j1 LEFT JOIN g2 AS j2 ON j1.a = j2.id WHERE ((j2.b <= ($2 - j1.id)) AND int4gt(CASE j2.a WHEN j1.id THEN j2.b WHEN j1.a THEN j1.a ELSE j2.b END, CASE j2."Mixed Case" WHEN j2."Mixed Case" THEN j1.b WHEN j2."Mixed Case" THEN j1.b ELSE CAST('7' AS integer) END) AND (CASE j2."Mixed Case" WHEN j2."Mixed Case" THEN j2.b WHEN j2."Mixed Case" THEN j2.a ELSE j1.b END < j1.s::integer))	-	\N	32 34 18 0 2 3 4 7 9 38 22 25 10 27 13 40 59 41
+P	23	-2147483647	23	2
+C	int4pl	integer
+Q	SELECT (f OR f OR f) AS id0, f AS "Mixed Case1", CASE WHEN f THEN a WHEN f THEN g3.h END, CASE WHEN f THEN '42'::text ELSE "select" END AS a3 FROM g3	o	\N	33 34 18 2
+C	id0	boolean	Mixed Case1	boolean	case	integer	a3	text
+r	rows	1100	d6cf43959ee06296
+Q	SELECT CASE WHEN j1.f THEN CASE '3' WHEN j1.h THEN j1.b WHEN j1."Mixed Case" THEN j1.b ELSE j1."Mixed Case" END ELSE int4div(j1."Mixed Case", j1.a) END AS id0, int8((j1.h / $1)) AS id1, CASE (j2.s IS NOT NULL) WHEN booleq(j2."Mixed Case", 't') THEN NULL::text WHEN (NULL::integer > (-1)) THEN CASE WHEN $2 THEN j2.s WHEN true THEN j1."select" END ELSE j2.s::text END AS a2, j2.id FROM g3 AS j1 FULL JOIN g2 AS j2 ON j1.s = j2.s	-	\N	44 34 18 0 2 36 4 9 49 26 56 64 70 42 43
+P	23	3	16	f
+E	42883	operator does not exist: text = integer
+Q	SELECT CASE WHEN CASE true WHEN a0 THEN true WHEN a0 THEN false ELSE true END THEN coalesce('ß'::text, '42'::text, 'of'::text) WHEN a0 THEN CASE WHEN a0 THEN $1 WHEN a0 THEN '-7'::text END END::boolean FROM (SELECT (a IS DISTINCT FROM CAST('2' AS integer)) AS a0, coalesce(a, g1.b) AS y1, NULL::character varying::character varying AS id2, (id % a) AS id3 FROM g1) v	o	\N	54 18 0 1 2 21 38 22 65 72
+P	25	1e3
+E	22P02	invalid input syntax for type boolean: "ß"
+Q	SELECT 2 FROM g2	o	\N	2
+C	?column?	integer
+r	2
+r	2
+r	2
+Q	SELECT y0, y0 AS a1, ((v.a2 * v.a2) % (v.a2 * v.a2)) FROM (SELECT CASE WHEN g2."Mixed Case" THEN $1 ELSE '42'::character varying END::text AS y0, ('1'::character varying::text IS NOT NULL) AS "Mixed Case1", $2 AS a2 FROM g2) v FETCH FIRST 2 ROWS ONLY	o	\N	44 34 35 1 2 22 23 43
+P	1043	x	23	\N
+C	y0	text	a1	text	?column?	integer
+r	42	42	\N
+r	x	x	\N
+Q	SELECT CASE q."Mixed Case" WHEN false THEN q.id WHEN q."Mixed Case" THEN q.id ELSE b END, (q."Mixed Case" IS NULL) AS x1, CASE WHEN q."Mixed Case" THEN s WHEN false THEN s END, CASE $1 WHEN CAST('0' AS integer) THEN q."Mixed Case" WHEN b THEN $2 ELSE q."Mixed Case" END AS a3 FROM g2 AS q WHERE ((-1) <> b) LIMIT 1	o	\N	45 18 0 2 61 7 28
+P	23	1	16	t
+C	b	integer	x1	boolean	case	text	a3	boolean
+r	1	f	\N	f
+Q	SELECT $1 AS x0, (id0 > id0) FROM (SELECT int4pl(a::integer, '-1') AS id0 FROM g1 AS q) v	o	\N	1 2 56 52 59
+P	16	t
+C	x0	boolean	?column?	boolean
+r	t	\N
+r	t	f
+r	t	f
+r	t	f
+Q	SELECT ('f' OR $1), NULL::character varying, "Mixed Case" FROM g1 WHERE $2	o	\N	17 2 7 71
+P	16	\N	16	f
+C	?column?	boolean	varchar	character varying	Mixed Case	text
+Q	SELECT (CASE WHEN $1 THEN x1 WHEN CAST(NULL AS boolean) THEN x1 END <> x1) AS a0 FROM (SELECT g2.s AS a0, 1 AS x1 FROM g2 WHERE (g2.a <> 1) LIMIT $2) v	o	\N	18 1 2 61 7 28
+P	16	t	23	2
+C	a0	boolean
+r	f
+r	f
+Q	SELECT j1.s::integer AS a0, (j2.b <> j1.a) AS a1, (j1.b * j1.a) AS id2 FROM g0 AS j1 JOIN g0 AS j2 USING (id) WHERE ((j1.b IS NOT NULL) IS NOT NULL)	-	\N	44 2 19 6 7 23 28 41
+C	a0	integer	a1	boolean	id2	integer
+Q	SELECT $1 AS id0, false AS id1 FROM g0 AS q WHERE $2	o	\N	2 7
+P	16	t	16	t
+C	id0	boolean	id1	boolean
+Q	SELECT coalesce(NULL::text, s), int4mul(NULL::integer, a), CASE WHEN false THEN id ELSE g0.b END, CASE WHEN true THEN g0.b WHEN false THEN g0.b END FROM g0 LIMIT 2 OFFSET 4	o	\N	34 18 2 61 62 21 40
+C	coalesce	text	int4mul	integer	b	integer	case	integer
+Q	SELECT nullif($1, 3) AS y0, coalesce(7, (-1)) AS id1	o	\N	21 80 31
+P	23	7
+C	y0	integer	id1	integer
+r	7	7
+Q	SELECT (int4mi(b, CASE WHEN g2."Mixed Case" THEN id WHEN g2."Mixed Case" THEN b END) % CASE (id + b) WHEN (id * $1) THEN coalesce($2, id, CAST('3' AS integer)) WHEN a THEN (a * a) ELSE CASE WHEN g2."Mixed Case" THEN a ELSE id END END) AS "Mixed Case0", (CASE WHEN (id < id) THEN coalesce(a, b) ELSE (a % b) END / coalesce(CASE WHEN $3 THEN id ELSE b END, (a / id), a)), ((id % 3) + CASE WHEN g2."Mixed Case" THEN id WHEN $4 THEN id END)::text AS x2 FROM g2	o	\N	34 18 0 2 21 38 22 23 24 26 10 12 57
+P	23	7	23	2	16	f	16	t
+E	22003	integer out of range
+Q	SELECT "select" AS id0, (coalesce("Mixed Case", 3) * '-1') AS y1 FROM g3 WHERE ((g3.b % 3) >= (id * id))	o	\N	2 7 21 22 23 29
+C	id0	text	y1	integer
+Q	SELECT ((a * b) / ((-1) * CAST('-2147483648' AS integer))), coalesce($1, ''::character varying, ''::character varying)::text FROM g0 AS q LIMIT $2	o	\N	2 61 38 23 26 43
+P	1043	42	23	3
+M	as written
+E	22003	integer out of range
+F	SELECT ((a * b) / ($1 * CAST($2 AS integer))), coalesce($3, CAST($4 AS character varying), CAST($5 AS character varying))::text FROM g0 AS q LIMIT $6
+P	23	-1	23	-2147483648	1043	42	1043		1043		23	3
+C	?column?	integer	coalesce	text
+Q	SELECT g3.f AS id0, CAST('-1' AS integer) AS id1, "select" AS y2 FROM g3 WHERE ('x'::character varying IS NULL)	o	\N	45 2 7
+C	id0	boolean	id1	integer	y2	text
+Q	SELECT $1::text::integer AS "Mixed Case0", CASE WHEN $2 THEN $3::text ELSE CASE WHEN $4 THEN $5 ELSE ' 3 '::text END END FROM g2 AS j1 LEFT JOIN g1 AS j2 ON j1.a = j2.a AND j2.a = ((-1) - j1.id) AND j1."Mixed Case" AND (CAST('x' AS character varying)::character varying IS NULL) WHERE j1."Mixed Case"	-	\N	45 34 2 3 20 7 9 25 41 72 43
+P	1043	42	16	f	1043	1	16	f	25	1
+C	Mixed Case0	integer	case	text
+r	42	 3 
+r	42	 3 
+Q	SELECT '1'::character varying::text, coalesce(y2, y2) FROM (SELECT '1'::character varying::text::integer AS "Mixed Case0", (CASE WHEN false THEN 7 ELSE $1 END * CAST(NULL AS integer)) AS x1, CASE WHEN true THEN 'x'::character varying ELSE '42'::character varying END::text AS y2 WHERE (coalesce(CASE $2 WHEN CAST('f' AS boolean) THEN $3 WHEN CAST('t' AS boolean) THEN CAST('0' AS integer) ELSE $4 END, (1 + CAST('2' AS integer))) <= (CASE WHEN NULL::boolean THEN $5 ELSE NULL END % (0 * (-1))))) v	o	\N	34 0 1 7 21 22 23 24 27 80 41 43
+P	23	\N	16	t	23	-1	23	3	23	1
+C	text	text	coalesce	text
+Q	SELECT CASE WHEN (id < CAST('-1' AS integer)) THEN CASE WHEN true THEN id WHEN true THEN g2.a END ELSE CASE WHEN "Mixed Case" THEN CAST('-1' AS integer) ELSE $1 END END FROM g2 WHERE int4gt(g2.a, b) OFFSET $2	o	\N	34 18 2 62 7 10 13
+P	23	3	23	4
+C	case	integer
+Q	SELECT NULL::bigint AS x0 FROM g1 LIMIT 1	o	\N	2 61
+C	x0	bigint
+r	\N
+Q	VALUES (''), ('1'::text), ('1'::text::text)	o	\N	37 42
+C	column1	text
+r	
+r	1
+r	1
+Q	SELECT $1::character varying AS a0, '1'::text::character varying AS x1 FROM g1 AS j1 FULL JOIN g1 AS j2 ON (j1.a + j1.a) = j2.id AND (j1."Mixed Case" IS NULL) WHERE (CASE ('t' AND $2) WHEN 't' THEN int4mod(j2.b, 0) WHEN NULL::boolean THEN CASE j2.a WHEN NULL::integer THEN j1.a WHEN j2.id THEN 2147483646 ELSE j1.a END ELSE int4mi($3, j1.id) END >= ((j2.a + j1.id) % CASE j2.id WHEN j2.a THEN j1.b WHEN (-1) THEN NULL ELSE j1.b END))	-	\N	45 15 0 2 36 20 7 9 22 24 29 57 79 71 72
+P	1043	42	16	t	23	3
+E	22012	division by zero
+Q	SELECT 2::text::text AS a0, g0.s AS id1 FROM g0	o	\N	2 12 42
+C	a0	text	id1	text
+Q	SELECT CASE 3 WHEN a THEN id WHEN b THEN $1 ELSE 7 END FROM g2 WHERE (int4lt((id * a), (a + 2)) = (NULL IS NOT DISTINCT FROM s::boolean)) OFFSET $2	o	\N	51 0 2 62 7 47 23 24 69 65
+P	23	46341	23	1
+E	22P02	invalid input syntax for type boolean: "42"
+Q	SELECT (q.id * 7) AS a0, (true <> f) FROM g3 AS q WHERE 1::text::boolean	o	\N	2 7 46 23 12 65
+C	a0	integer	?column?	boolean
+r	rows	1100	22d96cf42c712189
+Q	SELECT NULL::bigint AS x0, j1.s::text, '1'::character varying::text, (j1.a - j1.a) AS id3 FROM g1 AS j1 FULL JOIN g0 AS j2 ON CASE NULL WHEN true THEN j1.s WHEN true THEN CAST(' 3 ' AS text) ELSE j1.s END = j2.s AND (true OR 't') AND (CAST('f' AS boolean) AND $1) WHERE $2	-	\N	15 17 0 2 36 20 7 9 25 42 43
+P	16	f	16	\N
+E	42883	operator does not exist: text = boolean
+Q	SELECT (7 / 7) AS id0 FROM g3 AS j1 LEFT JOIN g1 AS j2 ON j1.h = j2.id	-	\N	2 3 4 9 26
+C	id0	integer
+r	rows	1100	30e73f8342fb6d7d
+Q	SELECT column1 FROM (VALUES ($1, CASE ($2 OR false) WHEN booleq(true, NULL::boolean) THEN NULL::integer WHEN int4le(CAST('3' AS integer), $3) THEN ($4 / 1) ELSE coalesce($5, 7) END, CASE WHEN true THEN (CAST('7' AS integer) / $6) ELSE CAST('1' AS integer) END)) v	o	\N	17 34 0 1 37 49 21 26 39
+P	25	0	16	f	23	3	23	3	23	7	23	7
+C	column1	text
+r	0
+G	wrong: star without FROM
+Q	SELECT *	-	\N	94
+M	SELECT * without FROM
+E	42601	SELECT * with no tables specified is not valid
+Q	SELECT CASE WHEN (int4lt(j1.b, '3') IS NULL) THEN coalesce('1'::character varying, NULL::character varying::character varying) ELSE '42'::character varying END AS "Mixed Case0" FROM g0 AS j1 LEFT JOIN g2 AS j2 ON int4div(j1.a, j1.b) = j2.b	-	\N	45 34 2 3 4 9 21 64 69 72
+C	Mixed Case0	character varying
+Q	SELECT NULL::integer::text, ('1'::character varying IS NULL) AS id1 WHERE (false AND false) LIMIT 4	o	\N	45 15 61 7 12 80
+C	text	text	id1	boolean
+Q	SELECT id, s AS a1 FROM g0	o	\N	2
+C	id	integer	a1	text
+Q	SELECT $1, CASE CAST('t' AS boolean) WHEN 'f' THEN '42' WHEN 'f' THEN '42'::character varying ELSE $2 END::text, coalesce(CASE WHEN $3 THEN j2."Mixed Case" ELSE j1.s END, CASE true WHEN true THEN ' 3 '::text WHEN true THEN j1.s ELSE j1.s END) FROM g0 AS j1 RIGHT JOIN g1 AS j2 ON j1.b = j2.b AND int4eq(CASE WHEN true THEN j2.a WHEN true THEN j2.a END, int4div(j1.b, j1.b)) WHERE (CASE WHEN ($4 = j2.a) THEN (j1.a + j1.a) ELSE nullif(j2.id, CAST('0' AS integer)) END < (j2.a % nullif(j2.b, j2.a)))	-	\N	34 18 0 2 20 5 7 9 21 22 24 10 11 64 30 31 43
+P	23	-1	1043	'\\"	16	t	23	\N
+C	?column?	integer	text	text	coalesce	text
+Q	SELECT CAST('abc' AS integer)	o	\N	80
+E	22P02	invalid input syntax for type integer: "abc"
+Q	VALUES (0, 'x'::character varying, 'f', 2)	o	\N	37
+C	column1	integer	column2	character varying	column3	text	column4	integer
+r	0	x	f	2
+Q	SELECT (y1 + y1) AS y0 FROM (SELECT 3::text AS x0, (0::integer * int4mul(CASE WHEN $1 THEN (-2147483648) WHEN true THEN $2 END, ($3 + NULL::integer))) AS y1 OFFSET (-1)) v WHERE coalesce(false, true) LIMIT $4	o	\N	18 1 61 62 7 21 23 24 52 12 40 80
+P	16	f	23	0	23	2	23	4
+C	y0	integer
+Q	SELECT $1::text::text AS id0, nullif(0, a0)::text AS x1 FROM (SELECT (a2 + a2) AS a0, (a0 = y3) AS a1 FROM (SELECT j2."Mixed Case" AS a0, j1."Mixed Case" AS y1, CASE WHEN false THEN j1.b ELSE j1.id END AS a2, int4eq(j1.b, j2.b) AS y3 FROM g2 AS j1 JOIN g2 AS j2 ON j2.a = j1.b AND j2."Mixed Case" WHERE (j1."Mixed Case" = $2)) v WHERE (y3 OR ($3 IS NULL))) v	-	\N	45 17 34 1 2 19 20 7 9 47 24 12 30 31 42
+P	23	3	16	f	23	1
+C	id0	text	x1	text
+G	a table's *
+Q	SELECT g1.id, g1.*, g1."Mixed Case"::text AS last FROM g1	-	\N	95 42
+C	id	integer	id	integer	a	integer	b	integer	s	text	Mixed Case	text	last	text
+r	1	1	\N	7	1	0o17	0o17
+r	2	2	1	2147483646	42	\\N	\\N
+r	3	3	2	-1	-7		
+r	4	4	1	\N	42	\N	\N
+Q	SELECT (nullif("Mixed Case", "Mixed Case") % "Mixed Case"), CASE WHEN (CAST('-1' AS integer) < id) THEN a ELSE g3.b END AS x1, int4mod((g3.b % 2), "Mixed Case"::integer) AS id2, CASE WHEN nullif(f, f) THEN CASE g3.b WHEN id THEN h WHEN id THEN g3.b ELSE h END ELSE NULL::integer END AS "Mixed Case3" FROM g3 OFFSET 2	o	\N	34 0 2 62 22 10 52 79 31
+E	22012	division by zero
+Q	SELECT g3.h AS a0, (a > coalesce("Mixed Case", g3.h)), (nullif(g3.h, 3) + $1::integer) FROM g3	o	\N	2 21 24 56 31 41
+P	25	 3 
+E	22003	integer out of range
+Q	SELECT $1::text AS a0, (int4ne('46341', $2) = booleq($3, NULL::boolean)) FROM (VALUES (CAST('0' AS integer)) FETCH FIRST 4 ROWS ONLY) v WHERE (CASE WHEN (CAST('t' AS boolean) AND $4) THEN (NULL::text IS NULL) ELSE int4ne(column1, column1) END IS TRUE)	o	\N	45 15 16 34 35 1 37 7 47 49 50 43
+P	1043	x	23	\N	16	\N	16	f
+C	a0	text	?column?	boolean
+Q	SELECT 'x'::character varying, NULL::integer AS id1, (j1."Mixed Case" OR j1."Mixed Case") FROM g2 AS j1 LEFT JOIN g1 AS j2 ON j1.a = j2.a	-	\N	17 2 3 4 9
+C	varchar	character varying	id1	integer	?column?	boolean
+r	x	\N	f
+r	x	\N	t
+r	x	\N	t
+Q	SELECT CASE (-1) WHEN $1 THEN y0 WHEN CAST('-2147483648' AS integer) THEN '-7'::text ELSE ' 3 '::text END, CASE WHEN $2 THEN $3 ELSE 2 END AS id1, CASE 2 WHEN 0 THEN $4 WHEN NULL THEN 0 ELSE 1 END AS x2 FROM (SELECT CASE false WHEN (($5 - 0) >= $6) THEN CAST('o' AS text) WHEN (CAST('t' AS boolean) <> NULL)::boolean THEN '1'::text ELSE CASE (NULL::integer / CAST('-1' AS integer)) WHEN '-1' THEN '42'::character varying::text WHEN coalesce(7, 1, 7) THEN 7::text ELSE CASE WHEN CAST('t' AS boolean) THEN '42'::text WHEN false THEN ' 3 '::text END END END AS y0 WHERE (coalesce(CAST(NULL AS integer), $7) <= nullif(3, '2')) LIMIT 1) v OFFSET 2	o	\N	34 18 0 1 61 62 7 46 48 21 38 25 26 27 29 12 80 31 43
+P	23	2147483646	16	t	23	0	23	0	23	-1	23	2	23	1
+C	case	text	id1	integer	x2	integer
+Q	SELECT CAST('''\\"' AS character varying) AS a0, (NOT false) AS id1 FROM g2	o	\N	53 2
+C	a0	character varying	id1	boolean
+r	'\\"	t
+r	'\\"	t
+r	'\\"	t
+Q	SELECT coalesce(coalesce(CASE (-1) WHEN $1 THEN $2 WHEN $3 THEN 3 ELSE NULL::integer END, NULL::integer, int4mul((-1), $4)), (2147483646 / CASE WHEN false THEN 1 ELSE CAST('0' AS integer) END)), $5 AS "Mixed Case1" WHERE (((7 / CAST('2' AS integer)) / $6) <= ($7 + (1 - 1))) LIMIT $8	o	\N	34 0 61 7 21 38 24 25 26 27 40 80
+P	23	3	23	7	23	3	23	3	20	\N	23	\N	23	-1	23	3
+C	coalesce	integer	Mixed Case1	bigint
+Q	SELECT ($1 - (-2147483648))::integer AS y0, CASE WHEN ('3' <= CAST('46341' AS integer)) THEN ((-1) - NULL) ELSE NULL::integer END AS x1, '42'::text AS a2 WHERE ((((-1) - (-1)) > (3 - 0)) IS DISTINCT FROM (CASE $2 WHEN $3 THEN 1 WHEN $4 THEN $5 ELSE 0 END NOT BETWEEN nullif(CAST('2147483647' AS integer), NULL::integer) AND coalesce($6, '0', NULL))) LIMIT 2	o	\N	54 81 34 0 61 7 38 25 27 56 52 80 31
+P	23	2	23	2	23	1	23	0	23	7	23	7
+E	22003	integer out of range
+Z	234	f38d44482018b207

@@ -143,7 +143,7 @@ const TEXT: Type = Type::of(25);
 
 /// The type of an expression's values. An `unknown` literal that nothing gave a type is text
 /// to PG 17.
-fn typed(expr: &Expr) -> Type {
+pub(crate) fn typed(expr: &Expr) -> Type {
     if expr.ty().oid == crate::types::unknown().oid {
         return TEXT;
     }

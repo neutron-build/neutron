@@ -10,7 +10,8 @@ use nucleus_exec::functions::{Volatility, function};
 use nucleus_sql::{Catalog, SchemaId};
 
 use crate::case::{
-    Asked, Body, Case, Expr, From, Query, Rule, Statement, Style, Table, Text, quoted,
+    Asked, Body, Case, Expr, From, Join, On, Query, Rule, Statement, Style, Table, Text, conjuncts,
+    quoted,
 };
 use crate::engine::{Engine, Probe};
 
@@ -400,29 +401,9 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         "SELECT int8(NULL), {int4} FROM g1",
     ),
     (
-        "inner join",
-        &["g1", "g2"],
-        "SELECT {int4}, {bool} FROM g1 JOIN g2 ON g1.a = g2.a AND {bool}",
-    ),
-    (
-        "left join",
-        &["g1", "g2"],
-        "SELECT {int4}, {int4} FROM g1 LEFT JOIN g2 ON g1.a = g2.a WHERE {bool}",
-    ),
-    (
-        "full join",
-        &["g1", "g2"],
-        "SELECT {int4}, {text} FROM g1 FULL JOIN g2 ON g1.a = g2.a",
-    ),
-    (
         "cross join",
         &["g1", "g2"],
         "SELECT {int4}, {bool} FROM g1, g2 WHERE {bool}",
-    ),
-    (
-        "right join",
-        &["g1", "g2"],
-        "SELECT {int4}, {int4} FROM g1 RIGHT JOIN g2 ON g1.a = g2.a",
     ),
     (
         "a join in order",
@@ -520,6 +501,19 @@ pub const FIXED: &[(&str, &str)] = &[
         "a long table",
         "SELECT v.x FROM (SELECT id AS x FROM g3 LIMIT 1030) v WHERE v.x > 1 OFFSET 1015",
     ),
+    (
+        "two errors in a join",
+        "SELECT CASE r.id WHEN 1 THEN 1 / (r.id - 1) ELSE 2147483647 + r.id END \
+         FROM g3 AS l FULL JOIN g1 AS r ON l.id = 0 - r.id",
+    ),
+    (
+        "a long join",
+        "SELECT l.id, r.id FROM g3 AS l FULL JOIN g3 AS r ON l.id = r.id + 5",
+    ),
+    (
+        "a long join",
+        "SELECT l.id, r.id FROM g1 AS l LEFT JOIN g3 AS r ON l.a = r.a AND r.id <> 1027",
+    ),
 ];
 
 /// The clauses of the tree of `case.rs`, each with a statement that says whether the engine has it.
@@ -527,6 +521,27 @@ pub const CLAUSES: &[(&str, &str)] = &[
     ("no FROM", "SELECT 1"),
     ("FROM table", "SELECT a FROM g1"),
     ("FROM subquery", "SELECT a FROM (SELECT a FROM g1) v"),
+    ("JOIN", "SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a"),
+    ("LEFT JOIN", "SELECT 1 FROM g1 LEFT JOIN g2 ON g1.a = g2.a"),
+    (
+        "RIGHT JOIN",
+        "SELECT 1 FROM g1 RIGHT JOIN g2 ON g1.a = g2.a",
+    ),
+    ("FULL JOIN", "SELECT 1 FROM g1 FULL JOIN g2 ON g1.a = g2.a"),
+    ("ON keys", "SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a"),
+    (
+        "ON keys and conditions",
+        "SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a AND g1.b < g2.b",
+    ),
+    ("USING", "SELECT a FROM g1 JOIN g2 USING (a)"),
+    (
+        "NATURAL",
+        "SELECT x FROM (SELECT 1 AS x) l NATURAL JOIN (SELECT 1 AS x) r",
+    ),
+    (
+        "a join in a join",
+        "SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a JOIN g3 ON g1.a = g3.a",
+    ),
     ("WHERE", "SELECT a FROM g1 WHERE true"),
     ("VALUES", "VALUES (1)"),
     ("LIMIT", "SELECT a FROM g1 LIMIT 1"),
@@ -653,6 +668,8 @@ impl Rng {
 pub struct Grammar {
     /// The types whose literals it reads.
     pub types: Vec<u32>,
+    /// Those of them whose equality joins two sides.
+    pub keys: Vec<u32>,
     /// By result: the forms, and then the functions, operators and casts.
     rules: BTreeMap<u32, [Vec<Arc<Rule>>; 2]>,
     /// What the binder refuses of the catalog: written seldom, for 17.11 to say whether it does.
@@ -729,6 +746,19 @@ impl Grammar {
             }
         }
         let types = grammar.types.clone();
+        for ty in &types {
+            let name = nucleus_sql::types::format_type(nucleus_sql::PgType::bare(*ty));
+            let side = |of: &str| format!("(SELECT NULL::{name} AS x) {of}");
+            let sql = format!(
+                "SELECT 1 FROM {} JOIN {} ON l.x = r.x",
+                side("l"),
+                side("r")
+            );
+            let params = Vec::new();
+            if engine.runs(&Asked { sql, params }) {
+                grammar.keys.push(*ty);
+            }
+        }
         for (ty, text, weight) in FORMS {
             let us: &[u32] = if text.contains("{U}") { &types } else { &[0] };
             for (t, u) in types.iter().flat_map(|t| us.iter().map(|u| (*t, *u))) {
@@ -1134,6 +1164,169 @@ impl<'a> Generator<'a> {
         (query, columns)
     }
 
+    /// One side of a join, by a name of its own.
+    fn side(&mut self, world: &World, depth: usize, names: &mut usize) -> (From, Scope) {
+        *names += 1;
+        let of = format!("j{names}");
+        // A subquery may be long as well, and two long sides give too many rows.
+        let long = world.0.iter().any(|table| table.rows.len() > 1000);
+        let (from, scope) = if depth > 0 && !long && self.rng.percent(30) {
+            let types: Vec<u32> = (0..1 + self.rng.below(2))
+                .map(|_| self.any_type())
+                .collect();
+            let types = [vec![INT4], types].concat();
+            let (query, scope) = self.query(world, depth - 1, Some(&types));
+            (From::Query(Box::new(query), of.clone()), scope)
+        } else {
+            let tables = if long && *names > 1 { 3 } else { 4 };
+            let table = &world.0[self.rng.below(tables)];
+            let from = From::Table(table.name.clone(), Some(of.clone()));
+            (from, table.columns.clone())
+        };
+        let name = |(name, ty): (String, u32)| (format!("{of}.{}", quoted(&name)), ty);
+        (from, scope.into_iter().map(name).collect())
+    }
+
+    /// One side of an equality: a column, or a form that reads one.
+    fn key(&mut self, ty: u32, scope: &Scope) -> Expr {
+        if self.rng.percent(15) {
+            let made = self.expr(ty, 1, scope);
+            // A subquery is no key until the cards of C-3's subplans.
+            let subquery = matches!(&made, Expr::Form(rule, _) if rule.tag.starts_with("(SELECT "));
+            if made.reads() && !subquery {
+                return made;
+            }
+        }
+        let columns: Vec<_> = scope.iter().filter(|(_, of)| *of == ty).collect();
+        let (name, ty) = (*self.rng.pick(&columns)).clone();
+        Expr::Column(name, ty)
+    }
+
+    /// The columns that both tables have, when an equality joins each.
+    fn common(&self, world: &World, left: &From, right: &From) -> Option<Vec<(String, u32)>> {
+        let (From::Table(left, _), From::Table(right, _)) = (left, right) else {
+            return None;
+        };
+        let of = |name: &String| world.0.iter().find(|table| table.name == *name);
+        let (left, right) = (of(left)?, of(right)?);
+        let mut all = Vec::new();
+        for (name, ty) in &left.columns {
+            if let Some((_, other)) = right.columns.iter().find(|(of, _)| of == name) {
+                if other != ty || !self.grammar.keys.contains(ty) {
+                    return None;
+                }
+                all.push((name.clone(), *ty));
+            }
+        }
+        Some(all)
+    }
+
+    fn join(&mut self, world: &World, depth: usize, names: &mut usize) -> (From, Scope) {
+        let nested = |names: &usize, rng: &mut Rng| *names < 2 && rng.percent(15);
+        let long = world.0.iter().any(|table| table.rows.len() > 1000);
+        // What an inner join's USING merged is no name here, for the other side may have it too.
+        let side = |of: &mut Self, names: &mut usize| {
+            if !long && nested(names, &mut of.rng) {
+                let (from, mut scope) = of.join(world, depth, names);
+                scope.retain(|(name, _)| name.contains('.'));
+                return (from, scope);
+            }
+            of.side(world, depth, names)
+        };
+        let (left, mut scope) = side(self, names);
+        let (mut right, mut other) = side(self, names);
+        let words = [
+            "JOIN",
+            "JOIN",
+            "LEFT JOIN",
+            "LEFT JOIN",
+            "RIGHT JOIN",
+            "FULL JOIN",
+        ];
+        let word = *self.rng.pick(&words);
+        let natural = self.rng.percent(8);
+        // Few rows of two tables are the same in all columns, so a table joins itself.
+        if let (true, false, From::Table(table, _), From::Table(name, Some(of))) =
+            (natural, long, &left, &mut right)
+        {
+            name.clone_from(table);
+            let columns = world.0.iter().find(|of| of.name == *table);
+            let name = |(name, ty): &(String, u32)| (format!("{of}.{}", quoted(name)), *ty);
+            other = columns.map_or(Vec::new(), |of| of.columns.iter().map(name).collect());
+        }
+        let common = self.common(world, &left, &right);
+        let on = match common {
+            Some(common) if natural => {
+                let named = common.iter().map(|(name, ty)| (quoted(name), *ty));
+                scope.extend(named);
+                On::Natural
+            }
+            Some(_) if self.rng.percent(15) => {
+                let of = [
+                    &["a"][..],
+                    &["b"],
+                    &["id"],
+                    &["s"],
+                    &["a", "b"],
+                    &["s", "a"],
+                ];
+                let of = self.rng.pick(&of).to_vec();
+                let ty = |name: &str| if name == "s" { 25 } else { INT4 };
+                scope.extend(of.iter().map(|name| ((*name).to_owned(), ty(name))));
+                On::Using(of)
+            }
+            _ => {
+                let both = |ty: &u32| {
+                    let has = |scope: &Scope| scope.iter().any(|(_, of)| of == ty);
+                    has(&scope) && has(&other)
+                };
+                let keys = self.grammar.keys.iter().copied();
+                let types: Vec<u32> = keys.filter(both).collect();
+                let mut all = Vec::new();
+                for _ in 0..1 + self.rng.below(5) / 4 {
+                    let ty = if self.rng.percent(65) {
+                        INT4
+                    } else {
+                        *self.rng.pick(&types)
+                    };
+                    let (mut a, mut b) = (self.key(ty, &scope), self.key(ty, &other));
+                    if self.rng.percent(30) {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let of = short(ty);
+                    let text = format!("{{{of}}} = {{{of}}}");
+                    let equal = rule("a key of a join".to_owned(), BOOL, &text, 0, (0, 0));
+                    all.push((true, Expr::Form(equal, vec![a, b])));
+                }
+                let whole: Scope = scope.iter().chain(&other).cloned().collect();
+                for _ in 0..self.rng.below(3) {
+                    let deep = 1 + self.rng.below(2);
+                    let one = loop {
+                        let one = self.expr(BOOL, deep, &whole);
+                        let mut parts = Vec::new();
+                        conjuncts(&one, &mut parts);
+                        // An equality here may be one of the two sides, which is a key.
+                        let equal = |part: &Expr| matches!(part, Expr::Form(rule, _) if rule.pieces.get(1).is_some_and(|piece| piece == " = "));
+                        if !parts.iter().any(equal) {
+                            break (false, one);
+                        }
+                    };
+                    let at = self.rng.below(all.len() + 1);
+                    all.insert(at, one);
+                }
+                On::Conditions(all)
+            }
+        };
+        scope.extend(other);
+        let join = Join {
+            word,
+            left,
+            right,
+            on,
+        };
+        (From::Join(Box::new(join)), scope)
+    }
+
     fn from(&mut self, world: &World, depth: usize) -> (From, Scope) {
         let named = |scope: Scope, of: &str, rng: &mut Rng| {
             let name = |(name, ty): (String, u32)| {
@@ -1150,6 +1343,7 @@ impl<'a> Generator<'a> {
                 let scope = named(scope, "v", &mut self.rng);
                 (From::Query(Box::new(query), "v".to_owned()), scope)
             }
+            4 | 5 => self.join(world, depth, &mut 0),
             _ => {
                 let table = self.rng.pick(&world.0);
                 let alias = self.rng.percent(30).then(|| "q".to_owned());
@@ -1300,7 +1494,8 @@ impl<'a> Generator<'a> {
                 let statement = self.with(tag, world);
                 let case = statement.case();
                 let short = case.plain.sql.len() < 700;
-                if short && seen.insert(case.plain.sql.clone()) && engine.shows(&case) {
+                let new = short && seen.insert(case.plain.sql.clone());
+                if new && engine.shows(&case) && Self::settled(engine, &statement) {
                     had.show(&case);
                     all.push((statement, case));
                 }
@@ -1394,6 +1589,7 @@ impl<'a> Generator<'a> {
         let with = |statement: Statement| (statement.clone(), statement.case());
         let mut all: Vec<_> = all.into_iter().map(with).collect();
         all.retain(|(_, case)| case.tags.iter().any(|tag| had.lacks(tag)));
+        all.retain(|(statement, _)| Self::settled(engine, statement));
         let mut had = had.clone();
         for (_, case) in all.iter().filter(|(_, case)| engine.shows(case)) {
             had.show(case);
@@ -1460,6 +1656,16 @@ impl<'a> Generator<'a> {
         all
     }
 
+    /// Whether no side of a join raises an error by itself. A side is not read when the other has
+    /// no row, and which one is read first is the plan's: 17.11 may miss such an error, or we.
+    fn settled(engine: &Engine, statement: &Statement) -> bool {
+        let raises = |side: &Statement| {
+            let ours = engine.ask(&side.case());
+            ours.is_ok_and(|ours| ours.error.is_some_and(|(code, _)| code.starts_with("22")))
+        };
+        !statement.sides().iter().any(raises)
+    }
+
     /// The next statement for a comparison: few of those that the engine refuses by a line of
     /// `intended.rs`, and each that it refuses without one.
     pub fn next(&mut self, engine: &Engine, world: &World) -> (Statement, Case) {
@@ -1468,7 +1674,7 @@ impl<'a> Generator<'a> {
             let case = statement.case();
             let long = case.plain.sql.len() > 700;
             let waits = !long && engine.waits(&case);
-            if !long && (!waits || self.rng.percent(8)) {
+            if !long && (!waits || self.rng.percent(8)) && Self::settled(engine, &statement) {
                 return (statement, case);
             }
         }

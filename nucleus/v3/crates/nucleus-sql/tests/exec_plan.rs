@@ -18,7 +18,10 @@ use nucleus_exec_testkit::values::{Value, context, vector};
 use nucleus_sql::BoundStatement;
 use nucleus_sql::plan::{Making, Plan, Planner, Run};
 
-use oracle::{Answer, Asked, Way, another, answer, bind, catalog, check, drain, function, is_of};
+use oracle::{
+    Answer, Asked, Way, another, answer, bind, catalog, check, check_in_any_order, drain, function,
+    is_of,
+};
 
 const OP_MEM: usize = 1 << 16;
 
@@ -95,6 +98,20 @@ fn whole_statements() {
     }
 }
 
+/// Card C-4c-1: `support/pg17_join.sql`.
+#[test]
+fn joins() {
+    let out = include_str!("support/pg17_join.out");
+    is_of(out, include_str!("support/pg17_join.sql"), 343);
+    let (_, differ) = check_in_any_order(out, &ways);
+    assert!(
+        differ.is_empty(),
+        "{} differ\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+}
+
 #[test]
 fn another_recording() {
     another(&ways);
@@ -104,8 +121,50 @@ fn another_recording() {
 #[test]
 fn what_has_no_operator_yet_says_so() {
     for (sql, what) in [
-        ("SELECT z.id FROM z, z y", "a join"),
-        ("SELECT z.id FROM z JOIN z y ON true", "a join"),
+        (
+            "SELECT z.id FROM z, z y",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z, z y WHERE z.a = y.a",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z CROSS JOIN z y",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON true",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z LEFT JOIN z y ON z.a < y.a",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON z.a < y.id::bigint",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON z.a = 1 AND y.a = 1",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON z.a + y.a = y.b",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON z.a = y.a OR z.b = y.b",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON e('A', z.a) = y.a",
+            "a join without an equality of its two sides",
+        ),
+        (
+            "SELECT z.id FROM z JOIN z y ON z.a = y.a JOIN z w ON w.id = 1",
+            "a join without an equality of its two sides",
+        ),
         ("SELECT a FROM z GROUP BY a", "GROUP BY and aggregates"),
         ("SELECT count(*) FROM z", "GROUP BY and aggregates"),
         ("SELECT 1 FROM z HAVING true", "GROUP BY and aggregates"),
