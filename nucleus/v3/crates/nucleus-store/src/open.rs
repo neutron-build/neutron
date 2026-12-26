@@ -3,7 +3,7 @@
 //! every combination is tested with no I/O" (§2.2; `t_meta_copies`' table
 //! form, §15.1).
 //!
-//! # What the caller does (§14 step 1; card A-7d)
+//! # What the caller does (§14 step 1; `recover::header`)
 //!
 //! The open reads page 0 (the file's first 4096 bytes, §2.1) and the two
 //! replica blocks (§2.4), calls [`locate_page_size`], reads slots 1 and 2
@@ -48,6 +48,8 @@
 //! bytes cannot tell those copies from the file's own (§2.2: "with page 0
 //! invalid a copy of another file's identity cannot be told apart"), so that
 //! identity is the file's, and the newest such copy opens.
+
+use core::fmt;
 
 use crate::meta::{
     BadField, FORMAT_VERSION, Identity, Meta, boot_id_older, check_identity, check_meta,
@@ -116,6 +118,16 @@ pub enum Place {
     Replica(u8),
 }
 
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Place::Page0 => f.write_str("page 0"),
+            Place::Slot(n) => write!(f, "slot {n}"),
+            Place::Replica(q) => write!(f, "the replica block of parity {q}"),
+        }
+    }
+}
+
 /// The metas the open rule selects (§2.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -166,6 +178,35 @@ pub enum OpenCorrupt {
         /// The newest meta's `ckpt_id`, `k`.
         newest: u64,
     },
+}
+
+impl fmt::Display for OpenCorrupt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenCorrupt::NoIdentity => {
+                f.write_str("page 0 is damaged and neither replica block holds a meta")
+            }
+            OpenCorrupt::IdentityConflict => {
+                f.write_str("page 0 is damaged and the metas are of two files")
+            }
+            OpenCorrupt::Refused { place, bad } => {
+                write!(
+                    f,
+                    "{place} is intact, but its {} is {}",
+                    bad.field, bad.value
+                )
+            }
+            OpenCorrupt::EqualBootIds { parity } => write!(
+                f,
+                "the two metas of parity {parity} differ, with one ckpt_id and one boot_id"
+            ),
+            OpenCorrupt::NoCandidate => f.write_str("no meta is left"),
+            OpenCorrupt::MisplacedAhead { ckpt_id, newest } => write!(
+                f,
+                "a misplaced copy of meta {ckpt_id} lies past the newest meta {newest}"
+            ),
+        }
+    }
 }
 
 /// The page size that locates slots 1 and 2 (§2.2): page 0's when page 0 is

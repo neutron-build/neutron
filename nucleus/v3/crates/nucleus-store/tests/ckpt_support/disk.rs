@@ -9,10 +9,10 @@
 //!
 //! A sync covers what was there when it began, and one that fails loses it: no
 //! later sync makes it durable, though a crash may still keep it (the least
-//! ENV-SYNCFAIL-1 promises). A test may run something inside a call, and may
+//! ENV-SYNCFAIL-1 promises), until something newer in its place is durable. A test may run something inside a call, and may
 //! yield in each call that acts, for a harness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +54,8 @@ pub enum Op {
     Lost(Box<Op>),
     /// The exclusive lock of a file was taken, or given back with its handle.
     Lock(usize, bool),
+    /// The shared lock of a file was taken.
+    Shared(usize),
     /// A call that changes nothing, by name: a read, a length, an open, a listing.
     Quiet(&'static str),
     /// The call that was made to fail, and whether it could change anything.
@@ -66,7 +68,12 @@ impl Op {
     pub fn acts(&self) -> bool {
         !matches!(
             self,
-            Op::Quiet(_) | Op::Note(_) | Op::Lost(_) | Op::Failed(_, false) | Op::Lock(..)
+            Op::Quiet(_)
+                | Op::Note(_)
+                | Op::Lost(_)
+                | Op::Failed(_, false)
+                | Op::Lock(..)
+                | Op::Shared(_)
         )
     }
 }
@@ -87,6 +94,8 @@ struct Log {
     during: Vec<(When, Box<dyn FnOnce() + Send>)>,
     /// Called inside each call that acts.
     pause: Option<fn()>,
+    /// Where the page file cannot be read.
+    blind: Vec<u64>,
 }
 
 /// A call to run something in.
@@ -205,6 +214,53 @@ impl LogEnv {
         When::Of(op, at)
     }
 
+    /// Fail the `n`-th call from now on, counted from 0, or none.
+    pub fn fail_after(&self, n: Option<usize>) {
+        let mut l = lock(&self.log);
+        l.fail = n.map(|n| l.calls + n);
+    }
+
+    /// What a process sees of the files now, synced or not.
+    pub fn now_there(&self) -> Files {
+        let read = |path: &str| {
+            let f = self.inner.open(path, OpenMode::Read).unwrap();
+            let mut bytes = vec![0; f.len().unwrap() as usize];
+            assert_eq!(f.read_at(0, &mut bytes).unwrap(), bytes.len());
+            (path.to_string(), bytes)
+        };
+        let mut out = Files::new();
+        for name in self.inner.list_dir("").unwrap() {
+            match self.inner.list_dir(&name) {
+                Ok(inside) => out.extend(inside.iter().map(|n| read(&format!("{name}/{n}")))),
+                Err(_) => out.extend([read(&name)]),
+            }
+        }
+        out
+    }
+
+    /// The same disk, with its log, for another process: no handle is open.
+    pub fn again(&self) -> LogEnv {
+        let env = LogEnv::new(None);
+        let ops = self.ops();
+        for op in &ops {
+            if let Op::CreateDir(dir) = op {
+                env.inner.create_dir(dir).unwrap();
+            }
+        }
+        for (name, bytes) in self.now_there() {
+            let f = env.inner.open(&name, OpenMode::CreateNew).unwrap();
+            f.write_at(0, &bytes).unwrap();
+        }
+        let l = lock(&self.log);
+        *lock(&env.log) = Log {
+            ops,
+            names: l.names.clone(),
+            files: l.files,
+            ..Log::default()
+        };
+        env
+    }
+
     /// Forget the calls that [`LogEnv::fail_next`] would still fail.
     pub fn fail_no_more(&self) {
         lock(&self.log).fail_of.clear();
@@ -213,6 +269,11 @@ impl LogEnv {
     /// The `n`-th call of `op` from now on, counted from 0.
     pub fn next(&self, op: &'static str, n: usize) -> When {
         When::Of(op, lock(&self.log).of.get(op).copied().unwrap_or(0) + n)
+    }
+
+    /// From now on a read of the page file that begins at one of `at` fails.
+    pub fn blind(&self, at: &[u64]) {
+        lock(&self.log).blind = at.to_vec();
     }
 
     /// Yield inside each call that acts, from now on.
@@ -314,6 +375,14 @@ impl LogFile {
 impl File for LogFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {
         enter(&self.log, "read_at", false)?;
+        if self.id == 1 && lock(&self.log).blind.contains(&off) {
+            return Err(EnvError::Io {
+                op: "read_at",
+                path: "blind".into(),
+                kind: std::io::ErrorKind::Other,
+                detail: format!("at {off}"),
+            });
+        }
         self.inner.read_at(off, buf)
     }
 
@@ -349,7 +418,9 @@ impl File for LogFile {
     }
 
     fn lock_shared(&self) -> Result<(), EnvError> {
-        self.inner.lock_shared()
+        enter(&self.log, "lock_shared", false)?;
+        self.inner.lock_shared()?;
+        self.did(Op::Shared(self.id))
     }
 
     fn unlock(&self) -> Result<(), EnvError> {
@@ -365,6 +436,25 @@ impl Drop for LogFile {
 
 /// The files of a disk after a crash, by name.
 pub type Files = BTreeMap<String, Vec<u8>>;
+
+/// A disk that holds `files`, all of it durable. Its random values are those of
+/// every other `LogEnv`: the next creation draws the id of the first one again.
+pub fn disk(files: &Files) -> LogEnv {
+    let env = LogEnv::new(None);
+    let mut dirs = BTreeSet::from([""]);
+    for (name, bytes) in files {
+        if let Some((dir, _)) = name.split_once('/')
+            && dirs.insert(dir)
+        {
+            env.create_dir(dir).unwrap();
+        }
+        let f = env.open(name, OpenMode::CreateNew).unwrap();
+        f.write_at(0, bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    dirs.iter().for_each(|d| env.sync_dir(d).unwrap());
+    env
+}
 
 /// An unsynced operation.
 #[derive(Debug, Clone)]
@@ -389,6 +479,8 @@ pub enum Keep {
     AllTorn(usize),
     /// The `i`-th alone, with every second sector only.
     OnlyTorn(usize),
+    /// Those whose bit is set, the first one's the lowest.
+    These(u64),
 }
 
 /// A log replayed up to a cut.
@@ -467,7 +559,7 @@ impl Crash {
                     }
                 }
             }
-            Op::Quiet(_) | Op::Failed(..) | Op::Note(_) | Op::Lock(..) => {}
+            Op::Quiet(_) | Op::Failed(..) | Op::Note(_) | Op::Lock(..) | Op::Shared(_) => {}
         }
     }
 
@@ -476,10 +568,49 @@ impl Crash {
         let loose = std::mem::take(&mut self.loose);
         for (l, when) in loose.into_iter().zip(std::mem::take(&mut self.when)) {
             if covers(sync, &l, when) {
+                self.supersede(&l);
                 self.apply(&l, false);
             } else {
                 self.loose.push(l);
                 self.when.push(when);
+            }
+        }
+    }
+
+    /// `newer` becomes durable: what an older operation, lost by a failed sync,
+    /// did in the same place is gone for good.
+    fn supersede(&mut self, newer: &Loose) {
+        let loose = std::mem::take(&mut self.loose);
+        for (l, when) in loose.into_iter().zip(std::mem::take(&mut self.when)) {
+            let mut keep = |l| {
+                self.loose.push(l);
+                self.when.push(when);
+            };
+            match (&l, newer) {
+                (Loose::Write(id, off, bytes), Loose::Write(new, at, over)) if id == new => {
+                    let (end, to) = (off + bytes.len() as u64, at + over.len() as u64);
+                    if to <= *off || end <= *at {
+                        keep(l);
+                        continue;
+                    }
+                    if off < at {
+                        keep(Loose::Write(
+                            *id,
+                            *off,
+                            bytes[..(at - off) as usize].to_vec(),
+                        ));
+                    }
+                    if to < end {
+                        keep(Loose::Write(*id, to, bytes[(to - off) as usize..].to_vec()));
+                    }
+                }
+                (Loose::SetLen(id, _), Loose::SetLen(new, _)) if id == new => {}
+                (Loose::Entry(_, from, to), Loose::Entry(_, a, b))
+                    if [Some(to), from.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .all(|n| n == b || Some(n) == a.as_ref()) => {}
+                _ => keep(l),
             }
         }
     }
@@ -524,6 +655,22 @@ impl Crash {
         out
     }
 
+    /// Every set of the operations that are not synced, if they are few; else
+    /// [`Crash::choices`].
+    pub fn subsets(&self) -> Vec<Keep> {
+        if self.loose.len() > 7 {
+            return self.choices(true);
+        }
+        let torn = self
+            .choices(true)
+            .into_iter()
+            .filter(|k| matches!(k, Keep::AllTorn(_)));
+        (0..1 << self.loose.len())
+            .map(Keep::These)
+            .chain(torn)
+            .collect()
+    }
+
     /// The files a crash leaves that keeps `keep`.
     pub fn files(&self, keep: Keep) -> Files {
         let mut after = self.clone();
@@ -536,6 +683,7 @@ impl Crash {
                 Keep::Only(j) => (i == j, false),
                 Keep::AllTorn(j) => (true, i == j),
                 Keep::OnlyTorn(j) => (i == j, true),
+                Keep::These(set) => (set >> i & 1 == 1, false),
             };
             if kept {
                 after.apply(l, torn);

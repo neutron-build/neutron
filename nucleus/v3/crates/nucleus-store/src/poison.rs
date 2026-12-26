@@ -167,14 +167,17 @@ impl StoreError {
     ///   returned to a client (card A-3c), so one that reaches a caller is an
     ///   engine bug. [`Poison::raise`] marks nothing for it.
     /// - [`StoreError::Parameter`] is 22023 (§2.3).
+    /// - The open's refusals (§14 step 1): [`StoreError::NoStore`] is 58030,
+    ///   [`StoreError::LaterFormat`] 55000, [`StoreError::LastImage`] 54000.
     /// - [`StoreError::Stopped`] carries the mark's class.
     pub fn sqlstate(&self) -> Sqlstate {
         match self {
-            StoreError::Io(_) => Sqlstate::IoError,
+            StoreError::Io(_) | StoreError::NoStore(_) => Sqlstate::IoError,
             StoreError::Corrupt(_) => Sqlstate::DataCorrupted,
-            StoreError::ValueTooLarge(_) | StoreError::KeyTooLarge(_) => {
-                Sqlstate::ProgramLimitExceeded
-            }
+            StoreError::ValueTooLarge(_)
+            | StoreError::KeyTooLarge(_)
+            | StoreError::LastImage(_) => Sqlstate::ProgramLimitExceeded,
+            StoreError::LaterFormat { .. } => Sqlstate::ObjectNotInPrerequisiteState,
             StoreError::OutOfRange(_) => ENGINE_INVARIANT,
             StoreError::Parameter(_) => Sqlstate::InvalidParameterValue,
             StoreError::PoolStarved => Sqlstate::OutOfMemory,

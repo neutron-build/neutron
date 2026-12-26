@@ -56,6 +56,28 @@ pub enum StoreError {
     /// table): 58030, or 53100 for `NoSpace`.
     #[error("env: {0}")]
     Env(#[from] nucleus_env::EnvError),
+    /// There is no page file to open (S-STORE §2.3 "What an open does without the
+    /// name"; card A-7d-B2): SQLSTATE 58030. The text lists the unfinished files.
+    #[error("no store: {0}")]
+    NoStore(String),
+    /// A later format version has written to the file (S-STORE §2.2; card
+    /// A-7d-B2): SQLSTATE 55000, for every open. The remedy is that version's build.
+    #[error(
+        "the file was written by a later format version: format_version {format_version} in {place}"
+    )]
+    LaterFormat {
+        /// Where the record is.
+        place: crate::open::Place,
+        /// Its `format_version`.
+        format_version: u32,
+    },
+    /// The newest image is the last one that a file can hold (S-STORE §14 step 1;
+    /// card A-7d-B2): SQLSTATE 54000, for a read-write open only.
+    #[error(
+        "image {0} is the last that this file can hold, so it cannot be opened for writing; \
+         a read-only open still serves all of it"
+    )]
+    LastImage(u64),
     /// An allocation the store makes once, at construction, failed (card
     /// A-3a: `buf::Pool`'s frames and page table): SQLSTATE 53200 (N16).
     #[error("out of memory: {0}")]
