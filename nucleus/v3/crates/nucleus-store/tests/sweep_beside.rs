@@ -5,8 +5,8 @@
 //! left, and every other entry is as the other operations left it.
 //!
 //! No insert writes at or below the watermark (§10.1), so whatever is left there
-//! was passed over. The first test places each case at every step of a sweep;
-//! the second runs several sweeps, inserts and deletes in 400 random orders, one
+//! was passed over. The first two tests place each case at every step of a sweep;
+//! the third runs several sweeps, inserts and deletes in 400 random orders, one
 //! operation at a time, from a stated seed. The races are `sweep_race.rs`'s.
 //!
 //! Mutants FENCE-REREAD, FENCE-REREAD-JUNCTION, FENCE-DONE-BY-PATH.
@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use btree_support::live;
-use btree_wb_support::{Cells, cells_of, invalid, pages_of, store_at_floor};
+use btree_support::{Cell, Shape, live};
+use btree_wb_support::{Cells, build, cells_of, invalid, pages_of, store_at_floor};
 use merge_support::{chill, merge_away, way};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{
@@ -80,6 +80,50 @@ fn world() -> Res<World> {
     if way(&pool, root, &key(N, W))?.len() != 3 {
         return Err(invalid("the tree does not have three levels"));
     }
+    Ok(World {
+        pool,
+        dir,
+        root,
+        kept: Mutex::new(kept),
+        other: AtomicU64::new(0),
+    })
+}
+
+/// A tree of four levels in which a junction walk ends at an inner page (S-STORE
+/// §10.4): the root over two pages, the left one over a page of ten leaves and
+/// one of two, the right one over one of two. The sweep merges the two pages, and
+/// the walk is due. The page of ten is too full to take the next one whole, so
+/// the tree keeps three levels when the merges beside the sweep are done.
+fn tall() -> Res<World> {
+    let (_file, pool) = store_at_floor(300, FANOUT, 3, 4)?;
+    let dir = Directory::create(&pool)?;
+    let mut kept = Keys::new();
+    let mut leaf = |from: u64, news: u64, olds: u64| -> Res<Shape> {
+        let mut cells = Vec::new();
+        for i in 0..news + olds {
+            let ts = if i < news { NEW } else { 4 + 4 * (i % 2) };
+            let key = key(2 * (from + i), ts);
+            if ts > W {
+                kept.insert(key.clone());
+            }
+            let value = live(&[1; 9])?;
+            cells.push(Cell { key, value });
+        }
+        Ok(Shape::leaf(cells))
+    };
+    let before = |u: u64| key(2 * u, u64::MAX);
+    let mut many = Vec::new();
+    for u in (1..109).step_by(12) {
+        many.push((leaf(u, 10, 2)?, before(u + 12)));
+    }
+    let first = Shape::inner(many, leaf(109, 10, 2)?);
+    let (a, b) = (leaf(121, 8, 2)?, leaf(133, 8, 2)?);
+    let second = Shape::inner(vec![(a, before(133))], b);
+    let (c, d) = (leaf(145, 2, 3)?, leaf(157, 2, 3)?);
+    let third = Shape::inner(vec![(c, before(157))], d);
+    let left = Shape::inner(vec![(first, before(121))], second);
+    let right = Shape::inner(vec![], third);
+    let root = build(&pool, &Shape::inner(vec![(left, before(145))], right))?;
     Ok(World {
         pool,
         dir,
@@ -311,15 +355,17 @@ struct Ran {
     /// The case was done there, and a cascade was under way.
     done: bool,
     cascade: bool,
+    /// A junction walk was.
+    junction: bool,
     /// The fence of the way to the step's key is another since.
     moved: bool,
     /// How many entries the pass left at or below the watermark.
     left: usize,
 }
 
-/// One full pass with `case` on `level` before step `n`.
-fn pass(case: Beside, level: usize, n: usize) -> Res<Ran> {
-    let w = Arc::new(world()?);
+/// One full pass over the tree `of` with `case` on `level` before step `n`.
+fn pass(of: fn() -> Res<World>, case: Beside, level: usize, n: usize) -> Res<Ran> {
+    let w = Arc::new(of()?);
     let (mut pos, mut ran) = (SweepPos::start(), Ran::default());
     let mut step = 0;
     loop {
@@ -329,6 +375,7 @@ fn pass(case: Beside, level: usize, n: usize) -> Res<Ran> {
         let was = at.as_ref().map(|at| w.fence(at)).transpose()?;
         if let Some(at) = &at {
             (ran.long, ran.cascade) = (true, pos.cascade.is_some());
+            ran.junction = pos.cascade.as_ref().is_some_and(|c| c.junction);
             if case == Beside::Restarted {
                 chill(&w.pool)?;
                 let (of, at, first) = (Arc::clone(&w), at.clone(), AtomicBool::new(true));
@@ -375,7 +422,7 @@ fn a_pass_misses_no_entry_beside_a_merge_or_a_split() {
     let one = |case: Beside, level: usize| -> Res<Tally> {
         let ([mut done, mut cascades, mut moved], mut missed) = ([0; 3], Vec::new());
         for n in 0.. {
-            let ran = pass(case, level, n)?;
+            let ran = pass(world, case, level, n)?;
             if !ran.long {
                 break;
             }
@@ -413,6 +460,22 @@ fn a_pass_misses_no_entry_beside_a_merge_or_a_split() {
         }
         assert!(wrong.is_empty(), "(step, entries left): {wrong:?}");
     });
+}
+
+/// The same in a junction walk: the page it goes to next takes the one after it,
+/// and then the leaf the next leaf.
+#[test]
+fn a_pass_misses_no_entry_beside_a_junction_walk() {
+    let mut walks = 0;
+    for n in 0.. {
+        let ran = pass(tall, Beside::Twice, 2, n).unwrap();
+        if !ran.long {
+            break;
+        }
+        walks += usize::from(ran.done && ran.junction && ran.moved);
+        assert_eq!(ran.left, 0, "step {n}");
+    }
+    assert!(walks > 0, "no merge came in a junction walk");
 }
 
 /// Numbers from a seed (SplitMix64).
