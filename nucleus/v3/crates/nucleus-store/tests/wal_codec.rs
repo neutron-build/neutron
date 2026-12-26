@@ -71,6 +71,7 @@ const K_COMMIT: u8 = 1;
 const K_CHUNK: u8 = 2;
 const K_MARKER: u8 = 3;
 const K_SEGEND: u8 = 4;
+const K_CLOSE: u8 = 5;
 
 /// Op tags (card A-6a, Work 3).
 const T_CREATE: u8 = 1;
@@ -278,7 +279,7 @@ fn model_payload(body: &Body<'_>) -> Vec<u8> {
             ops.iter().for_each(|op| model_op(&mut out, op));
         }
         Body::CommitMarker { nchunks, .. } => out.extend_from_slice(&nchunks.to_le_bytes()),
-        Body::SegmentEnd => {}
+        Body::SegmentEnd | Body::Close => {}
     }
     out
 }
@@ -290,6 +291,7 @@ fn model_header(rec: &Record<'_>, chain: Chain) -> Hdr {
         Body::Chunk { .. } => (K_CHUNK, 0),
         Body::CommitMarker { commit_ts, .. } => (K_MARKER, commit_ts),
         Body::SegmentEnd => (K_SEGEND, 0),
+        Body::Close => (K_CLOSE, 0),
     };
     let Chain {
         lsn,
@@ -316,11 +318,11 @@ fn model_record(rec: &Record<'_>, chain: Chain) -> Vec<u8> {
     assemble(&model_header(rec, chain), &model_payload(&rec.body))
 }
 
-/// A record's ops (none for a CommitMarker or a SegmentEnd).
+/// A record's ops (none for a CommitMarker, a SegmentEnd or a Close).
 fn ops_of<'r, 'a>(rec: &'r Record<'a>) -> &'r [Op<'a>] {
     match &rec.body {
         Body::Commit { ops, .. } | Body::Chunk { ops, .. } => ops,
-        Body::CommitMarker { .. } | Body::SegmentEnd => &[],
+        Body::CommitMarker { .. } | Body::SegmentEnd | Body::Close => &[],
     }
 }
 
@@ -1424,6 +1426,11 @@ fn wal_malformed() {
         commit_ts: 0,
         ..commit
     };
+    let close = Hdr {
+        kind: K_CLOSE,
+        stamp: 0,
+        ..segend
+    };
     // A Put and a Delete with given flags, presence byte and tail.
     let put = |flags: u8, presence: &[u8]| {
         let mut p = vec![T_PUT];
@@ -1453,7 +1460,12 @@ fn wal_malformed() {
     };
     let cases: Vec<(&str, Hdr, Vec<u8>)> = vec![
         ("kind 0", Hdr { kind: 0, ..commit }, vec![]),
-        ("kind 5", Hdr { kind: 5, ..commit }, vec![]),
+        ("kind 6", Hdr { kind: 6, ..commit }, vec![]),
+        (
+            "a Commit's fields in kind 5",
+            Hdr { kind: 5, ..commit },
+            vec![],
+        ),
         (
             "kind 255",
             Hdr {
@@ -1523,6 +1535,25 @@ fn wal_malformed() {
             vec![],
         ),
         ("SegmentEnd with a payload", segend, vec![0]),
+        ("Close n 1", Hdr { n: 1, ..close }, vec![]),
+        ("Close stamp 1", Hdr { stamp: 1, ..close }, vec![]),
+        (
+            "Close stamp u32::MAX",
+            Hdr {
+                stamp: u32::MAX,
+                ..close
+            },
+            vec![],
+        ),
+        (
+            "Close commit_ts 5",
+            Hdr {
+                commit_ts: 5,
+                ..close
+            },
+            vec![],
+        ),
+        ("Close with a payload", close, vec![0]),
         ("op tag 0", commit, vec![0]),
         ("op tag 7", commit, vec![7]),
         ("op tag 255", commit, vec![255]),
@@ -1683,6 +1714,13 @@ fn wal_malformed() {
             Record {
                 txn: TxnId { boot: 7, n: 1 },
                 body: Body::SegmentEnd,
+            },
+        ),
+        (
+            "Close n 1",
+            Record {
+                txn: TxnId { boot: 7, n: 1 },
+                body: Body::Close,
             },
         ),
         (
@@ -2420,12 +2458,42 @@ fn wal_kind_bytes() {
         (RecordKind::Chunk, K_CHUNK),
         (RecordKind::CommitMarker, K_MARKER),
         (RecordKind::SegmentEnd, K_SEGEND),
+        (RecordKind::Close, K_CLOSE),
     ];
     for (kind, byte) in kinds {
         assert_eq!(kind.byte(), byte);
         assert_eq!(RecordKind::from_byte(byte), Some(kind));
     }
-    for b in (0..=255u8).filter(|b| !(1..=4).contains(b)) {
+    for b in (0..=255u8).filter(|b| !(1..=5).contains(b)) {
         assert_eq!(RecordKind::from_byte(b), None, "byte {b}");
     }
+}
+
+/// A `Close` (§12.2 "The close record"): the model's 57 bytes with stamp 0, read
+/// back as it was; sealed at a place below which not all is durable, it is none.
+#[test]
+fn wal_close_record() {
+    let record = Record {
+        txn: TxnId { boot: 7, n: 0 },
+        body: Body::Close,
+    };
+    let chain = Chain {
+        lsn: 65479,
+        prev_lsn: 65400,
+        prev_crc: 0xDEAD_BEEF,
+        durable_end: 65479,
+    };
+    let sealed = encode(&record).unwrap().seal(chain, &KEY);
+    assert_eq!(sealed.bytes(), model_record(&record, chain));
+    assert_eq!((sealed.bytes().len(), sealed.bytes()[KIND_AT]), (57, 5));
+    let frame = read_frame(sealed.bytes(), &KEY).unwrap();
+    assert_eq!((frame.stamp, frame.kind), (0, K_CLOSE));
+    assert_eq!(decode_body(&frame).unwrap(), record);
+    let early = Chain {
+        durable_end: 65478,
+        ..chain
+    };
+    let sealed = encode(&record).unwrap().seal(early, &KEY);
+    let frame = read_frame(sealed.bytes(), &KEY).unwrap();
+    assert!(is_corrupt(&decode_body(&frame)));
 }

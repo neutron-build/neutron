@@ -639,7 +639,8 @@ fn make(
     commit_ts: u64,
     payload: &[u8],
 ) -> (Vec<u8>, Crafted) {
-    let bytes = assemble(
+    let bytes = stamped(
+        stamp_for(kind.byte()),
         lsn,
         prev.0,
         prev.1,
@@ -673,9 +674,28 @@ fn make_raw(
     commit_ts: u64,
     payload: &[u8],
 ) -> (Vec<u8>, u32) {
-    let bytes = assemble(lsn, prev.0, prev.1, kind, boot, n, commit_ts, payload);
+    let bytes = stamped(
+        stamp_for(kind),
+        lsn,
+        prev.0,
+        prev.1,
+        kind,
+        boot,
+        n,
+        commit_ts,
+        payload,
+    );
     let crc = crc_of(&bytes);
     (bytes, crc)
+}
+
+/// The stamp a crafted record carries: a `Close`'s is 0, any other claims nothing.
+fn stamp_for(kind: u8) -> u32 {
+    if kind == RecordKind::Close.byte() {
+        0
+    } else {
+        u32::MAX
+    }
 }
 
 /// How a walk ended, without the text of a `Malformed` detail: the five
@@ -774,7 +794,8 @@ fn reason_is_a_stop(reason: &StopReason) -> bool {
         | StopReason::Lsn { found: _ }
         | StopReason::OlderBoot { found: _, floor: _ }
         | StopReason::ShortSegment
-        | StopReason::MissingSegment => true,
+        | StopReason::MissingSegment
+        | StopReason::Close { boot: _ } => true,
     }
 }
 
@@ -788,6 +809,7 @@ fn reason_index(reason: &StopReason) -> usize {
         StopReason::OlderBoot { found: _, floor: _ } => 4,
         StopReason::ShortSegment => 5,
         StopReason::MissingSegment => 6,
+        StopReason::Close { boot: _ } => 7,
     }
 }
 
@@ -798,14 +820,15 @@ fn last_is(last: &Last) -> (u64, u32, u32) {
 }
 
 /// The walk's decision for one record against an oracle written from
-/// S-STORE §12.5 (card A-6b, Work 11), 4,608 cases: the target's kind, the
+/// S-STORE §12.5 (card A-6b, Work 11), 6,912 cases: the target's kind, the
 /// context it sits in (first, after a record, after a `SegmentEnd`, after
 /// an exact end), and whether its magic, `len`, CRC, `lsn`, boot id, chain
 /// and body are right. The oracle is a function of the dimension values
 /// alone and calls nothing in `nucleus_store::wal`. LSN-CHECK-SKIP,
 /// BOOT-ID-STOP-SKIP, PREV-CHECK-SKIP, PREV-CRC-UNCHECKED,
 /// PREV-MISMATCH-AS-END, STOP-AFTER-CHAIN, WALK-FIRST-PREV-IGNORED,
-/// WALK-MALFORMED-AS-STOP and SEG-EXACT-NO-HOP fail it.
+/// WALK-MALFORMED-AS-STOP and SEG-EXACT-NO-HOP fail it, and with the `Close`
+/// (card A-7d-W2) CLOSE-APPENDED-BEHIND.
 #[test]
 fn wal_walk_table() {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,16 +853,18 @@ fn wal_walk_table() {
     let mut cases = 0u64;
     // How many cases end each way, and with each stop reason.
     let mut ways: [u64; 5] = [0; 5];
-    let mut stops_by_reason: [u64; 7] = [0; 7];
+    let mut stops_by_reason: [u64; 8] = [0; 8];
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TblKind {
         Commit,
         SegmentEnd,
+        Close,
     }
-    for tbl_kind in [TblKind::Commit, TblKind::SegmentEnd] {
+    for tbl_kind in [TblKind::Commit, TblKind::SegmentEnd, TblKind::Close] {
         let kind = match tbl_kind {
             TblKind::Commit => RecordKind::Commit,
             TblKind::SegmentEnd => RecordKind::SegmentEnd,
+            TblKind::Close => RecordKind::Close,
         };
         for ctx in CTXS {
             for bad_magic in [false, true] {
@@ -908,7 +933,7 @@ fn wal_walk_table() {
                                                     ddl_payload(100, 5)
                                                 },
                                             ),
-                                            TblKind::SegmentEnd => {
+                                            TblKind::SegmentEnd | TblKind::Close => {
                                                 (u64::from(bad_body), 0, Vec::new())
                                             }
                                         };
@@ -939,6 +964,21 @@ fn wal_walk_table() {
                                         // The sentinel: where an accepted target's
                                         // successor lies, naming the target.
                                         let (sentinel_lsn, sentinel) = match tbl_kind {
+                                            // Behind a `Close`:
+                                            // no walk may come to it.
+                                            TblKind::Close => (
+                                                p + 57,
+                                                put_commit(
+                                                    &env,
+                                                    p + 57,
+                                                    (p, crc_of(&bytes)),
+                                                    boot,
+                                                    9,
+                                                    302,
+                                                    80,
+                                                    9,
+                                                ),
+                                            ),
                                             TblKind::Commit => (
                                                 p + 100,
                                                 put_commit(
@@ -996,6 +1036,9 @@ fn wal_walk_table() {
                                             }
                                         } else if bad_body {
                                             Outcome::Malformed { lsn: p }
+                                        } else if tbl_kind == TblKind::Close {
+                                            // Not accepted: the end is its start.
+                                            stop(p, SEG, StopReason::Close { boot })
                                         } else {
                                             // Accepted, then the sentinel, then the
                                             // zeros after it.
@@ -1094,13 +1137,13 @@ fn wal_walk_table() {
             }
         }
     }
-    assert_eq!(cases, 4608);
+    assert_eq!(cases, 6912);
     // Every way of ending is reached, and every stop reason but a hop's
     // two (no case here hops into a missing or short segment).
     assert!(ways[0] > 0 && ways[1] > 0 && ways[2] > 0);
     assert_eq!((ways[3], ways[4]), (0, 0));
     for (r, count) in stops_by_reason.iter().enumerate() {
-        if r < 5 {
+        if r < 5 || r == 7 {
             assert!(*count > 0, "stop reason {r} is never reached");
         } else {
             assert_eq!(*count, 0, "stop reason {r} cannot be reached here");
@@ -1343,6 +1386,13 @@ fn t_wal_malformed() {
             Vec::new(),
         ),
         (
+            "a Close with n 1",
+            RecordKind::Close.byte(),
+            1,
+            0,
+            Vec::new(),
+        ),
+        (
             "a Chunk with a commit_ts",
             RecordKind::Chunk.byte(),
             3,
@@ -1384,7 +1434,7 @@ fn t_wal_malformed() {
         assert_eq!(newest_boot, Some(1), "{what}");
         damaged += 1;
     }
-    assert_eq!(damaged, 6);
+    assert_eq!(damaged, 7);
 }
 
 // ---------------------------------------------------------------------
@@ -2378,6 +2428,13 @@ fn wal_append_errors() {
                 body: Body::SegmentEnd,
             })
             .expect_err("a SegmentEnd")
+        ));
+        assert!(is_invalid(
+            &app.append(&Record {
+                txn: TxnId { boot: 1, n: 0 },
+                body: Body::Close,
+            })
+            .expect_err("a Close")
         ));
         assert!(is_invalid(
             &app.append(&commit(1, 1, 101, &ddl_payload(257, 1)))

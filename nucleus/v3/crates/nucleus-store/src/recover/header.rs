@@ -68,6 +68,10 @@ pub struct Header<F: File> {
     pub file: Arc<F>,
     /// The file's identity, the newest meta and the previous one.
     pub selection: Selection,
+    /// The boot id of every intact meta copy of this file that was read, in whatever
+    /// place it lies: a `Close` of an older boot than one of them does not count
+    /// (S-STORE §12.2 "When it counts"). A list, since serial order has no largest.
+    pub boots: Vec<u32>,
 }
 
 /// A read-write open that has written nothing yet.
@@ -252,7 +256,15 @@ fn choose<F: File>(file: Arc<F>) -> Result<(Header<F>, [MetaPlace; 4]), StoreErr
         place(2 * ps, 1, slot2),
         place(at1, 1, replica1),
     ];
-    Ok((Header { file, selection }, places))
+    let of_file = |m: &Meta| m.identity.creation_uuid == selection.identity.creation_uuid;
+    let copies = places.iter().filter_map(|p| p.found.copy());
+    let boots = copies.filter(of_file).map(|m| m.boot_id).collect();
+    let header = Header {
+        file,
+        selection,
+        boots,
+    };
+    Ok((header, places))
 }
 
 impl<F: File> ReadWrite<F> {

@@ -4,7 +4,9 @@
 //! nothing that an earlier open had given up.
 //!
 //! The page file is a value here: a meta, and the commits its image holds.
-//! A checkpoint is `flip`, `make_durable`, the new meta, `recycle_below`.
+//! A checkpoint is `flip`, `make_durable`, the new meta, `recycle_below`. Some lives
+//! end in a clean close. Every one of these stores is sound, so no pass 1 of theirs
+//! finds a witness behind its end (card A-7d-W2, I-WAL-WITNESS "the guard").
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::indexing_slicing)]
 
@@ -20,7 +22,7 @@ use nucleus_store::wal::segment::create_wal;
 use nucleus_store::wal::walk::{WalkStart, walk};
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
-use recover_support::{Disk, Kept, Rng, S, dir, meta0};
+use recover_support::{Disk, Kept, Rng, S, dir, meta0, seg};
 
 /// A commit as the test made it: its content has a number of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,11 +54,22 @@ struct Seen {
     crossed: u64,
     recycled: u64,
     hops: u64,
+    /// Lives that ended in a `Close`, and pass 1s that ended at one.
+    closes: u64,
+    /// Of these, those with no segment for a `Close`.
+    no_close: u64,
+    at_close: u64,
+    /// Pass 1s that met bytes of a record behind their end.
+    tails: u64,
+    /// Values that hold what a former life had at their very place.
+    old_values: u64,
 }
 
 struct World {
     rng: Rng,
     disk: Disk,
+    /// The WAL's files as the last open found them, given-up records included.
+    old: BTreeMap<String, Vec<u8>>,
     /// The newest meta and the one before it.
     images: Vec<Image>,
     /// Every commit appended that no open has given up, by ts.
@@ -130,6 +143,7 @@ impl World {
         World {
             rng: Rng(seed),
             disk,
+            old: BTreeMap::new(),
             images: vec![Image {
                 meta: meta0(),
                 holds: Vec::new(),
@@ -149,8 +163,12 @@ impl World {
     /// truth up to some ts at or above every acked one.
     fn recover(&mut self) -> Pass1 {
         let image = self.images.last().unwrap().clone();
-        let p = pass1(&self.disk, &image.meta, u64::MAX).unwrap();
+        let boots: Vec<u32> = self.images.iter().map(|i| i.meta.boot_id).collect();
+        let p = pass1(&self.disk, &image.meta, &boots, u64::MAX).unwrap();
         assert!(p.whole().is_ok(), "no damage was done: {}", p.report());
+        assert_eq!(p.unread, []);
+        self.behind(p.end);
+        self.old = self.disk.snapshot();
         if let Some(end) = self.end {
             assert_eq!(p.end, end, "the valid end moved");
         }
@@ -172,6 +190,20 @@ impl World {
         assert_eq!(p.frontier(), last);
         self.truth = found;
         p
+    }
+
+    /// Counts what lies at the valid end and behind it.
+    fn behind(&mut self, end: u64) {
+        let files = self.disk.snapshot();
+        let Some(bytes) = files.get(&seg(end - end % S)) else {
+            return;
+        };
+        let Some(rest) = bytes.get((end % S) as usize..) else {
+            return;
+        };
+        let close = rest.len() >= 57 && rest[36] == 5 && rest[12..20] == end.to_le_bytes();
+        self.seen.at_close += u64::from(close);
+        self.seen.tails += u64::from(!close && rest.iter().any(|b| *b != 0));
     }
 
     /// A crash; half of them cut the power.
@@ -288,6 +320,23 @@ impl World {
                         self.checkpoint(&w, start.boot, t)?;
                     }
                 }
+                15 if self.rng.one_in(4) => {
+                    // The clean close: every commit is durable, and nothing more is
+                    // taken.
+                    let at = w.position()?;
+                    let closed = w.close()?;
+                    // Only at a segment's start can the file be missing.
+                    assert!(closed == Some(at) || closed.is_none() && at % S == 0);
+                    self.seen.no_close += u64::from(closed.is_none());
+                    self.on = self.truth.last().map_or(0, |c| c.ts);
+                    self.seen.closes += 1;
+                    let late = self.truth.len();
+                    let id = self.id();
+                    let e = self.commit(&w, start.boot, n + 1, id, None).unwrap_err();
+                    assert!(matches!(e, StoreError::Invalid(_)), "{e}");
+                    assert_eq!(self.truth.len(), late);
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -298,13 +347,27 @@ impl World {
         self.next_id
     }
 
-    /// A value whose record is short, middling, or as long as one may be.
-    fn value(&mut self) -> Vec<u8> {
+    /// A value whose record is short, middling, or as long as one may be; the record
+    /// goes to `at` or, by a hop, to the next segment. One in three holds the bytes
+    /// that stood at the value's own place when the last open came: there a torn
+    /// write leaves a former life's records behind the end, each in its right place.
+    fn value(&mut self, at: u64) -> Vec<u8> {
         let len = match self.rng.below(4) {
             0 => 0,
             1 => 150,
             _ => self.rng.below(151),
         };
+        if len > 0 && self.rng.one_in(3) {
+            // The header, the op's fields and an 8-byte key lie before the value.
+            let hops = at % S + 83 + len + 58 > S;
+            let from = if hops { at - at % S + S } else { at } + 83;
+            let file = self.old.get(&seg(from - from % S));
+            let o = (from % S) as usize;
+            if let Some(old) = file.and_then(|f| f.get(o..o + len as usize)) {
+                self.seen.old_values += u64::from(old.iter().any(|b| *b != 0));
+                return old.to_vec();
+            }
+        }
         let fill = if self.rng.one_in(3) {
             0
         } else {
@@ -321,7 +384,7 @@ impl World {
         id: u64,
         seq: u32,
     ) -> Result<(), StoreError> {
-        let (key, value) = (id.to_le_bytes(), self.value());
+        let (key, value) = (id.to_le_bytes(), self.value(w.position()? + 4));
         let ops = vec![put(&key, &value)];
         let body = Body::Chunk { seq, ops };
         let txn = TxnId { boot, n };
@@ -337,7 +400,7 @@ impl World {
         id: u64,
         chunks: Option<u32>,
     ) -> Result<u64, StoreError> {
-        let (key, value) = (id.to_le_bytes(), self.value());
+        let (key, value) = (id.to_le_bytes(), self.value(w.position()?));
         let commit_ts = 1;
         let body = match chunks {
             None => Body::Commit {
@@ -421,12 +484,16 @@ fn put<'a>(key: &'a [u8], value: &'a [u8]) -> Op<'a> {
     }
 }
 
-/// How many worlds each test runs.
+/// How many worlds each test runs, if `CRASH_WORLDS` does not say.
 const WORLDS: u64 = 3000;
+
+fn number() -> u64 {
+    std::env::var("CRASH_WORLDS").map_or(WORLDS, |n| n.parse().unwrap())
+}
 
 fn worlds(part: u64, opens_cut: bool) {
     let mut sum = Seen::default();
-    for seed in 0..WORLDS {
+    for seed in 0..number() {
         let mut w = World::new(part << 32 | seed);
         for _ in 0..7 {
             w.life(opens_cut);
@@ -442,6 +509,11 @@ fn worlds(part: u64, opens_cut: bool) {
         sum.crossed += w.seen.crossed;
         sum.recycled += w.seen.recycled;
         sum.hops += w.seen.hops;
+        sum.closes += w.seen.closes;
+        sum.no_close += w.seen.no_close;
+        sum.at_close += w.seen.at_close;
+        sum.tails += w.seen.tails;
+        sum.old_values += w.seen.old_values;
     }
     println!("{sum:?}");
     let all = [
@@ -453,6 +525,10 @@ fn worlds(part: u64, opens_cut: bool) {
         sum.crossed,
         sum.recycled,
         sum.hops,
+        sum.closes,
+        sum.at_close,
+        sum.tails,
+        sum.old_values,
     ];
     assert!(all.iter().all(|n| *n > WORLDS / 20), "too tame: {sum:?}");
 }
@@ -468,12 +544,18 @@ fn nor_when_opens_are_cut() {
 }
 
 /// Damage of a synced WAL, after such lives: below the flip it is always
-/// refused; nothing a salvage serves is wrong, and nothing is written.
+/// refused; nothing a salvage serves is wrong, and nothing is written. Behind the
+/// flip a witness names it, if a record is left that can (card A-7d-W2); the counts
+/// say how many acked commits went in silence, before that card and now.
 #[test]
 fn damage_is_named_or_behind_the_flip() {
     let (mut refused, mut short, mut same) = (0u64, 0u64, 0u64);
+    // Damages behind the flip that lost an acked commit: named, and silent.
+    let mut acks = [0u64; 2];
+    let mut lost = 0u64;
     let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
-    for seed in 0..WORLDS {
+    let worlds = number();
+    for seed in 0..worlds {
         let mut w = World::new(3 << 32 | seed);
         for _ in 0..3 {
             w.life(false);
@@ -514,7 +596,7 @@ fn damage_is_named_or_behind_the_flip() {
                 }
             }
             let before = disk.snapshot();
-            let p = pass1(&disk, &good.meta, u64::MAX).unwrap();
+            let p = pass1(&disk, &good.meta, &[], u64::MAX).unwrap();
             assert_eq!(disk.snapshot(), before);
             assert_eq!(disk.acts(), Vec::<String>::new());
             assert!(p.end <= good.end, "damage made the WAL longer");
@@ -525,6 +607,10 @@ fn damage_is_named_or_behind_the_flip() {
                     Cause::Splice { .. } => "splice",
                     Cause::Malformed { .. } => "malformed",
                     Cause::WalLoss => "loss",
+                    Cause::Lost { end, .. } => {
+                        assert_eq!((*end, p.causes().len()), (p.end, 1));
+                        "witness"
+                    }
                     c => panic!("{c:?}"),
                 };
                 *kinds.entry(kind).or_default() += 1;
@@ -534,6 +620,11 @@ fn damage_is_named_or_behind_the_flip() {
             let markers = kept.iter().filter(|c| c.chunks > 0).count();
             assert_eq!(p.markers.len(), markers);
             assert_eq!(p.frontier(), kept.last().map_or(good.meta.t, |c| c.ts));
+            let witness = matches!(p.causes(), [Cause::Lost { .. }]);
+            if p.reaches(&good.meta) && p.end < good.end && (witness || p.causes().is_empty()) {
+                acks[usize::from(!witness)] += u64::from(p.frontier() < w.need);
+            }
+            lost += u64::from(witness);
             if p.whole().is_err() {
                 refused += 1;
                 continue;
@@ -546,6 +637,11 @@ fn damage_is_named_or_behind_the_flip() {
             }
         }
     }
-    println!("{refused} refused {kinds:?}, {short} cut behind the flip, {same} untouched");
-    assert!(refused > WORLDS && short > WORLDS / 10);
+    println!(
+        "{refused} refused {kinds:?}, {short} cut behind the flip, {same} untouched; behind the \
+         flip, with an acked commit lost: {} named by a witness, {} in silence",
+        acks[0], acks[1]
+    );
+    assert!(refused > worlds && short + lost > worlds / 10);
+    assert!(short > worlds / 40 && acks[0] > acks[1]);
 }

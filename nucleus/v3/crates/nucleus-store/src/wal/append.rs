@@ -139,7 +139,7 @@ where
     /// The stop, once an `Env` call has failed: every later `append` and
     /// `sync` returns that error and makes no `Env` call (§9.2). `Invalid`,
     /// with no I/O and nothing changed, for a record of another boot, a
-    /// `SegmentEnd`, one that `encode` refuses or that is longer than
+    /// `SegmentEnd` or a `Close`, one that `encode` refuses or that is longer than
     /// `wal_seg_size / 4`, and a position whose segment would end past
     /// `u64::MAX`.
     pub fn append(&mut self, rec: &Record<'_>) -> Result<Appended, StoreError> {
@@ -162,6 +162,15 @@ where
         self.writer.commit(self.pos, CommitMode::On)?;
         self.durable = self.pos;
         Ok(self.durable)
+    }
+
+    /// Closes the stream ([`Writer::close`]): syncs it and writes a `Close` behind
+    /// it. Every later append is refused. The answer is the `Close`'s start, or
+    /// `None` if its segment is not there whole.
+    pub fn close(&mut self) -> Result<Option<u64>, StoreError> {
+        let at = self.writer.close()?;
+        self.durable = self.pos;
+        Ok(at)
     }
 
     /// The append position: where the next record goes.
@@ -242,9 +251,12 @@ mod tests {
 
         let mut app = Appender::new(&env, DIR, 1024, 1, at).expect("new");
         assert_eq!(reads(&app), resumed);
-        // A refusal: a well-formed `SegmentEnd`, which only a hop places.
-        let hop = record(1, 0, Body::SegmentEnd);
-        assert!(matches!(app.append(&hop), Err(StoreError::Invalid(_))));
+        // A refusal: a well-formed `SegmentEnd`, which only a hop places, and a
+        // `Close`, which only a close does.
+        for body in [Body::SegmentEnd, Body::Close] {
+            let own = record(1, 0, body);
+            assert!(matches!(app.append(&own), Err(StoreError::Invalid(_))));
+        }
         assert_eq!(reads(&app), resumed);
         // A write that fails, then the stop, before another boot's record is
         // refused.

@@ -22,6 +22,9 @@
 //!   and the zeros could mend it. No magic has a zero byte, so one that is zeroed,
 //!   in part or whole, is none (mutants TRUNC-MAGIC-LATE, TRUNC-MAGIC-TRUSTED).
 //!
+//! - **A `Close` at the valid end goes the same way** (§12.2; mutant CLOSE-KEPT): no
+//!   life appends while it stands.
+//!
 //! The fence (§14 step 1) comes first: [`Whole::truncate`] asks for the
 //! [`Fenced`] that only it gives out (A-7d-B2R-F1). The retire write after a
 //! fall-back (step 4a) is the caller's to make before it calls.
@@ -142,14 +145,16 @@ impl Whole<'_> {
     }
 
     /// The boot id (§14 step 8): the newest, in serial order, of the boot
-    /// checkpoint's `ckpt_id`, one above the meta's `boot_id`, and one above
-    /// the newest record's (mutants BOOT-ID-CKPT-ONLY, BOOT-ID-NO-META-FLOOR).
+    /// checkpoint's `ckpt_id`, one above the meta's `boot_id`, one above the newest
+    /// record's, and one above that of a `Close` at the valid end (mutants
+    /// BOOT-ID-CKPT-ONLY, BOOT-ID-NO-META-FLOOR, CLOSE-BOOT-UNCOUNTED).
     fn boot_id(&self) -> u32 {
         let meta = &self.facts.meta;
         // `epoch` is the low 32 bits of `ckpt_id` (§2.2).
         let ckpt = meta.epoch.wrapping_add(1);
         let records = self.facts.newest_boot.map(|b| b.wrapping_add(1));
-        [Some(meta.boot_id.wrapping_add(1)), records]
+        let close = self.facts.closed().map(|b| b.wrapping_add(1));
+        [Some(meta.boot_id.wrapping_add(1)), records, close]
             .into_iter()
             .flatten()
             .fold(ckpt, |a, b| if boot_id_older(a, b) { b } else { a })

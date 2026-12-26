@@ -395,6 +395,8 @@ fn wal_append_refusals() {
     assert!(is_invalid(
         w.append_commit(&body(0, Body::SegmentEnd), no_ts)
     ));
+    assert!(is_invalid(w.append_commit(&body(0, Body::Close), no_ts)));
+    assert!(is_invalid(w.append_chunk(&body(0, Body::Close))));
     assert!(is_invalid(w.append_chunk(&commit(1, 1, 5, &p))));
     assert!(is_invalid(w.append_chunk(&marker(1))));
     // A ts at the frontier this boot started from.

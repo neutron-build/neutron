@@ -189,6 +189,15 @@ where
         self.call(&Hold::nothing(), || self.writer.commit(end, mode))
     }
 
+    /// The clean close ([`Writer::close`]), of a store in which nothing else runs
+    /// any more: the `Close`'s start, or `None` if none was written.
+    ///
+    /// # Errors
+    /// As [`Writer::close`]'s; the store has failed after any of them.
+    pub fn close(&self) -> Result<Option<u64>, StoreError> {
+        self.call(&Hold::nothing(), || self.writer.close())
+    }
+
     /// The apply frontier has reached `upto` ([`Writer::applied`]).
     ///
     /// # Errors

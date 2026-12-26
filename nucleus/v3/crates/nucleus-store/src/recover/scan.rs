@@ -20,6 +20,11 @@
 //! - **A cut is no valid end.** Only a [`Whole`] is truncated, and only a pass
 //!   1 with no cause gives one, so nothing is cut off behind damage, behind a
 //!   read error, or below `wal_ckpt_end`.
+//! - **The look comes once, behind the coverage check and before step 3b** (§14
+//!   step 3a): at the valid end of a walk without a cause, unless a `Close` that
+//!   counts stands there (§12.2; mutants STAMP-IGNORED, CLOSE-AS-PROOF,
+//!   CLOSE-OVER-NEWER-META). Its witness is a cause whose cut is that end. What it
+//!   could not read is told ([`Pass1::unread`]).
 //! - **The read cut** (§12.5 "Read errors"; row A-6b-F1) is where the walk was
 //!   to read its next record: the end of the last one, or the next segment's
 //!   first LSN after a `SegmentEnd`.
@@ -40,7 +45,8 @@ use std::fmt;
 
 use nucleus_env::{Env, EnvError};
 
-use crate::meta::Meta;
+use super::look::{Unread, Witness, look};
+use crate::meta::{Meta, boot_id_older};
 use crate::store::StoreError;
 use crate::wal::segment::{WalDir, check_seg_size, segment_first};
 use crate::wal::walk::{Accepted, Last, StopReason, WalkEnd, WalkStart, walk};
@@ -123,6 +129,14 @@ pub enum Cause {
     },
     /// The WAL does not cover the image (I-WAL-COVER).
     WalLoss,
+    /// A record behind the valid end says that bytes from there on had been synced,
+    /// and they do not read back (I-WAL-WITNESS).
+    Lost {
+        /// The valid end: the cut.
+        end: u64,
+        /// The record.
+        witness: Witness,
+    },
 }
 
 impl fmt::Display for Cause {
@@ -173,6 +187,12 @@ impl fmt::Display for Cause {
                  its commit_ts {commit_ts}"
             ),
             Cause::WalLoss => write!(f, "WAL loss"),
+            Cause::Lost { end, witness } => write!(
+                f,
+                "synced records are lost behind the valid end {end}: the record at LSN {} of boot \
+                 {} says that everything below {} was durable",
+                witness.lsn, witness.boot, witness.stamped
+            ),
         }
     }
 }
@@ -202,8 +222,11 @@ pub struct Pass1 {
     pub creates: Vec<u64>,
     /// The record of a `DropTree` that pass 2 applies, if there is one.
     pub drops: Option<u64>,
-    /// The bytes of `M`: what pass 1 collected, and its longest record.
+    /// The bytes of `M`: what pass 1 collected, and its longest record. What the
+    /// look held beside them is given back.
     pub charged: u64,
+    /// What the look behind the valid end could not read.
+    pub unread: Vec<Unread>,
     /// In the order they were found.
     causes: Vec<Cause>,
     /// Which check ended the walk at `end`, when nothing else did.
@@ -237,10 +260,18 @@ impl Pass1 {
         )
     }
 
+    /// The boot id of the `Close` that ended the walk (§12.2), if one did.
+    pub(super) fn closed(&self) -> Option<u32> {
+        match self.stop {
+            Some(StopReason::Close { boot }) => Some(boot),
+            _ => None,
+        }
+    }
+
     /// Whether the records reach meta `m`'s flip, by position and by ts. Of the
     /// meta pass 1 started from it is the coverage check (§14 step 3a).
     pub fn reaches(&self, m: &Meta) -> bool {
-        self.end >= m.wal_ckpt_end && self.frontier() >= m.ts_ckpt_hi
+        covers(self.end, self.frontier(), m)
     }
 
     /// The proof of a fall-back from the failed meta `k` to the one this pass 1
@@ -288,15 +319,23 @@ impl Pass1 {
     }
 }
 
-/// Pass 1 from meta `meta` over the WAL of its file. `limit` is the most bytes
-/// it may collect.
+/// Whether a WAL that ends at `end`, with the apply frontier `frontier`, reaches meta
+/// `m`'s flip (§14 step 3a).
+fn covers(end: u64, frontier: u64, m: &Meta) -> bool {
+    end >= m.wal_ckpt_end && frontier >= m.ts_ckpt_hi
+}
+
+/// Pass 1 from meta `meta` over the WAL of its file. `boots` are the boot ids of the
+/// file's metas ([`Header::boots`](super::header::Header::boots)), whichever of them
+/// `meta` is: a `Close` that is older than one of them does not count. `limit` is the
+/// most bytes it may hold.
 ///
 /// # Errors
 /// [`StoreError::OutOfMemory`] (53200) when `limit` is reached;
 /// [`StoreError::Corrupt`] for a `wal_start_lsn` no segment holds;
 /// [`StoreError::Invalid`] for a `wal_seg_size` that the open rule refuses. Any
 /// other finding is a [`Cause`].
-pub fn pass1<E: Env>(env: &E, meta: &Meta, limit: u64) -> Result<Pass1, StoreError> {
+pub fn pass1<E: Env>(env: &E, meta: &Meta, boots: &[u32], limit: u64) -> Result<Pass1, StoreError> {
     let seg_size = u64::from(meta.identity.wal_seg_size);
     check_seg_size(seg_size)?;
     let start = WalkStart::from_meta(meta);
@@ -311,6 +350,7 @@ pub fn pass1<E: Env>(env: &E, meta: &Meta, limit: u64) -> Result<Pass1, StoreErr
     }
     let mut causes = Vec::new();
     let mut bound = None;
+    let mut unread = Vec::new();
     loop {
         let mut facts = Facts::new(meta, seg_size, limit, bound);
         let dir = WalDir::of(&meta.identity);
@@ -378,6 +418,22 @@ pub fn pass1<E: Env>(env: &E, meta: &Meta, limit: u64) -> Result<Pass1, StoreErr
                 },
             },
         };
+        // Step 3a: the coverage, which is a cause below, then the look. A walk that is
+        // made again has a cause already.
+        let frontier = facts.largest_ts.unwrap_or(0).max(meta.t);
+        let counts = match stop {
+            Some(StopReason::Close { boot }) => !boots.iter().any(|b| boot_id_older(boot, *b)),
+            _ => false,
+        };
+        if causes.is_empty() && stop.is_some() && covers(end, frontier, meta) && !counts {
+            let floor = facts.last.map_or(meta.boot_id, |last| last.boot);
+            let room = limit.saturating_sub(facts.charged);
+            let looked = look(env, dir, seg_size, end, floor, room)?;
+            unread = looked.unread;
+            if let Some(witness) = looked.witness {
+                causes.push(Cause::Lost { end, witness });
+            }
+        }
         // Step 3b, over the records below the cut.
         if let Some((cause, commit_lsn)) = facts.failing.take() {
             causes.push(cause);
@@ -395,6 +451,7 @@ pub fn pass1<E: Env>(env: &E, meta: &Meta, limit: u64) -> Result<Pass1, StoreErr
             creates: facts.creates,
             drops: facts.drops,
             charged: facts.charged,
+            unread,
             causes,
             stop,
         };
@@ -525,7 +582,8 @@ impl Facts {
             return self.halt(Halt::Malformed(lsn, detail));
         }
         match &a.record.body {
-            Body::SegmentEnd => {}
+            // The walk hands no `Close` out: it ends there.
+            Body::SegmentEnd | Body::Close => {}
             Body::Commit { commit_ts, ops } => {
                 self.largest_ts = self.largest_ts.max(Some(*commit_ts));
                 if *commit_ts > self.t {

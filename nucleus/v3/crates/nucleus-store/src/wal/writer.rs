@@ -24,7 +24,8 @@
 //! | `handles` | the open segments, which of them this boot made usable, and the failure of a making or a rename: the **turn** of `wal/` | one segment's [`ensure_segment`], one recycling rename with its directory sync, or one `open` for a sync |
 //!
 //! Two nestings: `order` then `section`, and `handles` then `section` (a
-//! rename reads the append position inside its turn). `section` is a leaf, so
+//! rename reads the append position inside its turn, and a clean close reserves
+//! its `Close` there). `section` is a leaf, so
 //! neither closes a ring. A thread waits only in [`Writer::commit`] and in an
 //! append that finds the buffer full, holding no lock of the writer.
 //!
@@ -130,6 +131,13 @@
 //!   the store's other queues, are the caller's ([`crate::wal::store`],
 //!   [`crate::ckpt`]; mutant WAL-ERR-NOT-POISON).
 //!
+//! - **The `Close` is the last record** (§12.4 "A clean close"; I-WAL-CLOSE).
+//!   [`Writer::close`] reserves it in one hold of `handles` and, inside it, one of
+//!   `section`, at a position below which all is durable, and that hold closes the
+//!   section: no reservation (mutant CLOSE-NOT-LAST) and no recycling rename comes
+//!   after it. A writer that has stopped, or whose store has failed, writes none
+//!   (mutant CLOSE-AFTER-STOP).
+//!
 //! # Cost
 //!
 //! An append encodes the record and takes the CRC of its payload before it
@@ -161,7 +169,8 @@ use crate::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
 use crate::wal::append::{Appended, Resume};
 use crate::wal::record::SEGMENT_END_LEN;
 use crate::wal::segment::{
-    WalDir, check_seg_size, ensure_segment, recycle_lowest, segment_first, segment_path,
+    WalDir, check_seg_size, ensure_segment, existing_segment, recycle_lowest, segment_first,
+    segment_path,
 };
 use crate::wal::{Body, Chain, Record, TxnId, Unsealed, encode, max_record_len, place};
 use nucleus_env::{Env, EnvError, File, OpenMode};
@@ -277,6 +286,8 @@ struct Section {
     /// How many of `flights`, from the front, are claimed: a claim takes
     /// the lowest unclaimed one, so the claimed are a prefix.
     claimed: usize,
+    /// The clean close has begun: nothing is reserved any more.
+    closed: bool,
 }
 
 /// What a reservation does to the open-chunk set.
@@ -478,6 +489,7 @@ where
                 flipping: false,
                 flights: VecDeque::new(),
                 claimed: 0,
+                closed: false,
             }),
             queue: Mutex::new(Queue {
                 written: at.append_pos,
@@ -636,8 +648,8 @@ where
     /// Appends `rec` as it is, at its own `commit_ts`: the append of the
     /// serial driver [`Appender`](crate::wal::append::Appender), its one
     /// caller. The stop comes first, then the refusals, the admission and the
-    /// reservation of any other append; a `SegmentEnd` is `Invalid`, since
-    /// only a hop places one.
+    /// reservation of any other append; a `SegmentEnd` and a `Close` are
+    /// `Invalid`, since only a hop and [`Writer::close`] place them.
     ///
     /// It takes the I-WAL-TS-ORDER section for no kind of record, so nothing
     /// checks a `commit_ts` against the one before it and `ts_hi` does not
@@ -648,9 +660,9 @@ where
     /// written past them breaks I-WAL-TS-ORDER and §12.6's replay start.
     pub(crate) fn append_as_is(&self, rec: &Record<'_>) -> Result<Appended, StoreError> {
         self.check()?;
-        if matches!(rec.body, Body::SegmentEnd) {
+        if matches!(rec.body, Body::SegmentEnd | Body::Close) {
             return Err(invalid(
-                "a SegmentEnd is placed by the writer, never appended by a caller",
+                "a SegmentEnd or a Close is placed by the writer, never appended by a caller",
             ));
         }
         let bytes = self.encode(rec)?;
@@ -728,6 +740,7 @@ where
         let len = rec.len() as u64;
         let mut s = self.section.lock()?;
         // Every refusal comes first: an entry is all of it or none.
+        s.open_for("a record")?;
         let placed = place(s.pos, len, self.seg_size)?;
         let end = placed
             .lsn
@@ -1105,7 +1118,11 @@ where
             self.check()?;
             let mut h = self.handles.lock()?;
             h.check()?;
-            let pos = self.position()?;
+            let pos = {
+                let s = self.section.lock()?;
+                s.open_for("a recycling")?;
+                s.pos
+            };
             let one = recycle_lowest(&*self.env, self.dir, self.seg_size, bound, pos, || {
                 self.marked()
             });
@@ -1116,6 +1133,90 @@ where
             Ok(())
         })?;
         Ok(renamed)
+    }
+
+    /// The clean close (§12.4 "A clean close"): makes all that was appended
+    /// durable, writes a `Close` behind it and syncs that. From its reservation on
+    /// every append and every recycling is refused. The answer is the `Close`'s
+    /// start.
+    ///
+    /// `None` if the file of the segment at the append position is missing or short:
+    /// no `Close` is written, nothing is made, and that is no error. A life that has
+    /// appended nothing may be the first here to write into that segment, so its two
+    /// syncs come before the `Close` as they come before any first write (§12.5).
+    ///
+    /// The caller has ended whatever appends. An append that comes all the same is
+    /// before the `Close` or refused.
+    ///
+    /// # Errors
+    /// The stop or the store's mark, and then no `Close` is written; a failure of
+    /// the environment's, after which the file may hold one, whole or torn: no
+    /// open's verdict depends on it. `Invalid` for a second close.
+    pub fn close(&self) -> Result<Option<u64>, StoreError> {
+        let record = encode(&Record {
+            txn: TxnId {
+                boot: self.boot,
+                n: 0,
+            },
+            body: Body::Close,
+        })?;
+        loop {
+            // The stop comes first; and out here a refusal stops nothing.
+            self.check()?;
+            let at = {
+                let s = self.section.lock()?;
+                s.open_for("a second close")?;
+                s.pos
+            };
+            self.commit(at, CommitMode::On)?;
+            let mut out = None;
+            self.guarded(|| {
+                out = self.close_at(at, &record)?;
+                Ok(())
+            })?;
+            if let Some(closed) = out {
+                return Ok(closed);
+            }
+        }
+    }
+
+    /// One try of [`Writer::close`] at the position `at`, below which all is
+    /// durable: `None` if the position has moved on.
+    fn close_at(&self, at: u64, record: &Unsealed) -> Result<Option<Option<u64>>, StoreError> {
+        let seg = segment_first(at, self.seg_size);
+        self.check()?;
+        let (file, bytes) = {
+            // Held over the reservation, so that no rename runs beside it.
+            let mut h = self.handles.lock()?;
+            h.check()?;
+            self.marked()?;
+            let file = if h.ensured.contains(&seg) {
+                h.files.get(&seg).cloned()
+            } else {
+                let there = existing_segment(&*self.env, self.dir, self.seg_size, seg);
+                if let Err(StoreError::Env(e)) = &there {
+                    h.failed = Some(e.clone());
+                }
+                there?.map(Arc::new)
+            };
+            let mut s = self.section.lock()?;
+            s.open_for("a second close")?;
+            if s.pos != at {
+                return Ok(None);
+            }
+            s.closed = true;
+            let Some(file) = file else {
+                return Ok(Some(None));
+            };
+            // The stamp is 0: `at` is durable.
+            let sealed = record.clone().seal(s.chain(at, at), self.dir.key());
+            (file, sealed.into_bytes())
+        };
+        self.check()?;
+        file.write_at(at - seg, &bytes)?;
+        self.check()?;
+        file.sync_data()?;
+        Ok(Some(Some(at)))
     }
 
     /// The append position (§12.4). It reports, and does not look at the
@@ -1208,6 +1309,14 @@ impl Section {
                 self.dropped = a.ts;
             }
         }
+    }
+
+    /// Refuses `what` once the clean close has reserved its `Close`.
+    fn open_for(&self, what: &str) -> Result<(), StoreError> {
+        if self.closed {
+            return Err(invalid(format!("{what} after the clean close")));
+        }
+        Ok(())
     }
 
     /// The chain fields of a record reserved at `lsn` now, and the `durable_end`
