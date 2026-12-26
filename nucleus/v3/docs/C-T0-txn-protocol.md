@@ -199,7 +199,7 @@ Apply maps `Write {key_changed}` and `Delete {moved}` accordingly. The payload b
 - **Tags 6–8:**
   - **6, provisional live:** `txn (u32 boot, u64 n)`, `seq u32`, `data_seq u32`, `flags u8` (bit 0 = `key_changed`), then the value bytes;
   - **7, provisional tombstone:** `txn`, `seq`, `data_seq`, `flags` (bit 0 = `moved`);
-  - **8, provisional live in an overflow chain:** `txn`, `seq`, `data_seq`, `flags`, `len u64`, `first LPID u64`.
+  - **8, provisional live in an overflow chain:** `txn`, `seq`, `data_seq`, `flags`, then the chain's reference: `len u64`, `first LPID u64`, `value_check u32` (S-STORE §6.7, §7.3; card S-OMEGA-7). A conversion copies the reference whole.
 
 **Meaning.** A provisional entry of owner `T` on `k` is `T`'s current top data layer for `k`.
 - **To `T`** it is an own layer (§2.1).
