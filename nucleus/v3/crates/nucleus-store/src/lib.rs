@@ -99,9 +99,9 @@
 //!   (§4.2), the free set in memory (§4.3) and slot reuse (§4.4, §4.5) (card
 //!   A-3c); step 2 writes image `k`'s map and free set (`Pool::step2_map`,
 //!   `Pool::step2_free`, card A-7b), which no meta names yet: A-7c;
-//! - the file header is encoded and selected (`meta`, `open`) but never
-//!   written or read: A-7c (step 4's meta write), A-7d (the open, which loads
-//!   the free set with `freeset::read_free_set`);
+//! - the file header is encoded and selected (`meta`, `open`), written
+//!   by the checkpoint (`ckpt`, card A-7c) and read by the open's first step
+//!   (`recover::header`, card A-7d-B2); the open's other steps: A-7d-C to A-7d-H;
 //! - `buf` (card A-3c): in a pool built with `Pool::new`, dirty victims are
 //!   not evicted, so a pool whose unpinned frames are all dirty answers
 //!   `PoolStarved` (§5.2), for good: such a pool writes none (a write-back

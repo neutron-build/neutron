@@ -9,10 +9,10 @@
 
 mod ckpt_support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use ckpt_support::disk::{Crash, Files, Keep, LogEnv, Note, Op, When};
+use ckpt_support::disk::{Crash, Files, Keep, LogEnv, Note, Op, When, disk};
 use ckpt_support::judge::{self, Tree};
 use ckpt_support::known::Known;
 use ckpt_support::work::{FANOUT, OPTIONS, SEG, Work, oracle};
@@ -48,25 +48,6 @@ fn replayed(ops: &[Op]) -> (Crash, Known) {
         known.step(op);
     }
     (crash, known)
-}
-
-/// A disk that holds `files`, all of it durable. Its random values are those of
-/// every other `LogEnv`: the next creation draws the id of the first one again.
-fn disk(files: &Files) -> LogEnv {
-    let env = LogEnv::new(None);
-    let mut dirs = BTreeSet::from([""]);
-    for (name, bytes) in files {
-        if let Some((dir, _)) = name.split_once('/')
-            && dirs.insert(dir)
-        {
-            env.create_dir(dir).unwrap();
-        }
-        let f = env.open(name, OpenMode::CreateNew).unwrap();
-        f.write_at(0, bytes).unwrap();
-        f.sync_all().unwrap();
-    }
-    dirs.iter().for_each(|d| env.sync_dir(d).unwrap());
-    env
 }
 
 /// All that `before` holds, but the lock's file, is in `after` as it was.
@@ -243,8 +224,13 @@ fn another_one_at_each_call() {
             let none = matches!(open, Err(EnvError::NotFound { .. }));
             if beside.is_some() {
                 assert!(locked, "call {n}: {open:?}");
-                let first = first.err().map(|e| e.sqlstate());
-                assert_eq!(first, Some(Sqlstate::IoError), "call {n}");
+                // Of the page file, not of the lock's file, which both may have
+                // tried to make (card A-7d-B-F1; mutant LOCK-RACE-LOST).
+                let first = first.err();
+                assert!(
+                    matches!(&first, Some(StoreError::Env(EnvError::AlreadyExists { path })) if path == PAGE_FILE),
+                    "call {n}: {first:?}"
+                );
                 // It looks under the lock, so it has made nothing.
                 assert!(!env.ops()[then..].iter().any(Op::acts), "call {n}");
                 return "makes it";

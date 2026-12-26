@@ -140,6 +140,15 @@ fn sqlstate_table() {
         (Restart(nucleus_store::buf::Restart::FlipPending), "XX000"),
         (Internal("x".into()), "XX000"),
         (Parameter("x".into()), "22023"),
+        (NoStore("x".into()), "58030"),
+        (
+            LaterFormat {
+                place: nucleus_store::open::Place::Page0,
+                format_version: 2,
+            },
+            "55000",
+        ),
+        (LastImage(9), "54000"),
         (Stopped(S::InternalError), "XX000"),
         (Stopped(S::DataCorrupted), "XX001"),
         (Stopped(S::IoError), "58030"),
@@ -167,6 +176,9 @@ fn sqlstate_table() {
             | Restart(_)
             | Internal(_)
             | Parameter(_)
+            | NoStore(_)
+            | LaterFormat { .. }
+            | LastImage(_)
             | Stopped(_) => true,
         };
         assert!(listed);

@@ -54,7 +54,7 @@
 //! checkpoint runs, since nothing here starts one by itself; the open, which
 //! makes a [`Checkpointer`] from the meta it opened and whose first checkpoint
 //! is the boot's (§14 step 8; A-7d-E), and which makes a file's name again
-//! (§14 step 1; A-7d-B2).
+//! (§14 step 1; `recover::header`).
 
 use nucleus_env::{Env, EnvError, File, OpenMode};
 
@@ -676,7 +676,7 @@ fn create_with<E: Env, P: Primitives>(
 
 /// The creation lock (§2.3), held until the answer is dropped: an exclusive lock
 /// on [`CREATION_LOCK`], which is made if it is missing.
-fn creation_lock<E: Env>(env: &E) -> Result<E::File, StoreError> {
+pub(crate) fn creation_lock<E: Env>(env: &E) -> Result<E::File, StoreError> {
     let open = |mode| env.open(CREATION_LOCK, mode);
     let file = match open(OpenMode::ReadWrite) {
         Err(EnvError::NotFound { .. }) => match open(OpenMode::CreateNew) {
