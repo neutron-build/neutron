@@ -1,10 +1,6 @@
-#![allow(dead_code)]
-// The two test binaries (latch and harness_selftest) each include this
-// module and use a subset of it, so the rest would warn as dead code in
-// each (the precedent is crates/nucleus-env/tests/common/mod.rs).
-
 //! The interleaving harness (card A-4c0; S-STORE §15 "The interleaving
-//! harness").
+//! harness"), for tests alone: a dev-dependency of the crates whose tests use
+//! it, and of nothing else.
 //!
 //! S-STORE §15: "A test that runs under it runs the store's own code under a
 //! model checker that chooses which thread runs at every lock, wait,

@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod ckpt_support;
-mod harness;
+use nucleus_store_testkit as harness;
 mod wal_common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

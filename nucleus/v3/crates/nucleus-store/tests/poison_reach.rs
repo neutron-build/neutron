@@ -29,7 +29,7 @@
 //!   MapInner's latch that it takes for the last image's ref (card A-7b).
 //!   Mutants IMAGE-REF-UNCHECKED, WALK-MISSES-CELLS.
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::cell::Cell;

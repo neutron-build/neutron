@@ -30,7 +30,7 @@
 mod btree_support;
 mod btree_wb_support;
 mod drop_support;
-mod harness;
+use nucleus_store_testkit as harness;
 mod root_ops;
 mod scope_support;
 mod wb_support;

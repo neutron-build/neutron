@@ -18,7 +18,7 @@
 
 mod btree_support;
 mod btree_wb_support;
-mod harness;
+use nucleus_store_testkit as harness;
 mod root_ops;
 mod root_support;
 mod scope_support;

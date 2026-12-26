@@ -56,7 +56,7 @@
 //! No test here reads a clock, sleeps or waits with a timeout: every bound
 //! is a count, and the only spin is through `yield_now`.
 
-mod harness;
+use nucleus_store_testkit as harness;
 
 use std::fmt;
 use std::io::ErrorKind;

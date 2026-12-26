@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wal_common;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -19,8 +19,8 @@ use nucleus_store::StoreError;
 use nucleus_store::latch::{Holders, Kind, Latch, LatchGuard, Mode, TryLatch};
 use nucleus_store::sync::{Condvar, Mutex};
 
-use crate::harness::Harness;
-use crate::harness::monitor::{Id, Outcome, Request, check_trace};
+use crate::Harness;
+use crate::monitor::{Id, Outcome, Request, check_trace};
 
 /// The stamps of one acquire (W2): the arrival's and the grant's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

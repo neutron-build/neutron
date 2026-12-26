@@ -20,7 +20,7 @@
 //! boundary variant), EVICT-SKIP-DIRTY, POOL-GROW (`row_i_pool_bound_e4`);
 //! KEPT-NO-UNHELD (`kept_write_wakes_waiter`, card A-3c-C, Work 11.4).
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::collections::BTreeSet;

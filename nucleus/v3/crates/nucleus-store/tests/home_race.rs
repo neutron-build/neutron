@@ -23,7 +23,7 @@
 //!   that a wait nobody ends is a failure and no hang. Mutants
 //!   G-HOMES-SKIP-BUSY, G-HOMES-BEFORE-WALK, G-HOMES-PIN-KEPT.
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::collections::BTreeSet;
