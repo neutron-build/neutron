@@ -78,6 +78,10 @@ pub enum StoreError {
          a read-only open still serves all of it"
     )]
     LastImage(u64),
+    /// The file is sound, and opening it needs a part of recovery that this build
+    /// does not have (card A-7d-E): SQLSTATE 0A000. The open has written nothing.
+    #[error("this build cannot recover the store: {0}")]
+    NotBuilt(String),
     /// An allocation the store makes once, at construction, failed (card
     /// A-3a: `buf::Pool`'s frames and page table): SQLSTATE 53200 (N16).
     #[error("out of memory: {0}")]

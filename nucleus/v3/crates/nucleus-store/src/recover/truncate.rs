@@ -20,11 +20,13 @@
 //!   with a sync of its own, unless the walk stopped at the magic: no mix of
 //!   zeros and a wrong magic is a right one (mutant TRUNC-MAGIC-LATE).
 //!
-//! The caller has made the fence (§14 step 1), and the retire write after a
-//! fall-back (step 4a), before it calls.
+//! The fence (§14 step 1) comes first: [`Whole::truncate`] asks for the
+//! [`Fenced`] that only it gives out (A-7d-B2R-F1). The retire write after a
+//! fall-back (step 4a) is the caller's to make before it calls.
 
 use nucleus_env::{Env, File, OpenMode};
 
+use super::header::Fenced;
 use super::scan::Whole;
 use crate::meta::boot_id_older;
 use crate::store::StoreError;
@@ -49,28 +51,59 @@ pub struct WriterStart {
 }
 
 impl Whole<'_> {
-    /// Truncates the WAL at the valid end, durably.
+    /// Refuses a valid end that leaves a tail in which no record fits: only a
+    /// faulty writer leaves one (§12.2), and its records may go on in the next
+    /// segment. [`Pass1::whole`](super::scan::Pass1::whole) asks, so before an
+    /// open's first write (A-7d-C-F5).
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`].
+    pub(super) fn check_tail(&self) -> Result<(), StoreError> {
+        let end = self.facts.end;
+        let seg_size = u64::from(self.facts.meta.identity.wal_seg_size);
+        let left = seg_size - (end - segment_first(end, seg_size));
+        if left < SEGMENT_END_LEN {
+            return Err(StoreError::Corrupt(format!(
+                "the WAL's valid end {end} leaves {left} bytes of its segment, fewer than a \
+                 SegmentEnd (S-STORE §12.2)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Truncates the WAL at the valid end, durably. `_fence` is the proof that
+    /// this open may write.
     ///
     /// # Errors
     /// [`StoreError::Env`], with the truncation in part done: the open fails
     /// and writes nothing more, and the next one ends its walk at the same
-    /// place. [`StoreError::Corrupt`], before anything is written, when the
-    /// valid end leaves a tail in which no record fits: only a faulty writer
-    /// leaves one (§12.2), and its records may go on in the next segment.
-    pub fn truncate<E: Env>(self, env: &E) -> Result<WriterStart, StoreError> {
+    /// place. [`StoreError::Corrupt`], before anything is written, for a tail in
+    /// which no record fits.
+    pub fn truncate<E: Env>(
+        self,
+        env: &E,
+        _fence: &Fenced<E::File>,
+    ) -> Result<WriterStart, StoreError> {
+        self.cut(env)
+    }
+
+    /// [`Whole::truncate`] of a WAL that has no page file (`test-hooks` only).
+    ///
+    /// # Errors
+    /// As [`Whole::truncate`].
+    #[cfg(feature = "test-hooks")]
+    pub fn truncate_for_tests<E: Env>(self, env: &E) -> Result<WriterStart, StoreError> {
+        self.cut(env)
+    }
+
+    fn cut<E: Env>(self, env: &E) -> Result<WriterStart, StoreError> {
         let meta = &self.facts.meta;
         let end = self.facts.end;
         let seg_size = u64::from(meta.identity.wal_seg_size);
         let dir = WalDir::of(&meta.identity);
         let segment = segment_first(end, seg_size);
         let at = end - segment;
-        if seg_size - at < SEGMENT_END_LEN {
-            return Err(StoreError::Corrupt(format!(
-                "the WAL's valid end {end} leaves {} bytes of its segment, fewer than a \
-                 SegmentEnd (S-STORE §12.2)",
-                seg_size - at
-            )));
-        }
+        self.check_tail()?;
         let start_segment = segment_first(meta.wal_start_lsn, seg_size);
         let segments = list_segments(env, dir, seg_size)?;
 

@@ -61,6 +61,9 @@ pub enum Sqlstate {
     ObjectInUse,
     /// 22023, invalid parameter value.
     InvalidParameterValue,
+    /// 0A000, feature not supported: this build has no code for what the file
+    /// needs (card A-7d-E).
+    FeatureNotSupported,
 }
 
 impl Sqlstate {
@@ -77,6 +80,7 @@ impl Sqlstate {
             Sqlstate::ObjectNotInPrerequisiteState => "55000",
             Sqlstate::ObjectInUse => "55006",
             Sqlstate::InvalidParameterValue => "22023",
+            Sqlstate::FeatureNotSupported => "0A000",
         }
     }
 
@@ -115,7 +119,8 @@ impl Sqlstate {
             Sqlstate::ProgramLimitExceeded
             | Sqlstate::ObjectNotInPrerequisiteState
             | Sqlstate::ObjectInUse
-            | Sqlstate::InvalidParameterValue => 0,
+            | Sqlstate::InvalidParameterValue
+            | Sqlstate::FeatureNotSupported => 0,
         }
     }
 
@@ -169,6 +174,7 @@ impl StoreError {
     /// - [`StoreError::Parameter`] is 22023 (§2.3).
     /// - The open's refusals (§14 step 1): [`StoreError::NoStore`] is 58030,
     ///   [`StoreError::LaterFormat`] 55000, [`StoreError::LastImage`] 54000.
+    /// - [`StoreError::NotBuilt`] is 0A000 (card A-7d-E).
     /// - [`StoreError::Stopped`] carries the mark's class.
     pub fn sqlstate(&self) -> Sqlstate {
         match self {
@@ -180,6 +186,7 @@ impl StoreError {
             StoreError::LaterFormat { .. } => Sqlstate::ObjectNotInPrerequisiteState,
             StoreError::OutOfRange(_) => ENGINE_INVARIANT,
             StoreError::Parameter(_) => Sqlstate::InvalidParameterValue,
+            StoreError::NotBuilt(_) => Sqlstate::FeatureNotSupported,
             StoreError::PoolStarved => Sqlstate::OutOfMemory,
             StoreError::Invalid(_) | StoreError::Poisoned(_) | StoreError::Internal(_) => {
                 ENGINE_INVARIANT

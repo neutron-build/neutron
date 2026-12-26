@@ -215,7 +215,7 @@ impl World {
             } else if self.rng.one_in(12) {
                 self.disk.fail_in(self.rng.below(6) as usize);
             }
-            match p.whole().unwrap().truncate(&self.disk) {
+            match p.whole().unwrap().truncate_for_tests(&self.disk) {
                 Ok(s) => start = Some(s),
                 Err(e) => {
                     assert!(matches!(e, StoreError::Env(_)), "{e}");
