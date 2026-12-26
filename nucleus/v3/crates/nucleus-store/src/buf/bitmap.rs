@@ -50,6 +50,15 @@ fn low(n: u64) -> u32 {
     u32::try_from(n % BITS).unwrap_or(u32::MAX)
 }
 
+/// The mask of word `w`'s bits below `len`.
+pub(crate) fn below(w: u64, len: u64) -> u64 {
+    match len.checked_sub(w.saturating_mul(BITS)) {
+        None | Some(0) => 0,
+        Some(n) if n >= BITS => u64::MAX,
+        Some(n) => (1u64 << n) - 1,
+    }
+}
+
 impl Bitmap {
     /// A bitmap of `len` clear bits.
     ///
@@ -168,6 +177,20 @@ impl Bitmap {
         let at = usize::try_from(w).map_err(|_| past_usize())?;
         *self.words.get_mut(at).ok_or_else(past)? = bits;
         Ok(())
+    }
+
+    /// The bits that are clear, as a bitmap of `len` bits, at least as many as
+    /// this one covers; those past this one's are clear in the answer too (card
+    /// A-7d-A).
+    ///
+    /// # Errors
+    /// As [`Bitmap::with_len`].
+    pub(crate) fn inverted(&self, len: u64) -> Result<Bitmap, StoreError> {
+        let mut out = Bitmap::with_len(len)?;
+        for (w, (to, from)) in (0..).zip(out.words.iter_mut().zip(&self.words)) {
+            *to = !from & below(w, self.len);
+        }
+        Ok(out)
     }
 
     /// Clear every bit, keeping the length: allocates nothing.

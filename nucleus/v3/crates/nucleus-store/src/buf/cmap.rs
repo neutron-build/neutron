@@ -520,19 +520,85 @@ impl<P: Primitives> CurrentMap<P> {
         geom: MapGeometry,
         poison: Arc<Poison<P>>,
     ) -> Result<CurrentMap<P>, StoreError> {
-        let root = Arc::new(Self::make_inner(
-            &geom,
-            1,
-            0,
-            Arc::clone(&poison),
-            |_, _| {},
-        )?);
+        let root = Arc::new(Self::make_inner(&geom, 1, 0, Arc::clone(&poison), |_| {})?);
         let mut inners = Vec::new();
         inners.try_reserve_exact(1).map_err(|e| oom("nodes", e))?;
         inners.push(root);
         Ok(CurrentMap {
             geom,
             root: Mutex::new((InnerId(0), 1, Ref::NULL)),
+            inners: Mutex::new(inners),
+            poison,
+        })
+    }
+
+    /// The map of the image whose root is named by `root` at `level` (card
+    /// A-7d-A; S-STORE §14 step 2, §4.1): every MapInner the image has, each made
+    /// from the refs that `read(ref, level, index, refs)` gives for it, a parent
+    /// before its children. A ref is the image ref of what it names, and a
+    /// MapLeaf's current home too.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] for a root at level 0 or at one whose cover no
+    /// `u64` holds; [`StoreError::OutOfMemory`]; and `read`'s.
+    pub(crate) fn opened(
+        geom: MapGeometry,
+        poison: Arc<Poison<P>>,
+        root: Ref,
+        level: u8,
+        mut read: impl FnMut(Ref, u8, u64, &mut [Ref]) -> Result<(), StoreError>,
+    ) -> Result<CurrentMap<P>, StoreError> {
+        if level == 0 || geom.leaf_cover(level).is_none() {
+            return Err(StoreError::Corrupt(format!("a map root at level {level}")));
+        }
+        let f = usize::try_from(geom.fanout())
+            .map_err(|_| StoreError::Invalid("a map fanout past usize".into()))?;
+        let mut refs = Vec::new();
+        refs.try_reserve_exact(f).map_err(|e| oom("refs", e))?;
+        refs.resize(f, Ref::NULL);
+        // Node `n` of the map is the `n`-th found, so a child's id is known when
+        // its parent is made. Each was read from a slot of its own, so there are
+        // fewer than the file has slots.
+        let mut found = Vec::new();
+        found.try_reserve(1).map_err(|e| oom("nodes", e))?;
+        found.push((root, level, 0));
+        let mut inners: Vec<Arc<MapInner<P>>> = Vec::new();
+        while let Some(&(r, level, index)) = found.get(inners.len()) {
+            read(r, level, index, &mut refs)?;
+            let first = found.len();
+            if level > 1 {
+                for (c, r) in (0..).zip(&refs) {
+                    if !r.is_null() {
+                        let (below, at) = geom.child(level, index, c)?;
+                        found.try_reserve(1).map_err(|e| oom("nodes", e))?;
+                        found.push((*r, below, at));
+                    }
+                }
+            }
+            let mut ids = u32::try_from(first)
+                .ok()
+                .filter(|_| u32::try_from(found.len()).is_ok())
+                .ok_or_else(|| StoreError::Corrupt("more map nodes than a u32 names".into()))?..;
+            let made = Self::make_inner(&geom, level, index, Arc::clone(&poison), |body| {
+                body.refs.copy_from_slice(&refs);
+                body.image_refs
+                    .iter_mut()
+                    .zip(&refs)
+                    .for_each(|(to, r)| *to = *r);
+                if level > 1 {
+                    for (child, r) in body.children.iter_mut().zip(&refs) {
+                        if !r.is_null() {
+                            *child = ids.next().map(InnerId);
+                        }
+                    }
+                }
+            })?;
+            inners.try_reserve(1).map_err(|e| oom("nodes", e))?;
+            inners.push(Arc::new(made));
+        }
+        Ok(CurrentMap {
+            geom,
+            root: Mutex::new((InnerId(0), level, root)),
             inners: Mutex::new(inners),
             poison,
         })
@@ -585,7 +651,7 @@ impl<P: Primitives> CurrentMap<P> {
     }
 
     /// Make a MapInner at `(level, index)`, every ref null and no child,
-    /// with `init` to set its children and, for a new root, its first ref
+    /// with `init` to set its children and refs, a new root's first one
     /// (the old root's image ref, moved: the module doc's rule). At level 1
     /// the MapLeafs' image refs are allocated with it, one per slot, null
     /// (§4.1; R-1-memory §5.2: "16 bytes a MapLeaf"), which is the growth's
@@ -597,7 +663,7 @@ impl<P: Primitives> CurrentMap<P> {
         level: u8,
         index: u64,
         poison: Arc<Poison<P>>,
-        init: impl FnOnce(&mut [Ref], &mut [Option<InnerId>]),
+        init: impl FnOnce(&mut InnerBody),
     ) -> Result<MapInner<P>, StoreError> {
         let f = usize::try_from(geom.fanout())
             .map_err(|_| StoreError::Invalid("a map fanout past usize".into()))?;
@@ -620,21 +686,17 @@ impl<P: Primitives> CurrentMap<P> {
             .try_reserve_exact(f)
             .map_err(|e| oom("children", e))?;
         children.resize(f, None);
-        let mut children = children.into_boxed_slice();
-        let mut refs = refs.into_boxed_slice();
-        init(&mut refs, &mut children);
+        let mut body = InnerBody {
+            refs: refs.into_boxed_slice(),
+            image_refs: image_refs.into_boxed_slice(),
+            kept: kept.into_boxed_slice(),
+            children: children.into_boxed_slice(),
+        };
+        init(&mut body);
         Ok(MapInner {
             level,
             index,
-            cell: Arc::new(BodyCell::new(
-                InnerBody {
-                    refs,
-                    image_refs: image_refs.into_boxed_slice(),
-                    kept: kept.into_boxed_slice(),
-                    children,
-                },
-                poison,
-            )),
+            cell: Arc::new(BodyCell::new(body, poison)),
         })
     }
 
@@ -1071,23 +1133,18 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         "the page map's root is at the top level".into(),
                     )));
                 }
-                let made = CurrentMap::make_inner(
-                    &cmap.geom,
-                    level + 1,
-                    0,
-                    cmap.poison_clone(),
-                    |refs, children| {
+                let made =
+                    CurrentMap::make_inner(&cmap.geom, level + 1, 0, cmap.poison_clone(), |body| {
                         // The new level moves the old root's image ref
                         // (§4.1): the new root's first ref is it.
-                        if let Some(first) = refs.first_mut() {
+                        if let Some(first) = body.refs.first_mut() {
                             *first = now.2;
                         }
-                        if let Some(first) = children.first_mut() {
+                        if let Some(first) = body.children.first_mut() {
                             *first = Some(rid);
                         }
-                    },
-                )
-                .map_err(raise)?;
+                    })
+                    .map_err(raise)?;
                 let new = cmap.push(made).map_err(raise)?;
                 cmap.set_root(new, level + 1, Ref::NULL).map_err(raise)
             })?;
@@ -1117,7 +1174,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         level - 1,
                         leaf / span,
                         cmap.poison_clone(),
-                        |_, _| {},
+                        |_| {},
                     )
                     .map_err(raise)?;
                     let new = cmap.push(made).map_err(raise)?;

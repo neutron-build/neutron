@@ -181,7 +181,7 @@ pub struct FlipGuard<'p, H: File, P: Primitives = StdPrimitives> {
 impl<H: File, P: Primitives> Pool<H, P> {
     /// The gate's mutex, or the error a panic left, raised (card A-3c-B,
     /// Work 4: XX000 marks).
-    fn gate_lock(&self) -> Result<MutexGuard<'_, P, GateState>, StoreError> {
+    pub(super) fn gate_lock(&self) -> Result<MutexGuard<'_, P, GateState>, StoreError> {
         self.gate().state.lock().map_err(|_| {
             self.raise_own(StoreError::Poisoned(
                 "the epoch gate's mutex was poisoned by a panic".into(),

@@ -261,11 +261,6 @@
 //!
 //! # What later cards add (not here)
 //!
-//! Card A-7c: step 6 from the slots `freeimage` holds as superseded. Card A-7d:
-//! the bits of the image it opens, in `freeimage`;
-//! the open, which sets every image ref and the root tuple's, and keeps a
-//! MapLeaf home it set from an image out of S4's MapLeaf clause (§4.4: "The
-//! home a MapLeaf had from the open is an image's slot, which step 6 frees").
 //! `t_step2_waits_for_claimed_copy`'s
 //! variants (A-3c-C-D) and the reserve's harness tests (A-3c-C-E) are the
 //! rest of row A-3c-C.
@@ -282,6 +277,7 @@ mod gate;
 mod imagelist;
 mod key;
 mod lpids;
+mod open;
 mod pool;
 mod reserve;
 mod sizing;
@@ -305,6 +301,7 @@ pub use gate::{FlipGuard, GateHold, ImageRoot};
 pub use imagelist::{ImageKey, ImageListInfo, ImageMapInfo, ListProbe, Record};
 pub use key::PageKey;
 pub use lpids::{AllocRestart, LpidAlloc, LpidStats};
+pub use open::{NotOpened, Opened, Previous};
 pub use pool::{
     CreateOutcome, CurrentRef, FrameInfo, Hook, HookPoint, PinOutcome, Pool, PoolConfig,
     PoolFootprint, PoolStats,
