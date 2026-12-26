@@ -4,62 +4,80 @@ Card-gate: P
 Verdict: REWORK
 Gate-tier: P
 Gate-model: claude-opus-5-6
-Gate-session: T3 Code review sub-agent nv3-S-PSI-gate-1 (Opus 5.6, claude-code session f10c7aa4-9e81-4716-9044-7f79b4cea7cf) launched by T3 thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the text
+Gate-session: T3 Code review sub-agent, second gate (Opus 5.6, claude-code session 2c45feb5-d607-4693-98a6-58d1c8b6a33b), launched by T3 thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the text and is not the first gate
 Date: 2026-12-25
-Gate-exit: NONE (not run: the review found a defect first; see "Not run")
-Commit: 974b1f2e852723225e97487d90dcbbdf24175874
-Mutants: n/a (words only; the 11 new mutants are judged by argument, none was run in code by this gate)
-Followups: A-7d-SPEC-F1, A-7d-SPEC-F2
+Gate-exit: NONE (not run: the review found defects first; see "Not run")
+Commit: 8569b3a24976d3d4bc42fbaf81245b3221d7d40d
+Mutants: n/a (words only; the 16 new mutants are judged by argument, five of the creation's faults also in a model; none was run in code)
+Followups: A-7d-SPEC-F3, A-7d-SPEC-F4, A-7d-SPEC-F5, A-7d-SPEC-F6
 
 ## Verdict in brief
 
-§2.3 as written lets a creation destroy a finished store that has acked commits (R1), and lets a creation empty a file whose WAL holds acked commits (R2). Both are a few words to mend. S-PSI-F3 is only half settled (R3). I found no fault in the other rulings; two follow-ups are left.
+The first gate's R1 and R2 are closed as they were stated. F1, F2 and R3 are closed but for one case of step 2 (R3 below). Two other ways remain by which a store loses acked commits or its name, both from the entries of the store's directory: a creation that starts over uses a `wal/` whose own entry may be on no device (R1), and no open makes the page file's name durable (R2). Each needs a few words, and R1 a call of `Env`.
 
 ## Rework
 
-**R1. The second look is asked of the wrong creation only (§2.3 step 0, I-CREATE-WHOLE).** "With the lock, it looks again" stands under *Starting over*. A creation that made the unfinished file itself has no such rule, and making and locking are two calls. The state:
-1. A finds neither name and no `wal/`, makes `NAME.new`, and is paused before its lock.
-2. C, another process, finds `NAME.new`, opens it and gets the lock. It looks again, finds no meta above 0, starts over, runs steps 1 to 5 and returns. Its store acks commits and checkpoints; then its process ends, which releases the lock.
-3. A's lock succeeds. By E-HANDLE its handle is now the file named `NAME`. Nothing tells A to look, so it runs step 1 there: it writes page 0 with a new `creation_uuid` and sets the length to a new file's. Step 2 then fails, since `wal/` exists. Too late: the store is gone.
+**R1. Starting over trusts a `wal/` that an earlier creation could not sync (§2.3 "Starting over").** "Using a `wal/` that exists" rests on a directory entry this creation did not make. The state, with one failed sync and one power cut:
+1. Creation A makes `NAME.new` and `wal/`. The sync of the store's directory in step 2 fails. The device has no entry for `wal/`; the page cache shows one. A fails, and there is no power cut.
+2. Creation B locks `NAME.new`. The look passes. It starts over, uses the `wal/` it sees, and makes segment 0. Its syncs of the store's directory succeed and write nothing for `wal/` (E-DURABLE: only what is "created, renamed or removed anew after the failure" is covered by a later sync; I-OPEN-TRUST says the same). Its rename is new, so step 5's sync makes the name durable. B returns, and commits are acked.
+3. The power is cut. `NAME` is there, `wal/` is not, and every commit since the last checkpoint is gone.
 
-`race.py` in the gate's folder plays these steps with flock and rename on this machine's file system: page 0 is A's and the data past the new length is gone. With a second look A refuses and the store is whole. (It is a model of the text, not store code.) RESTART-UNLOCKED does not name this case, and `t_create_cut`'s "a second creation running beside the first" does not say that one is paused there. `Env::rename` refuses an existing target, so the other order (A makes its file after C has finished) harms nothing.
+Words, in *Starting over*, for "Creation removes segment 0 if it is there, syncs `wal/` if that exists, sets the page file's length to 0, and runs steps 1 to 5 in that file, under the lock it holds, using a `wal/` that exists.": "If `wal/` exists, creation removes segment 0 if it is there, syncs `wal/`, and removes `wal/` itself, through a call of `Env` that removes an empty directory, which card A-7d-B adds. It never uses the `wal/` it found: the sync that was to make that directory's entry durable may have failed, and a later sync proves nothing for an entry it did not see made (I-OPEN-TRUST). Then it sets the page file's length to 0 and runs steps 1 to 5 in that file, under the lock it holds." Step 2 of the sequence should begin: "make `wal/` and sync the store's directory, then". Add the mutant **RESTART-WAL-KEPT** (starting over uses the `wal/` it found) to I-CREATE-WHOLE and §15.1, and to `t_create_cut`: "A creation whose sync of the store's directory after making `wal/` fails; a second one starts over, returns and acks a commit; a power cut: the open recovers the commit."
+For card A-7d-B: SimEnv keeps `wal/` as a flag that no power cut or failed sync ever loses (`sim/env.rs`, `create_dir`), so this test cannot fail there until SimEnv treats `wal/` as an entry of the root. The card's note that `create_wal` "must take the emptied one" falls away.
 
-Words, for step 0 after "exclusive lock (§14.1 "The lock")": "; with the lock, whether it made the file or found it, look again as *Starting over* says, before the first write;". In *Starting over*, begin "With the lock" with: "This look is every creation's, since another one can lock, finish and rename a file between its making and its lock." Add mutant **CREATE-NO-SECOND-LOOK** (a creation that made the unfinished file writes without looking again) to I-CREATE-WHOLE and §15.1, and to `t_create_cut`: "A creation is paused between making the unfinished file and locking it, while a second one starts over in it, finishes, acks a commit and closes: the first refuses, and every file is byte-identical."
+**R2. No open makes the page file's name durable, and a plain process crash is enough (§2.3 "Why this is no guess", §14).** The paragraph names step 5's failed sync as the one case. There is a second one with no failed sync:
+1. A creation renames the file and its process dies before step 5's sync.
+2. An open finds the name, runs its boot checkpoint, and acks commits. It never syncs the store's directory.
+3. The power is cut and takes the rename back. The next open says `NotFound`, and creation refuses. The commits can be reached only by a person who renames the file.
 
-**R2. "No `ckpt_id` above 0" does not show that a file was never used (§2.3 "Why this is no guess").** The text says that the boot checkpoint's meta 1 is there to be found. An open can remove it. The state:
-1. Step 5's directory sync fails. The process starts again with no power cut; an open finds the name, writes meta 1, and commits are acked. The process ends.
-2. At the next read-write open, the reads of both copies of meta 1 fail. The open rule selects meta 0, replays the WAL, and the fence zeroes meta 1's two places, synced (§14 step 1). (A proven fall-back from image 1 does the same through the retire write, step 4a.)
-3. The power is cut before this open's boot checkpoint writes its meta. The name goes back to `NAME.new`.
+A sound store is then gone from its name after a crash and a power cut. The first gate said that a sync at the open closes nothing, which is right after a *failed* sync; here none has failed, so the sync works. If power cuts can also keep directory changes independently (SimEnv's `DirLoss::Independent`), it is worse: a second creation that looked before the rename and makes its `NAME.new` after it can take the device's old `NAME.new` entry, and the page file is lost altogether.
 
-The file now holds meta 0 alone, and `wal/` holds every acked commit; under its right name it would recover them all. The next creation finds no meta above 0, removes `wal/` and empties the file. It takes three faults, but the paragraph exists for this very chain, and the check that closes it is cheap. A sync of the directory at the open would not close it: after a failed sync a second one proves nothing (I-OPEN-TRUST). The WAL does tell the two apart, since creation appends no record: an unfinished creation leaves in `wal/` at most segment 0, all zeros. The same check also protects a store whose page file was moved away by hand while an unfinished file lay beside it.
+Words, for §14 step 8, after "No transaction starts until its step 5 has made that meta durable.": "Before this checkpoint's step 4, a read-write open syncs the store's directory, since a creation can have died between its rename and its sync (§2.3 step 5); if that sync fails, the open fails with 58030." In §2.3, "One case could have been used all the same: step 5's sync fails, the process starts again" stays, with this sentence after it: "Without a failed sync the name is durable before any commit, since every read-write open syncs the store's directory (§14 step 8)." In I-OPEN-TRUST, "one whose creation failed was never a store" is not true of a file that an open has used; say "one whose creation failed may still be opened, §2.3". Add the mutant **OPEN-NAME-UNSYNCED** to I-CREATE-WHOLE and §15.1, and to `t_create_cut`: "A process crash between step 5's rename and its sync, an open, an acked commit, a power cut: the next open recovers the commit."
 
-Words, for *Starting over* after "with 58030 (`AlreadyExists`)": "; and so does a file in `wal/` other than segment 0, or a byte of segment 0 that is not zero, since a creation appends no record and an open can have zeroed the metas above 0 (§14 steps 1 and 4a)". In "Why this is no guess", replace "so the look for a `ckpt_id` above 0 finds it" by "so the look for a `ckpt_id` above 0 finds it, or, where a later open has zeroed that meta, the look at `wal/` finds the commits' records". Say the same in I-CREATE-WHOLE's row. Add mutant **RESTART-WAL-UNREAD** and this state to `t_create_cut`.
+**R3. An unmapped page of the directory in step 2 falls between two rules (§14 steps 2 and 4a).** Step 2 lists a root that is null or "has no map position" (no place in the radix) and a directory that breaks §6.1's order or shape. A `dir_root`, or a child that a directory page names, that has a position but whose map entry is empty is in neither list. By "Whose bytes" it is "an LPID that a page names and the map does not", an untold refusal. But the explicit rollback, step 4a's "an untold refusal in pass 2" and §14.2's row all cover pass 2 only. So the ordinary open's detail names a rollback, and the rollback answers 55000. In step 2 the source is known, since nothing has been changed yet. Words: in step 2, after "one of the directory's own pages (§5.3).", add "So does a `dir_root`, or a child that a directory page names, that the map does not map."; in "Whose bytes", for "and an LPID that a page names and the map does not", write "and, in pass 2, an LPID that a page names and the map does not". Add the unmapped directory child to `t_fallback`'s FALLBACK-NOT-ON-REFS case.
 
-**R3. S-PSI-F3 is not settled for the root table.** Draft 7.36 makes a map ref (§14 step 2) and the free set's counts (§4.3) integrity failures of image `k`. It still says only "refuses, with XX001" for a null or unmappable root and for a root that is a directory page, and step 4a's definition covers §3.3's checks and a decoder's refusal alone. So by the letter such an image does not fall back, though a map ref of the same kind does. Words, for §14 step 2 after "an entry's root that is one of the directory's own pages (§5.3).": "Each of these, and a directory whose pages break §6.1's order or shape, is an integrity failure of image `k` (step 4a): step 2 runs before pass 2, so every page it reads is the image's." In step 4a, after "(§3.1, §7.2, §7.3; card S-LAMBDA, S-ZETA-F1)": ", or when step 2 refuses what such pages say together: its refs, its counts, its roots".
+## What was attacked, and how
 
-## The rulings asked about
+`model.py` in `~/.cache/nv3-review/gate-A-7d-SPEC-2/` enumerates every interleaving of creations and opens, call by call. It includes kills at nine of the creation's points, failed syncs of the store's directory, `wal/` and the page file, power cuts that keep a prefix or any subset of the directory changes, and an open that cannot read meta 1 and fences it. It is a model of the text, not store code. Each run below was complete, in at most 13 s.
 
-- **Starting over:** wrong as above (R1, R2). The lock itself, on the store's own handle and kept over the rename, is right.
-- **Falling back or refusing by the reference's epoch (step 4a):** right. This open's writes carry epoch `k+1` and a reference keeps its epoch until its page is written again, so a page of image `k` whose MapLeaf was evicted and read again still counts as the image's. FALLBACK-KEEPS-EPOCH is right: meta `k+1` has meta `k−1`'s parity and would overwrite the only meta left. What the refusals leave the owner is F1.
-- **The unread bound:** right. Slots past the file's end hold nothing of image `k−1`, and a page written there later has a higher epoch than any reference of that image, so I-INTEGRITY refuses it.
-- **`2^32 − 2` as the last `ckpt_id`:** the arithmetic is right. The flip at `k = 2^32 − 2` closes nothing further, no build wrote a higher id, and a read-only open still serves the store. Its error class is F2.
-- **`gc_w ≤ T` and `w < commit_ts`:** right; a published `W` is at most the frontier when `w` is read, and the commit's ts, a chunked one's marker included, is issued later.
-- **Map refs to free slots, one compare for a superseding op, XX000 for a read-only acquisition, the poison that goes with the pool:** no fault found by reading.
+| Rules | Creations, opens, failed syncs, power cuts | Result |
+|---|---|---|
+| no second look (the first gate's R1) | 2, 0, 0, 0 | acked commits lost: the model finds the old fault |
+| the text | 3, 1, 0, 0 | no acked commit lost |
+| the text | 3, 0, 0, 1 | no acked commit lost, no creation blocked |
+| the text | 2, 0, 1, 1 | R1; and F4 |
+| the text | 1, 1, 0, 1 | R2, the name gone |
+| the text, any subset of directory changes | 2, 1, 0, 1 | R2, the page file lost |
+| with R1, R2 and F4's words | 3, 1, 0, 1; 3, 0, 1, 1; 2, 2, 0, 2 | no fault found |
+| the same, any subset | 2, 2, 0, 1; 1, 2, 2, 2 | no fault found |
+| with R1, R2 and F4's words | 2, 1, 1, 1 | F3 only |
+
+By reading:
+- **The look at `wal/` (old R2) holds.** To leave no meta above 0, an open must have selected meta 0, so segment 0 was present and the acked records lie in it; or else the start segment has a higher name. Each is seen.
+- **F1, the ways out:** the rollback and the salvage take image `k−1` only with every check of item 2, and only a rollback that names meta `k` retires it. I found no path that gives up image `k`'s commits without the owner's word. One sentence is missing (F6).
+- **The sweep's fix and the author's table:** nothing in `wal/` or a temp file is used before the lock, and I found no contradiction with C-T0 §2.1. The table's rows are right but for "Every open's lock", whose (b) column has R2's gap, and "Emptying the page file", which leaves out the directory's entries (R1).
+- **New mutants:** each of the 16 can be caught by its named test. CREATE-LOOK-BY-NAME needs the test's own file moves, as the text says. The model does not reach it.
+- **R-1-memory, C-T6-rehost, card A-7c-A:** no contradiction found beyond the changes the card already hands to A-7d-B. A-7c-A was looked at for its creation only.
 
 ## Checks run
 
-- The card's hash is the one given. blocks.py, run on the Base's two files, gives the committed files byte for byte (S-STORE `1541a18f…`, R-1-memory `e3b2483d…`).
-- The 10 Acceptance lines other than gate.sh: rc=0 each, on a fresh `--no-local` clone.
-- My own checker of §15 against §15.1: 206 rows (203), 422 mutants (412; 11 new, BOOT-GCW-AS-INVARIANT gone), 24 judged only on Phase B cards, 53 invariants (51), 69 named tests (67), no mutant without a judge. The author's numbers agree.
+- blocks.py (`2546bd29…`) on the Base's two files gives the committed files byte for byte (S-STORE `d6327a73…`, R-1-memory `e3b2483d…`).
+- The 10 Acceptance lines other than gate.sh: rc=0 each, on a fresh `--no-local` clone of the tip.
+- §15 against §15.1, with the first gate's checker on this tip: 206 rows (203), 427 mutants (412; 16 new, 1 gone), 24 judged only on Phase B cards, 53 invariants (51), 69 named tests (67), no mutant without a judge. The author's numbers agree.
 
 ## Not run
 
-fresh-gate.sh, by vm-gate or here: the orchestrator asked for it only when nothing needs a rework. No mutant and no test of this text was run in code: UNMEASURED. R2 and R3 are by argument from the text.
+fresh-gate.sh, by vm-gate or here: it was asked for only if nothing needs a rework. No mutant and no test was run in code: UNMEASURED. R3 is by argument from the text. Whether a real file system loses a directory entry as E-DURABLE allows was not measured.
 
 ## Follow-ups
 
-**A-7d-SPEC-F1** (FIX-NOW; before A-7d-F builds step 4a). The refusals of step 4a's "Whose bytes" leave no way to the data. Take a leaf of image `k` with a bad entry that its first load did not show, changed and evicted by pass 2 and read again: the open calls it its own page and refuses, the same way at every open; the explicit rollback answers 55000, and §14.1 lists no salvage for it. Image `k−1` and the log may be whole. Refusing on its own is right; let the explicit rollback, and a read-only open's salvage, serve meta `k−1` for these refusals too. This can go into the rework.
+**A-7d-SPEC-F3** (FIX-NOW; it can go into the rework). FIX-NOW: with R1 and R2 mended, one path to a lost page file is left. A creation P looks and sees no `NAME`; another renames, and its step 5 sync fails, so the device still has only `NAME.new`; P then makes a new, empty `NAME.new`; an open uses `NAME` and acks commits; the open's directory sync writes P's entry over the old one; a power cut leaves the empty file as the only name. It needs a failed sync, a race between two calls and a power cut. Either find an order that closes it, or name it as a residual beside I-OPEN-TRUST's.
 
-**A-7d-SPEC-F2** (PRE-RELEASE). The refusal of a read-write open at `ckpt_id` `2^32 − 2` is XX000, which §9.2 keeps for engine bugs that no device content can cause; here a sound store gives it. Choose a class that fits, and give §14.2's table a row for it and for step 4a's conflict refusals.
+**A-7d-SPEC-F4** (PRE-RELEASE). PRE-RELEASE: "This never blocks the next creation" is not true after a failed sync. Step 0's directory sync fails, a second creation goes on in the `NAME.new` it sees and makes `wal/` durable, and a power cut leaves `wal/` with neither name: every later creation refuses. Nothing is lost. Words that the model bears out: where neither name exists, refuse only if `wal/` holds anything but a segment 0 of zeros.
 
-NIT: `t_store_lock` says that a second open beside a creation "gives 55006 or succeeds"; before step 5 an open gives `NotFound` (§2.3).
+**A-7d-SPEC-F5** (PRE-RELEASE). PRE-RELEASE: the look reads `ckpt_id` from any intact meta copy, but §2.2 fixes only a later format version's first fields, and `ckpt_id` is not one of them. An intact page 0 or meta copy with `format_version` above 1 should refuse the creation with 55000, as it refuses an open.
+
+**A-7d-SPEC-F6** (PRE-RELEASE). PRE-RELEASE: item 2 of step 4a says that an integrity failure or a read error in image `k−1` after the retire write leaves meta `k` retired. An untold refusal there does the same and is not named, and "having written nothing more than the fence and the evictions before it" is then not true. Name it.
+
+NIT: `t_create_cut`'s second open "before the power cut" must stop after its fence and before its boot checkpoint writes meta 1 again, or RESTART-WAL-UNREAD is not what refuses.
+NIT: after an untold refusal of a page that the read-write open itself wrote, a read-only open evicts no dirty page, so it can open meta `k` whole; the detail promises meta `k−1`'s state.
