@@ -21,7 +21,7 @@ use nucleus_store::btree::{BTree, Deleted, Inserted, Over, Put, TreeEvent};
 use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
 use nucleus_store::entry::{self, Tag};
 use nucleus_store::latch::{Holders, LatchInfo};
-use nucleus_store::overflow;
+use nucleus_store::overflow::{self, Reference};
 use nucleus_store::page;
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
@@ -153,7 +153,7 @@ fn chain_round_trip() {
         let data = &value[1 + head..];
         assert_eq!(tree.insert(&key, &value, 0).unwrap(), Inserted::New);
         let got = tree.get(&key).unwrap().unwrap();
-        assert_eq!((got[0], got.len()), (tag as u8, 17 + head));
+        assert_eq!((got[0], got.len()), (tag as u8, 21 + head));
         assert_eq!(got[1..=head], value[1..=head], "{tag:?}");
         assert_eq!(got[1 + head..][..8], (data.len() as u64).to_le_bytes());
         assert!(tree.read_chain(&got).unwrap() == data, "{tag:?}");
@@ -236,11 +236,12 @@ fn chain_identical_and_different() {
     }
 }
 
-/// §9.1's "early stop": over a cold chain of five pages, a difference in page
-/// `at` ends the compare there, with `at + 1` chain pages read.
+/// §6.7 "Comparing": a value of the stored length and other bytes has another
+/// check, so the compare says "different" and reads no page of the cold chain,
+/// whichever page the difference is in.
 #[test]
 fn chain_compare_stops_at_a_difference() {
-    let d = bytes(5 * 4056, 1);
+    let d = bytes(5 * 4044, 1);
     for at in [0usize, 2, 4] {
         let w = wb(FANOUT).unwrap();
         let tree = BTree::create(&w.1).unwrap();
@@ -256,11 +257,11 @@ fn chain_compare_stops_at_a_difference() {
             }
         })));
         let mut other = d.clone();
-        other[at * 4056] ^= 1;
+        other[at * 4044] ^= 1;
         let e = tree.insert(&key, &live(&other).unwrap(), 0).unwrap_err();
         w.1.set_hook(None);
-        assert!(matches!(e, StoreError::Corrupt(_)), "{at}: {e:?}");
-        assert_eq!(read.load(Relaxed), at + 1, "a difference in page {at}");
+        assert!(refused(&e, "holds a different value"), "{at}: {e:?}");
+        assert_eq!(read.load(Relaxed), 0, "a difference in page {at}");
         assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
     }
 }
@@ -332,15 +333,14 @@ fn against_holder(
 }
 
 /// A tree of two leaves, LPIDs 1 and 2 under the root 3, whose first leaf
-/// holds at `ek(1, 9)` a chain of `len` bytes that names LPID `first`; LPID
+/// holds at `ek(1, 9)` a chain of `data` that names LPID `first`; LPID
 /// 4 is another tree's leaf, and 5 is free with its frame resident. The leaf
 /// has room for the largest cell and stays over `U/4` without one, so that an
 /// insert and a delete release the root when they latch the leaf.
-fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
+fn crossed(data: &[u8], first: u64) -> Result<Wb, StoreError> {
     let w = wb(FANOUT)?;
-    let mut body = len.to_le_bytes().to_vec();
-    body.extend_from_slice(&first.to_le_bytes());
-    let chain = entry::encode_value(Tag::Chain, &body)?;
+    let built = Reference::to_build(data)?;
+    let chain = entry::encode_value(Tag::Chain, &Reference { first, ..built }.to_bytes())?;
     let cell = |u: u64, value: Vec<u8>| Cell {
         key: ek(u, 9),
         value,
@@ -411,7 +411,7 @@ fn turned_to_its_leaf(v: &[u8]) -> Result<Wb, StoreError> {
 fn chain_compare_waits_for_no_tree_page() {
     let v = live(&bytes(5000, 1)).unwrap();
     for (x, nth, own, by) in CROSSED {
-        let w = crossed(5000, x).unwrap();
+        let w = crossed(&bytes(5000, 1), x).unwrap();
         let tree = BTree::at(&w.1, 3);
         against_holder(&w.1, x, nth, own, || {
             let e = tree.insert(&ek(1, 9), &v, 0).unwrap_err();
@@ -575,7 +575,7 @@ fn chain_build_makes_mapleafs() {
     let w = wb(4).unwrap();
     let tree = BTree::create(&w.1).unwrap();
     let before = w.1.map_shape().unwrap();
-    let d = bytes(80 * 4056, 3);
+    let d = bytes(80 * 4044, 3);
     tree.insert(&ek(1, 9), &live(&d).unwrap(), 0).unwrap();
     assert_ne!(w.1.map_shape().unwrap(), before);
     assert!(data_of(&tree, &ek(1, 9)).unwrap() == d);
@@ -588,7 +588,7 @@ fn chain_build_makes_mapleafs() {
 fn chain_build_after_flip_images() {
     let w = wb(FANOUT).unwrap();
     let tree = BTree::create(&w.1).unwrap();
-    tree.insert(&ek(1, 9), &live(&bytes(4 * 4056, 1)).unwrap(), 0)
+    tree.insert(&ek(1, 9), &live(&bytes(4 * 4044, 1)).unwrap(), 0)
         .unwrap();
     let was = raw(&w.1, tree.root()).unwrap();
     dirty_in(&w.1, tree.root(), 1).unwrap();
@@ -622,7 +622,7 @@ fn chain_image_after_map_growth() {
         let was = raw(&w.1, tree.root()).unwrap();
         assert_eq!(s1_flip(&w.1).unwrap(), 2);
         let recorded = w.1.map_shape().unwrap().root_level;
-        let d = bytes(80 * 4056, 3);
+        let d = bytes(80 * 4044, 3);
         tree.insert(&ek(2, 9), &live(&d).unwrap(), 0).unwrap();
         assert!(w.1.map_shape().unwrap().root_level > recorded);
         if all {
@@ -891,7 +891,7 @@ fn t_chain_build_shape() {
         ("longer than the pool", 200, 60, false, false),
     ];
     for (name, free, n, splits, warm) in rows {
-        let v = prov(1, 2, &bytes(n * 4056, 3)).unwrap();
+        let v = prov(1, 2, &bytes(n * 4044, 3)).unwrap();
         let s = shape(None, free).unwrap();
         let pool = &s.w.1;
         if warm {
@@ -941,7 +941,7 @@ fn t_chain_build_shape() {
     // compared with `P` released, and nothing changed.
     let s = shape(None, 200).unwrap();
     let pool = &s.w.1;
-    let v = prov(1, 2, &bytes(6 * 4056, 3)).unwrap();
+    let v = prov(1, 2, &bytes(6 * 4044, 3)).unwrap();
     BTree::at(pool, s.root).insert(&owner(), &v, 0).unwrap();
     evict_everything(pool).unwrap();
     for x in 1..=3 {
@@ -1133,7 +1133,7 @@ fn chain_after_flip_images() {
         let w = wb(FANOUT).unwrap();
         let tree = BTree::create(&w.1).unwrap();
         let (key, small) = (ek(1, 9), ek(2, 9));
-        tree.insert(&key, &live(&bytes(4 * 4056, 1)).unwrap(), 0)
+        tree.insert(&key, &live(&bytes(4 * 4044, 1)).unwrap(), 0)
             .unwrap();
         tree.insert(&small, &live(b"small").unwrap(), 0).unwrap();
         let was = raw(&w.1, tree.root()).unwrap();
@@ -1211,8 +1211,8 @@ type ShapeRow = (&'static str, Vec<u8>, usize, Option<Vec<u8>>, bool);
 /// MapLeafs cold.
 #[test]
 fn t_replace_free_shape() {
-    let chain = |seq| prov(1, seq, &bytes(4 * 4056, 9)).unwrap();
-    let long = || prov(1, 1, &bytes(20 * 4056, 9)).unwrap();
+    let chain = |seq| prov(1, seq, &bytes(4 * 4044, 9)).unwrap();
+    let long = || prov(1, 1, &bytes(20 * 4044, 9)).unwrap();
     let big = page::v_inline(PS as usize) - 22;
     let rows: Vec<ShapeRow> = vec![
         (
@@ -1226,7 +1226,7 @@ fn t_replace_free_shape() {
             "replace, fits",
             chain(1),
             40,
-            Some(prov(1, 2, &bytes(6 * 4056, 3)).unwrap()),
+            Some(prov(1, 2, &bytes(6 * 4044, 3)).unwrap()),
             false,
         ),
         ("delete", long(), 40, None, false),
@@ -1236,14 +1236,14 @@ fn t_replace_free_shape() {
             "build, new MapLeafs",
             chain(1),
             40,
-            Some(prov(1, 2, &bytes(32 * 4056, 3)).unwrap()),
+            Some(prov(1, 2, &bytes(32 * 4044, 3)).unwrap()),
             false,
         ),
         (
             "build, split",
             prov(1, 1, b"").unwrap(),
             4,
-            Some(prov(1, 2, &bytes(6 * 4056, 3)).unwrap()),
+            Some(prov(1, 2, &bytes(6 * 4044, 3)).unwrap()),
             true,
         ),
     ];
@@ -1354,14 +1354,14 @@ fn chain_damage_frees() {
             6u64.to_le_bytes().to_vec(),
         ),
         ("another index", 3, h + 8, 2u32.to_le_bytes().to_vec()),
-        ("fewer bytes", 3, h + 12, 4055u32.to_le_bytes().to_vec()),
+        ("fewer bytes", 3, h + 12, 4043u32.to_le_bytes().to_vec()),
         ("more bytes", 4, h + 12, u32::MAX.to_le_bytes().to_vec()),
     ];
     for (name, x, at, with) in rows {
         let w = wb(FANOUT).unwrap();
         let tree = BTree::create(&w.1).unwrap();
         let key = ek(1, 9);
-        tree.insert(&key, &live(&bytes(2 * 4056 + 100, 1)).unwrap(), 0)
+        tree.insert(&key, &live(&bytes(2 * 4044 + 100, 1)).unwrap(), 0)
             .unwrap();
         let freed = btree_wb_support::fresh_page(&w.1).unwrap();
         assert_eq!(freed, 5);
@@ -1375,7 +1375,7 @@ fn chain_damage_frees() {
     let w = wb(FANOUT).unwrap();
     let tree = BTree::create(&w.1).unwrap();
     let key = ek(1, 9);
-    tree.insert(&key, &live(&bytes(2 * 4056 + 100, 1)).unwrap(), 0)
+    tree.insert(&key, &live(&bytes(2 * 4044 + 100, 1)).unwrap(), 0)
         .unwrap();
     assert_eq!(btree_wb_support::fresh_page(&w.1).unwrap(), 5);
     copy_body(&w.1, 3, 5).unwrap();
@@ -1389,7 +1389,7 @@ fn chain_damage_frees() {
 /// refuses it, XX001 (§6.7), for a delete and for a put.
 #[test]
 fn chain_free_refuses_a_wrong_length() {
-    let len = 2 * 4056 + 100u64;
+    let len = 2 * 4044 + 100u64;
     let d = bytes(len as usize, 1);
     let moved = entry::encode_value(Tag::LiveKeyChanged, &d).unwrap();
     let new = live(b"new").unwrap();
@@ -1402,8 +1402,8 @@ fn chain_free_refuses_a_wrong_length() {
     let wrong = [
         len - 1,
         len + 1,
-        2 * 4056,
-        3 * 4056 + 1,
+        2 * 4044,
+        3 * 4044 + 1,
         0,
         1 << 40,
         u64::MAX,
@@ -1416,9 +1416,9 @@ fn chain_free_refuses_a_wrong_length() {
                 tree.insert(key, v, 0).unwrap();
                 btree_wb_support::rewrite(&w.1, tree.root(), |page| {
                     let i = page::leaf_find(page, key)?.map_err(|_| invalid("no entry"))?;
-                    let first = page::leaf_cell(page, i)?.1;
-                    let first = first[first.len() - 8..].to_vec();
-                    page::leaf_patch_tail(page, i, &[&wrong.to_le_bytes(), &first[..]].concat())
+                    let was = Reference::at_end(page::leaf_cell(page, i)?.1)?;
+                    let other = Reference { len: wrong, ..was };
+                    page::leaf_patch_tail(page, i, &other.to_bytes())
                 })
                 .unwrap();
                 let e = if put {
@@ -1440,7 +1440,7 @@ fn chain_free_refuses_a_wrong_length() {
 fn chain_replace_is_no_gc_mutation() {
     let s = shape(Some(&prov(1, 1, b"").unwrap()), 4).unwrap();
     let pool = &s.w.1;
-    let v = prov(1, 2, &bytes(6 * 4056, 3)).unwrap();
+    let v = prov(1, 2, &bytes(6 * 4044, 3)).unwrap();
     let split = Arc::new(AtomicBool::new(false));
     let sink = Arc::clone(&split);
     let tree = BTree::at(pool, s.root).with_hook(Arc::new(move |e: &TreeEvent| {
@@ -1484,7 +1484,7 @@ fn chain_free_waits_for_no_tree_page() {
             assert!(tree.get(&ek(9, 9)).is_err(), "{x}: the store is stopped");
         };
         for (x, nth, own, by) in CROSSED {
-            run(&crossed(5000, x).unwrap(), 3, x, nth, own, by);
+            run(&crossed(&bytes(5000, 1), x).unwrap(), 3, x, nth, own, by);
         }
         run(&turned_to_its_leaf(&old).unwrap(), 1, 1, 0, 1, LOOKED);
     }
@@ -1582,7 +1582,7 @@ fn starved(
 /// for an unpin and goes on.
 #[test]
 fn chain_waits_for_a_frame() {
-    let d = bytes(2 * 4056, 3);
+    let d = bytes(2 * 4044, 3);
     // The chain's pages lie under the root's MapLeaf, which is resident: the
     // first request is a page's. Then under one nobody has made. Then the
     // first under a resident one's last LPID and the second under one nobody

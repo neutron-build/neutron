@@ -21,7 +21,7 @@ use nucleus_store::btree::BTree;
 use nucleus_store::buf::{Hold, HookPoint, PageKey, Pool};
 use nucleus_store::entry::{self, Tag};
 use nucleus_store::meta::PAGE_SIZES;
-use nucleus_store::overflow;
+use nucleus_store::overflow::{self, Reference};
 use nucleus_store::page::{self, Kind, PAGE_HEADER};
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
@@ -37,15 +37,17 @@ type Poke = (u64, usize, Vec<u8>);
 /// to damage, if the damage is not in the value.
 type Row = (&'static str, Vec<u8>, Option<Poke>);
 
-/// Where a body's fields are (S-STORE §6.7; card A-5, ruling 1), by number:
+/// Where a body's fields are (S-STORE §6.7), by number:
 /// the tests' own reading of the layout.
 const NEXT: usize = 24;
 const INDEX: usize = 32;
 const USED: usize = 36;
-const DATA: usize = 40;
+const OWNER: usize = 40;
+const CHECK: usize = 48;
+const DATA: usize = 52;
 
-/// The payload of a page of the tree tests' stores, `PS − 40`.
-const ROOM: u64 = 4056;
+/// The payload of a page of the tree tests' stores, `PS − 52`.
+const ROOM: u64 = 4044;
 
 /// A pool at the floor of one caller and height 3, with room to spare.
 fn store() -> Result<(Arc<WbFile>, WbPool), StoreError> {
@@ -65,16 +67,26 @@ fn wide(len: usize) -> Result<u64, StoreError> {
     u64::try_from(len).map_err(|_| invalid("a length past u64"))
 }
 
-/// The entry value of a chain-bearing tag (§7.3): tag 8's 21-byte
-/// provisional header first, its bytes none of them 0, then `len` and
-/// `first`.
-fn named(tag: Tag, len: u64, first: u64) -> Result<Vec<u8>, StoreError> {
+/// The entry value of a chain-bearing tag (§7.3) that names a chain of `data` at
+/// `first`: tag 8's 21-byte provisional header first, its bytes none of them 0,
+/// then the length, `first` and the check.
+fn named(tag: Tag, data: &[u8], first: u64) -> Result<Vec<u8>, StoreError> {
+    named_by(tag, refer(data, first)?)
+}
+
+/// The reference to a chain of `data` at `first`.
+fn refer(data: &[u8], first: u64) -> Result<Reference, StoreError> {
+    let built = Reference::to_build(data)?;
+    Ok(Reference { first, ..built })
+}
+
+/// As [`named`], by the reference.
+fn named_by(tag: Tag, chain: Reference) -> Result<Vec<u8>, StoreError> {
     let mut body = match tag {
         Tag::ProvChain => vec![0x11; 21],
         _ => Vec::new(),
     };
-    body.extend_from_slice(&len.to_le_bytes());
-    body.extend_from_slice(&first.to_le_bytes());
+    body.extend_from_slice(&chain.to_bytes());
     entry::encode_value(tag, &body)
 }
 
@@ -89,7 +101,7 @@ fn plant(pool: &WbPool, data: &[u8]) -> Result<Vec<u64>, StoreError> {
         let epoch = pool.epoch()?;
         rewrite(pool, *x, |p| {
             page::write_header(p, Kind::Overflow, *x, epoch)?;
-            overflow::write(p, data, i, next)
+            overflow::write(p, refer(data, lpids[0])?, data, i, next)
         })?;
     }
     Ok(lpids)
@@ -221,13 +233,16 @@ fn overflow_page_bodies() {
                     room
                 };
                 let mut p = vec![0xEE; ps];
-                overflow::write(&mut p, &data, i, next).unwrap();
+                let chain = refer(&data, 0x1112_1314_1516_1718).unwrap();
+                overflow::write(&mut p, chain, &data, i, next).unwrap();
                 assert_eq!(p[..NEXT], [0xEE; NEXT], "{at}: the header is the pool's");
                 assert_eq!(p[NEXT..INDEX], next.to_le_bytes(), "{at}: next");
                 assert_eq!(p[INDEX..USED], i.to_le_bytes(), "{at}: index");
-                assert_eq!(p[USED..DATA], (used as u32).to_le_bytes(), "{at}: used");
+                assert_eq!(p[USED..OWNER], (used as u32).to_le_bytes(), "{at}: used");
+                assert_eq!(p[OWNER..CHECK], chain.first.to_le_bytes(), "{at}: owner");
+                assert_eq!(p[CHECK..DATA], chain.check.to_le_bytes(), "{at}: check");
                 assert!(p[DATA + used..].iter().all(|b| *b == 0), "{at}: the tail");
-                let (named, part) = overflow::read(&p, len as u64, i).unwrap();
+                let (named, part) = overflow::read(&p, chain, i).unwrap();
                 assert_eq!(named, next, "{at}");
                 back.extend_from_slice(part);
             }
@@ -243,7 +258,14 @@ fn overflow_page_refusals() {
     let corrupt = |r: Result<(), StoreError>, what: &str| {
         assert!(matches!(r, Err(StoreError::Corrupt(_))), "{what}: {r:?}");
     };
-    let read = |p: &[u8], len, i| overflow::read(p, len, i).map(|_| ());
+    let room = overflow::payload(PS as usize);
+    let data = bytes(room + 5, 1);
+    let whole = refer(&data, 7).unwrap();
+    let read = |p: &[u8], len, i| overflow::read(p, Reference { len, ..whole }, i).map(|_| ());
+    let ours = |p: &mut [u8]| {
+        p[OWNER..CHECK].copy_from_slice(&whole.first.to_le_bytes());
+        p[CHECK..DATA].copy_from_slice(&whole.check.to_le_bytes());
+    };
     for ps in PAGE_SIZES.map(|ps| ps as usize) {
         let pages = |len| overflow::pages(len, ps).map(|_| ());
         let room = overflow::payload(ps);
@@ -255,7 +277,8 @@ fn overflow_page_refusals() {
         // The last page of the longest chain, and what lies past it.
         let mut p = vec![0; ps];
         p[INDEX..USED].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
-        p[USED..DATA].copy_from_slice(&(room as u32).to_le_bytes());
+        p[USED..OWNER].copy_from_slice(&(room as u32).to_le_bytes());
+        ours(&mut p);
         read(&p, most, u32::MAX - 1).unwrap();
         corrupt(read(&p, most, u32::MAX), "past the longest chain");
         corrupt(read(&p, most + 1, u32::MAX - 1), "a longer chain");
@@ -263,15 +286,14 @@ fn overflow_page_refusals() {
         let mut p = vec![0; ps];
         p[NEXT..INDEX].copy_from_slice(&9u64.to_le_bytes());
         p[INDEX..USED].copy_from_slice(&2u32.to_le_bytes());
+        ours(&mut p);
         corrupt(read(&p, 2 * room as u64, 2), "one page past a full end");
     }
 
     let ps = PS as usize;
-    let room = overflow::payload(ps);
-    let data = bytes(room + 5, 1);
     let len = data.len() as u64;
     let mut p = vec![0; ps];
-    overflow::write(&mut p, &data, 0, 9).unwrap();
+    overflow::write(&mut p, whole, &data, 0, 9).unwrap();
     read(&p, len, 0).unwrap();
     corrupt(read(&p, len, 1), "another index");
     corrupt(read(&p, len, 2), "past the chain");
@@ -282,12 +304,17 @@ fn overflow_page_refusals() {
     corrupt(read(&[], len, 0), "no page");
     for used in [0, room as u32 - 1, room as u32 + 1, u32::MAX] {
         let mut q = p.clone();
-        q[USED..DATA].copy_from_slice(&used.to_le_bytes());
+        q[USED..OWNER].copy_from_slice(&used.to_le_bytes());
         corrupt(read(&q, len, 0), "another byte count");
     }
     let mut q = p.clone();
     q[NEXT..INDEX].fill(0);
     corrupt(read(&q, len, 0), "a page that ends early");
+    for at in OWNER..DATA {
+        let mut q = p.clone();
+        q[at] ^= 1;
+        corrupt(read(&q, len, 0), "another chain's owner or check");
+    }
 
     let before = p.clone();
     for (data, index, next, what) in [
@@ -297,11 +324,22 @@ fn overflow_page_refusals() {
         (&data[..], u32::MAX, 0, "the last index"),
         (&[][..], 0, 0, "no data"),
     ] {
-        let r = overflow::write(&mut p, data, index, next);
+        let chain = refer(data, 7).unwrap();
+        let r = overflow::write(&mut p, chain, data, index, next);
         assert!(matches!(r, Err(StoreError::Invalid(_))), "{what}: {r:?}");
         assert!(p == before, "{what}: the page is unchanged");
     }
-    let r = overflow::write(&mut p[..DATA], &data, 0, 9);
+    for (len, first, what) in [(len - 1, 7, "another length"), (len, 0, "no first page")] {
+        let other = Reference {
+            len,
+            first,
+            ..whole
+        };
+        let r = overflow::write(&mut p, other, &data, 0, 9);
+        assert!(matches!(r, Err(StoreError::Invalid(_))), "{what}: {r:?}");
+        assert!(p == before, "{what}: the page is unchanged");
+    }
+    let r = overflow::write(&mut p[..DATA], whole, &data, 0, 9);
     assert!(matches!(r, Err(StoreError::Invalid(_))), "no room: {r:?}");
 }
 
@@ -321,7 +359,7 @@ fn chain_read_and_check() {
     let mut values = Vec::new();
     for (tag, data) in &chains {
         let lpids = plant(&pool, data).unwrap();
-        values.push(named(*tag, data.len() as u64, lpids[0]).unwrap());
+        values.push(named(*tag, data, lpids[0]).unwrap());
         all.extend(lpids);
     }
     assert_eq!(all.len(), 303);
@@ -365,8 +403,9 @@ fn chain_read_and_check() {
 fn chain_damage_reads() {
     let lpid = |x: u64| x.to_le_bytes().to_vec();
     let word = |x: u32| x.to_le_bytes().to_vec();
-    let chain = |len, first| named(Tag::Chain, len, first).unwrap();
     let len = 2 * ROOM + 100;
+    let own = refer(&bytes(len as usize, 1), 1).unwrap();
+    let chain = |len, first| named_by(Tag::Chain, Reference { len, first, ..own }).unwrap();
     let whole = chain(len, 1);
     let page = |name, x, at, with| (name, whole.clone(), Some((x, at, with)));
     let rows: Vec<Row> = vec![
@@ -391,8 +430,22 @@ fn chain_damage_reads() {
         page("page 2 names another tree's leaf", 2, NEXT, lpid(5)),
         page("the last page names page 1", 3, NEXT, lpid(1)),
         page("another index", 2, INDEX, word(2)),
-        page("one byte fewer used", 2, USED, word(4055)),
+        page("one byte fewer used", 2, USED, word(4043)),
         page("u32::MAX bytes used", 3, USED, word(u32::MAX)),
+        page("another owner", 1, OWNER, lpid(2)),
+        page("another check", 3, CHECK, word(own.check ^ 1)),
+        (
+            "another check in the entry",
+            named_by(
+                Tag::Chain,
+                Reference {
+                    check: own.check ^ 1,
+                    ..own
+                },
+            )
+            .unwrap(),
+            None,
+        ),
         ("a length one byte short", chain(len - 1, 1), None),
         ("a length one byte long", chain(len + 1, 1), None),
         ("a length one page short", chain(2 * ROOM, 1), None),
@@ -403,7 +456,7 @@ fn chain_damage_reads() {
         ("a first LPID past every map", chain(len, u64::MAX), None),
         ("a first LPID of page 2", chain(len, 2), None),
     ];
-    assert_eq!(rows.len(), 22);
+    assert_eq!(rows.len(), 25);
     for (name, value, damage) in rows {
         let (_file, pool) = chain_of_three(len, &value).unwrap();
         if let Some(damage) = &damage {
@@ -445,7 +498,7 @@ fn chain_damage_reads() {
     let (_file, pool) = store().unwrap();
     let data = bytes(5000, 1);
     let lpids = plant(&pool, &data).unwrap();
-    let value = chain(5000, lpids[0]);
+    let value = named(Tag::Chain, &data, lpids[0]).unwrap();
     let root = leaf_of(&pool, &[value.clone(), value.clone()]).unwrap();
     let tree = BTree::at(&pool, root);
     for u in [1, 2] {
@@ -466,7 +519,7 @@ fn chain_walks_hold_one_page() {
     let pool = Arc::new(pool);
     let data = bytes(9 * ROOM as usize + 5, 1);
     let lpids = plant(&pool, &data).unwrap();
-    let value = named(Tag::Chain, data.len() as u64, lpids[0]).unwrap();
+    let value = named(Tag::Chain, &data, lpids[0]).unwrap();
     let root = leaf_of(&pool, std::slice::from_ref(&value)).unwrap();
     // Evicts what the walk had before each chain page it pins.
     let watch = |before: Vec<u64>| {

@@ -236,17 +236,23 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, is: Is) -> Result<Image, Str
                 let bytes = pages.get(&x).ok_or("a page not kept")?;
                 for i in 0..h.nslots {
                     let (_, v) = page::leaf_cell(bytes, i).map_err(said)?;
-                    // Tag 4: the value's length and its chain's first page (§7.3),
-                    // and in each page the next one's LPID (§6.7).
-                    let mut next = match v {
-                        [4, reference @ ..] => reference.get(8..).and_then(|r| r.first_chunk()),
+                    // Tags 4, 5 and 8 end with the value's length, its chain's first
+                    // page and its check (§7.3); each page has the next one's LPID, and
+                    // that first page and that check again (§6.7).
+                    let named = match v {
+                        [4 | 5 | 8, .., _] => v.last_chunk::<12>(),
                         _ => None,
                     };
+                    let mut next = named.and_then(|r| r.first_chunk());
                     while let Some(y) = next.map(|n| u64::from_le_bytes(*n)).filter(|y| *y != 0) {
                         let r = lpids.remove(&y).ok_or_else(|| {
                             format!("chain page {y} is unmapped, or reached twice")
                         })?;
-                        next = page_at(r, y)?.get(24..).and_then(|b| b.first_chunk());
+                        let bytes = page_at(r, y)?;
+                        if bytes.get(40..52) != named.map(|r| &r[..]) {
+                            return Err(format!("chain page {y} is another value's"));
+                        }
+                        next = bytes.get(24..).and_then(|b| b.first_chunk());
                     }
                 }
             }

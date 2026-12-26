@@ -214,7 +214,7 @@ pub enum Tag {
     /// no body.
     MovedTombstone = 3,
     /// 4: a live value in an overflow chain; the body is `len u64, first
-    /// LPID u64` (§6.7).
+    /// LPID u64, value_check u32` (§6.7).
     Chain = 4,
     /// 5: a live value in an overflow chain whose `key_changed` is set; the
     /// body as tag 4's.
@@ -226,7 +226,7 @@ pub enum Tag {
     /// 7: a provisional tombstone; the body is `txn, seq, data_seq, flags`.
     ProvTombstone = 7,
     /// 8: a provisional live value in an overflow chain; the body is `txn,
-    /// seq, data_seq, flags, len u64, first LPID u64`.
+    /// seq, data_seq, flags, len u64, first LPID u64, value_check u32`.
     ProvChain = 8,
 }
 
@@ -254,10 +254,10 @@ impl Tag {
         match self {
             Tag::Live | Tag::LiveKeyChanged => BodyRule::Any,
             Tag::Tombstone | Tag::MovedTombstone => BodyRule::Exactly(0),
-            Tag::Chain | Tag::ChainKeyChanged => BodyRule::Exactly(16),
+            Tag::Chain | Tag::ChainKeyChanged => BodyRule::Exactly(20),
             Tag::ProvLive => BodyRule::AtLeast(21),
             Tag::ProvTombstone => BodyRule::Exactly(21),
-            Tag::ProvChain => BodyRule::Exactly(37),
+            Tag::ProvChain => BodyRule::Exactly(41),
         }
     }
 
@@ -333,9 +333,10 @@ impl ValueView<'_> {
 }
 
 /// Decode an entry value (S-STORE §7.3): its tag byte and the body its row
-/// allows. Tags 1 and 3 have no body, 4 and 5 exactly 16 bytes (`len u64,
-/// first LPID u64`), 6 at least 21 (`txn, seq, data_seq, flags`, then the
-/// value bytes), 7 exactly 21 and 8 exactly 37; tags 0 and 2 any.
+/// allows. Tags 1 and 3 have no body, 4 and 5 exactly 20 bytes (`len u64,
+/// first LPID u64, value_check u32`), 6 at least 21 (`txn, seq, data_seq,
+/// flags`, then the value bytes), 7 exactly 21 and 8 exactly 41; tags 0 and 2
+/// any.
 ///
 /// # Errors
 /// [`StoreError::Corrupt`] (XX001) for an empty value, a reserved tag

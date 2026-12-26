@@ -953,8 +953,8 @@ pub fn leaf_cell(buf: &[u8], i: usize) -> Result<(&[u8], &[u8]), StoreError> {
 }
 
 /// Overwrite the last `tail.len()` bytes of leaf cell `i`'s value, the
-/// cell's length unchanged (S-STORE §6.7 "Building": the insert writes its
-/// chain's first LPID into the cell it has placed; card A-5-B).
+/// cell's length unchanged (S-STORE §6.7 "Building": the insert writes the
+/// reference to its chain into the cell it has placed; cards A-5-B, A-5-OWNER).
 ///
 /// # Errors
 /// `Corrupt` for a cell that does not decode; `Invalid` for a value shorter

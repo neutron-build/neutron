@@ -1517,7 +1517,7 @@ fn tree_size_checks_every_page_size() {
             let out = tree.insert(&key, &live(&data).expect("a value"), 0);
             assert!(matches!(out, Ok(Inserted::New)), "past V_INLINE at {ps}");
             let raw = tree.get(&key).expect("a read").expect("the entry");
-            assert_eq!(raw.len(), 17, "tag 4, len, first LPID at {ps}");
+            assert_eq!(raw.len(), 21, "tag 4, len, first LPID, check at {ps}");
             assert_eq!(tree.read_chain(&raw).expect("the chain"), data, "at {ps}");
             tree.check().expect("the tree checks");
             leak_check(&pool, &[tree]).expect("no leak");

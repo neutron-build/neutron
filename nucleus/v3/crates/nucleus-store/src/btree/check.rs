@@ -44,9 +44,10 @@
 //!   XX001"; §7.3: a reserved tag is XX001; new). Tests
 //!   `check_rejects_undecodable_entry`, `check_rejects_reserved_tag`; mutant
 //!   CHECK-NO-DECODE.
-//! - **Every chain is whole, and its pages are its own** (§6.7; card A-5): the
-//!   chain of each entry that names one is walked with `chain.rs`'s checks,
-//!   and each of its pages goes through the same set as the tree's pages, so
+//! - **Every chain is whole, and its pages are its own** (§6.7; cards A-5 and
+//!   A-5-OWNER): the chain of each entry that names one is walked with
+//!   `chain.rs`'s checks, its bytes are summed against the entry's check (test
+//!   `t_chain_owner`; mutant AMCHECK-UNSUMMED), and each of its pages goes through the same set as the tree's pages, so
 //!   a page that two chains, or a chain and the tree, reach is damage. The
 //!   walk without the rules does this too, since `pages` answers the chains'
 //!   pages: so it needs every entry value to decode. The shape's counts are

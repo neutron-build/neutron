@@ -97,10 +97,10 @@ fn oracle_body_rule(tag: u8) -> Option<(usize, Option<usize>)> {
     Some(match tag {
         0 | 2 => (0, None),
         1 | 3 => (0, Some(0)),
-        4 | 5 => (16, Some(16)),
+        4 | 5 => (20, Some(20)),
         6 => (21, None),
         7 => (21, Some(21)),
-        8 => (37, Some(37)),
+        8 => (41, Some(41)),
         _ => return None,
     })
 }
@@ -414,10 +414,10 @@ fn row_i_enc_roundtrip() {
         let lens: Vec<usize> = match tag {
             Tag::Live | Tag::LiveKeyChanged => vec![0, 1, 7, 100],
             Tag::Tombstone | Tag::MovedTombstone => vec![0],
-            Tag::Chain | Tag::ChainKeyChanged => vec![16],
+            Tag::Chain | Tag::ChainKeyChanged => vec![20],
             Tag::ProvLive => vec![21, 22, 40],
             Tag::ProvTombstone => vec![21],
-            Tag::ProvChain => vec![37],
+            Tag::ProvChain => vec![41],
         };
         for len in lens {
             let ctx = format!("tag {byte}, a body of {len} bytes");
@@ -455,7 +455,7 @@ fn row_i_enc_roundtrip() {
     // (c) Refusals of a value: a reserved tag, an empty value, and a body
     // one byte off its row's length.
     for byte in [9u8, 10, 128, 255] {
-        for body in [vec![], vec![0x11; 16], vec![0x22; 21]] {
+        for body in [vec![], vec![0x11; 20], vec![0x22; 21]] {
             let mut v = vec![byte];
             v.extend_from_slice(&body);
             expect_corrupt(entry::decode_value(&v), &format!("the reserved tag {byte}"));
@@ -581,11 +581,11 @@ fn row_i_enc_roundtrip() {
     }
     // Overflow chains are card A-5's: tags 4, 5 and 8, whatever the suffix.
     for tag in [Tag::Chain, Tag::ChainKeyChanged] {
-        check(7, tag, 16, false, "overflow chain");
-        check(u64::MAX, tag, 16, false, "ordinary");
+        check(7, tag, 20, false, "overflow chain");
+        check(u64::MAX, tag, 20, false, "ordinary");
     }
-    check(u64::MAX, Tag::ProvChain, 37, false, "overflow chain");
-    check(7, Tag::ProvChain, 37, false, "provisional");
+    check(u64::MAX, Tag::ProvChain, 41, false, "overflow chain");
+    check(7, Tag::ProvChain, 41, false, "provisional");
     // A key or a value that does not decode is the writer's bug.
     expect_invalid(
         &entry::validate_entry(b"no terminator", &[0]),
@@ -778,10 +778,10 @@ fn corpus(which: usize) -> (Vec<u8>, Vec<u8>) {
     let body: &[u8] = match byte {
         0 | 2 => b"a value",
         1 | 3 => b"",
-        4 | 5 => &[0xCD; 16],
+        4 | 5 => &[0xCD; 20],
         6 => &[0xCE; 24],
         7 => &[0xCF; 21],
-        _ => &[0xD0; 37],
+        _ => &[0xD0; 41],
     };
     let mut value = vec![byte];
     value.extend_from_slice(body);
