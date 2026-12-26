@@ -11,20 +11,21 @@
 //!   record ends with the CRC32C of every byte above it, the magic and the
 //!   format version included (§2.1, §2.2: "CRC32C of the bytes above"). The
 //!   rest of the block is zero when written and never examined when read.
-//! - **A malformed copy is invalid, never a panic** (§2.2). A decoder
-//!   returns `StoreError::Corrupt` (XX001) for every byte sequence that is
-//!   not a well-formed record, checking in this order: the block holds the
-//!   whole record; the magic; the CRC; the field domains (`format_version`
-//!   is [`FORMAT_VERSION`], `page_size` is in [`PAGE_SIZES`],
-//!   `checksum_alg` is [`CHECKSUM_CRC32C`], `wal_seg_size` is not 0, and for
-//!   a meta also its `copy` byte is 0 or 1, `map_level` is at least 1 and
-//!   `epoch` is the low 32 bits of `ckpt_id`). That list is card A-2-0's pin
-//!   of "a malformed copy". Every field is decoded at its own width, so a
-//!   record that decodes encodes back to the same bytes.
-//! - **§14 step 1's range check is not the decoder's.** A meta whose
-//!   `T > ts_ckpt_hi` or `wal_start_lsn > wal_ckpt_end` decodes: the open
-//!   checks the meta it selected and fails with XX001 and no fallback (card
-//!   A-7d), which an invalid copy, one the open passes over, would not do.
+//! - **Intact and well-formed** (§2.2, card S-ZETA). A record is *intact*
+//!   when its magic and its CRC are valid: it exists. It is *well-formed*
+//!   when it is intact and its fields lie in their domains: a build may use
+//!   it. [`intact_page0`] and [`intact_meta`] tell the first and judge no
+//!   field; [`check_identity`] and [`check_meta`] are the one list of the
+//!   domains. The open rule reads the two apart, since an intact record of
+//!   the file that is not well-formed fails the open (`crate::open`); a
+//!   writer checks with [`decode_page0`] and [`decode_meta`], which ask for
+//!   both, so that no build writes a record that it refuses to open. Mutants
+//!   SEG-SIZE-FLOOR-SKIP, NULL-MAP-ROOT-OPENS, NULL-FREE-ROOT-OPENS,
+//!   NULL-DIR-ROOT-OPENS, META-RANGE-SKIP.
+//! - **No bytes make a decoder panic** (§2.2): each returns
+//!   `StoreError::Corrupt` (XX001) for every sequence it refuses. Every field
+//!   is decoded at its own width, so a record that decodes encodes back to
+//!   the same bytes.
 //! - **The places** (§2.2, §2.4): meta `k`'s primary copy is in slot
 //!   `1 + k mod 2` and its replica in parity `k mod 2`'s block of the
 //!   replica region; the slots that overlap the region are reserved.
@@ -80,6 +81,7 @@
 use crate::codec::{Reader, Writer, get_u32};
 use crate::crc::crc32c;
 use crate::store::StoreError;
+use crate::wal::segment::MIN_WAL_SEG_SIZE;
 
 /// The format version this build writes and opens. §2.1 gives the field,
 /// not its value; card A-2-0 pins 1 (a change is a format change, free
@@ -151,7 +153,7 @@ pub struct Identity {
     pub page_size: u32,
     /// The checksum algorithm: [`CHECKSUM_CRC32C`].
     pub checksum_alg: u8,
-    /// Bytes per WAL segment; not 0.
+    /// Bytes per WAL segment; at least `MIN_WAL_SEG_SIZE` (§12.1).
     pub wal_seg_size: u32,
     /// The file's creation UUID, written once at creation (§2.3).
     pub creation_uuid: [u8; 16],
@@ -321,30 +323,91 @@ fn check_crc(what: &str, record: &[u8], crc_at: usize) -> Result<(), StoreError>
     }
 }
 
-/// Checks the static fields' domains (§2.1; card A-2-0 Work 3).
-fn check_identity(what: &str, id: &Identity) -> Result<(), StoreError> {
-    if id.format_version != FORMAT_VERSION {
-        return Err(corrupt(format!(
-            "{what}: format_version {} is not {FORMAT_VERSION}",
-            id.format_version
-        )));
+/// A field outside its domain, and what it holds (§2.2 "Intact and
+/// well-formed"): the detail of the refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadField {
+    /// The field, by §2.1's or §2.2's name.
+    pub field: &'static str,
+    /// Its value; a reference's slot.
+    pub value: u64,
+}
+
+impl BadField {
+    /// `Ok` if `ok`, else `field` with `value`.
+    fn unless(ok: bool, field: &'static str, value: impl Into<u64>) -> Result<(), BadField> {
+        if ok {
+            Ok(())
+        } else {
+            Err(BadField {
+                field,
+                value: value.into(),
+            })
+        }
     }
-    if !is_page_size(id.page_size) {
-        return Err(corrupt(format!(
-            "{what}: page_size {} is not one of {PAGE_SIZES:?}",
-            id.page_size
-        )));
+}
+
+impl core::fmt::Display for BadField {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} {} is outside its domain (S-STORE §2.2)",
+            self.field, self.value
+        )
     }
-    if id.checksum_alg != CHECKSUM_CRC32C {
-        return Err(corrupt(format!(
-            "{what}: checksum_alg {} is not {CHECKSUM_CRC32C} (CRC32C)",
-            id.checksum_alg
-        )));
-    }
-    if id.wal_seg_size == 0 {
-        return Err(corrupt(format!("{what}: wal_seg_size is 0")));
-    }
-    Ok(())
+}
+
+/// The static fields' domains (§2.2 "Intact and well-formed").
+///
+/// # Errors
+///
+/// The first field outside its domain, `format_version` before every other,
+/// since another version may give the rest other domains.
+pub fn check_identity(id: &Identity) -> Result<(), BadField> {
+    BadField::unless(
+        id.format_version == FORMAT_VERSION,
+        "format_version",
+        id.format_version,
+    )?;
+    BadField::unless(is_page_size(id.page_size), "page_size", id.page_size)?;
+    BadField::unless(
+        id.checksum_alg == CHECKSUM_CRC32C,
+        "checksum_alg",
+        id.checksum_alg,
+    )?;
+    BadField::unless(
+        u64::from(id.wal_seg_size) >= MIN_WAL_SEG_SIZE,
+        "wal_seg_size",
+        id.wal_seg_size,
+    )
+}
+
+/// The domains of a meta copy's own fields, those that page 0 has not (§2.2
+/// "Intact and well-formed"; §14 step 1 for the two ranges). `copy` is the
+/// copy's `copy` byte.
+///
+/// # Errors
+///
+/// The first field outside its domain; for a range, its lower end.
+pub fn check_meta(meta: &Meta, copy: u8) -> Result<(), BadField> {
+    BadField::unless(copy <= MetaCopy::Replica as u8, "copy", copy)?;
+    BadField::unless(meta.map_level >= 1, "map_level", meta.map_level)?;
+    // No image has a null root (§2.3, §4.1, §4.3, §6.8; card S-CHI).
+    BadField::unless(!meta.map_root.is_null(), "map_root", meta.map_root.slot)?;
+    BadField::unless(!meta.free_root.is_null(), "free_root", meta.free_root.slot)?;
+    BadField::unless(meta.dir_root != 0, "dir_root", meta.dir_root)?;
+    // "epoch u32 k (low 32 bits)".
+    BadField::unless(
+        u64::from(meta.epoch) == meta.ckpt_id & u64::from(u32::MAX),
+        "epoch",
+        meta.epoch,
+    )?;
+    BadField::unless(meta.t <= meta.ts_ckpt_hi, "T", meta.t)?;
+    BadField::unless(
+        meta.wal_start_lsn <= meta.wal_ckpt_end,
+        "wal_start_lsn",
+        meta.wal_start_lsn,
+    )
 }
 
 /// Writes the static fields that follow `format_version` (and, in a meta,
@@ -394,11 +457,16 @@ pub fn encode_page0(id: &Identity) -> [u8; PAGE0_LEN] {
     seal(w)
 }
 
-/// The file's identity from page 0's record at the start of `block` (the
-/// file's first 4096 bytes, or any block that starts with the record).
-/// Every failure is `StoreError::Corrupt`, in the module doc's order: the
-/// whole record, the magic, the CRC, the field domains.
-pub fn decode_page0(block: &[u8]) -> Result<Identity, StoreError> {
+/// The static fields of an intact page 0 (§2.2) at the start of `block` (the
+/// file's first 4096 bytes, or any block that starts with the record). No
+/// field is judged: only `format_version` and `creation_uuid` mean something
+/// in a record that [`check_identity`] refuses.
+///
+/// # Errors
+///
+/// [`StoreError::Corrupt`] if the block is shorter than the record, or its
+/// magic or CRC is wrong: the record is not intact.
+pub fn intact_page0(block: &[u8]) -> Result<Identity, StoreError> {
     let record = whole_record("page 0", block, PAGE0_RECORD_LEN)?;
     let mut r = Reader::new(record);
     check_magic("page 0", r.array()?, PAGE0_MAGIC)?;
@@ -407,7 +475,18 @@ pub fn decode_page0(block: &[u8]) -> Result<Identity, StoreError> {
     let identity = read_static(&mut r, format_version)?;
     r.u32()?; // the crc, checked above
     r.finish()?;
-    check_identity("page 0", &identity)?;
+    Ok(identity)
+}
+
+/// The file's identity from a well-formed page 0 (§2.1, §2.2): what
+/// [`intact_page0`] reads, its fields in their domains.
+///
+/// # Errors
+///
+/// [`StoreError::Corrupt`] for every other block.
+pub fn decode_page0(block: &[u8]) -> Result<Identity, StoreError> {
+    let identity = intact_page0(block)?;
+    check_identity(&identity).map_err(|bad| corrupt(format!("page 0: {bad}")))?;
     Ok(identity)
 }
 
@@ -441,12 +520,16 @@ pub fn encode_meta(meta: &Meta, copy: MetaCopy) -> [u8; META_LEN] {
     seal(w)
 }
 
-/// The meta and its `copy` byte from the record at the start of `block` (a
-/// slot, a replica block, or any block that starts with the record). Every
-/// failure is `StoreError::Corrupt`, in the module doc's order: the whole
-/// record, the magic, the CRC, the field domains. §14 step 1's range check
-/// is not made here (module doc).
-pub fn decode_meta(block: &[u8]) -> Result<(Meta, MetaCopy), StoreError> {
+/// The fields and the `copy` byte of an intact meta copy (§2.2) at the start
+/// of `block` (a slot, a replica block, or any block that starts with the
+/// record). No field is judged: only the static ones mean something in a
+/// record of another `format_version`.
+///
+/// # Errors
+///
+/// [`StoreError::Corrupt`] if the block is shorter than the record, or its
+/// magic or CRC is wrong: the record is not intact.
+pub fn intact_meta(block: &[u8]) -> Result<(Meta, u8), StoreError> {
     let record = whole_record("meta", block, META_LEN)?;
     let mut r = Reader::new(record);
     check_magic("meta", r.array()?, META_MAGIC)?;
@@ -472,27 +555,6 @@ pub fn decode_meta(block: &[u8]) -> Result<(Meta, MetaCopy), StoreError> {
     let boot_id = r.u32()?;
     r.u32()?; // the crc, checked above
     r.finish()?;
-    check_identity("meta", &identity)?;
-    let copy = match copy {
-        0 => MetaCopy::Primary,
-        1 => MetaCopy::Replica,
-        other => {
-            return Err(corrupt(format!(
-                "meta: copy byte {other} is neither 0 (primary) nor 1 (replica)"
-            )));
-        }
-    };
-    if map_level < 1 {
-        return Err(corrupt(format!(
-            "meta: map_level {map_level} is below 1 (§4.1)"
-        )));
-    }
-    // §2.2: "epoch u32 k (low 32 bits)".
-    if u64::from(epoch) != ckpt_id & u64::from(u32::MAX) {
-        return Err(corrupt(format!(
-            "meta: epoch {epoch} is not the low 32 bits of ckpt_id {ckpt_id}"
-        )));
-    }
     let meta = Meta {
         identity,
         ckpt_id,
@@ -511,6 +573,25 @@ pub fn decode_meta(block: &[u8]) -> Result<(Meta, MetaCopy), StoreError> {
         wal_ckpt_end,
         ts_ckpt_hi,
         boot_id,
+    };
+    Ok((meta, copy))
+}
+
+/// The meta and its copy from a well-formed record (§2.2): what
+/// [`intact_meta`] reads, every field in its domain.
+///
+/// # Errors
+///
+/// [`StoreError::Corrupt`] for every other block.
+pub fn decode_meta(block: &[u8]) -> Result<(Meta, MetaCopy), StoreError> {
+    let (meta, copy) = intact_meta(block)?;
+    check_identity(&meta.identity)
+        .and_then(|()| check_meta(&meta, copy))
+        .map_err(|bad| corrupt(format!("meta: {bad}")))?;
+    let copy = if copy == MetaCopy::Primary as u8 {
+        MetaCopy::Primary
+    } else {
+        MetaCopy::Replica
     };
     Ok((meta, copy))
 }

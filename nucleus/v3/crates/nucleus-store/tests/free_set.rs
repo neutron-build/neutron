@@ -26,7 +26,7 @@ mod wb_support;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use nucleus_env::File;
+use nucleus_env::{EnvError, File};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
     Hold, ImageFreeRoot, ImageMapRoot, ImageSlot, PageKey, Pool, PoolConfig, SlotInit, SlotUse,
@@ -686,7 +686,7 @@ fn small() -> Result<(Rig, ImageFreeRoot), String> {
 /// XX001"): a leaf or the root is changed and sealed again, its parent's ref
 /// with it. Mutants READER-TRUSTS-TAIL, READER-TRUSTS-RESERVED,
 /// READER-TRUSTS-OWN-PAGES, READER-TRUSTS-CHILDREN, READER-TRUSTS-KIND,
-/// READER-SIZES-FIRST.
+/// READER-SIZES-FIRST, ZERO-COUNT-AS-INVARIANT.
 #[test]
 fn reader_refuses() {
     type Change = fn(&mut [u8], &ImageFreeRoot);
@@ -739,7 +739,9 @@ fn reader_refuses() {
     }
     // Counts that no such file has, refused before a bitmap is sized by them,
     // and refs that name no page.
-    let wrong: [fn(&mut ImageFreeRoot); 8] = [
+    let wrong: [fn(&mut ImageFreeRoot); 10] = [
+        |f| f.slot_count = 0,
+        |f| f.next_lpid = 0,
         |f| f.slot_count = 601,
         |f| f.slot_count = u64::MAX,
         |f| f.slot_count = 257,
@@ -754,6 +756,62 @@ fn reader_refuses() {
         change(&mut free);
         let got = read(&rig.file, &free, &rig.geom);
         assert_class(&format!("case {i}"), &got, Sqlstate::DataCorrupted).unwrap();
+    }
+}
+
+/// A file that says it is as long as a file can be.
+struct Long<'a>(&'a WbFile);
+
+impl File for Long<'_> {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {
+        self.0.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), EnvError> {
+        self.0.write_at(off, buf)
+    }
+    fn sync_data(&self) -> Result<(), EnvError> {
+        self.0.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), EnvError> {
+        self.0.sync_all()
+    }
+    fn len(&self) -> Result<u64, EnvError> {
+        Ok(u64::MAX)
+    }
+    fn set_len(&self, len: u64) -> Result<(), EnvError> {
+        self.0.set_len(len)
+    }
+    fn lock_exclusive(&self) -> Result<(), EnvError> {
+        self.0.lock_exclusive()
+    }
+    fn lock_shared(&self) -> Result<(), EnvError> {
+        self.0.lock_shared()
+    }
+    fn unlock(&self) -> Result<(), EnvError> {
+        self.0.unlock()
+    }
+}
+
+/// A-7b-F3 (b): counts that the file's length allows and the root does not are
+/// refused by the root, before a bitmap is allocated for them. Allocated first,
+/// these would fail as 53200: 2^51 bits are more than an address space holds.
+/// Mutant READER-SIZES-BEFORE-ROOT.
+#[test]
+fn counts_are_checked_against_the_root() {
+    let (rig, good) = small().unwrap();
+    let file = Long(&rig.file);
+    let read =
+        |slots: u64, lpids: u64| read_free_set(&file, PS, &rig.geom, good.root, slots, lpids);
+    read(good.slot_count, good.next_lpid).unwrap();
+    for (slots, lpids) in [
+        (1 << 51, good.next_lpid),
+        (1 << 51, 1 << 51),
+        // One leaf more than the root has refs, at its own level.
+        (good.slot_count, BITS + 1),
+        (BITS + 1, good.next_lpid),
+    ] {
+        let got = read(slots, lpids);
+        assert_class(&format!("{slots}, {lpids}"), &got, Sqlstate::DataCorrupted).unwrap();
     }
 }
 
