@@ -1,5 +1,5 @@
-//! DropTree (S-STORE §6.8 "DropTree(id)", §5.4, §9.2, §10.5 "Drops"; card
-//! A-7b-C), one thread: the mark, the walk step by step against
+//! DropTree (S-STORE §6.8 "DropTree(id)", §6.7, §5.4, §9.2, §10.5 "Drops";
+//! cards A-7b-C and A-7b-D), one thread: the mark, the walk step by step against
 //! `drop_support`'s model, the last step's restarts, the claim, the height
 //! bound, the images of flips between the steps, and case B of
 //! `t_root_name_reuse`. The races are `drop_race.rs`'s, a crash is
@@ -10,7 +10,9 @@
 //! DROP-UNLINK-SPLIT, DROP-EMPTY-PARENT-KEPT, DROP-ENTRY-SPLIT,
 //! DROP-FREE-BEFORE-REMOVE, DROP-LAST-MAPLEAF-UNPINNED,
 //! DROP-UNLINK-MAPLEAF-UNPINNED, ROOT-UNPUBLISH-LATE, DROP-SECOND-WALK,
-//! DROP-CLAIM-KEPT, DROP-CHAIN-LEAKED, DROP-WRONG-CELL, HEIGHT-SKIP-POISONS,
+//! DROP-CLAIM-KEPT, DROP-WRONG-CELL, DROP-DIR-PATH-KEPT, DROP-COLD-DEPTH,
+//! DROP-CHAIN-LEAKED, DROP-CHAIN-FIRST-ONLY, DROP-LEAF-CHAINS, DROP-CHAIN-SPLIT,
+//! DROP-CHAIN-UNDER-P, DROP-CHAIN-MAPLEAF-UNPINNED, HEIGHT-SKIP-POISONS,
 //! HEIGHT-SKIP-ANY-OP, HEIGHT-SKIP-SILENT, HEIGHT-SKIP-STICKY.
 
 mod btree_support;
@@ -18,21 +20,22 @@ mod btree_wb_support;
 mod drop_support;
 mod wb_support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use btree_support::{Shape, ek, f_min, live, over};
 use btree_wb_support::{
-    cells_in, evict_everything, evict_out, geometry, invalid, pin, s2_tree_pages, store_at_floor,
+    evict_everything, evict_out, geometry, invalid, pin, rewrite, s2_tree_pages, store_at_floor,
 };
 use drop_support::{
-    DROPPING, FANOUT, LIVE, Pages, Whole, even, exact, leaf, make, plant, thin, whole,
+    DROPPING, FANOUT, LIVE, Pages, Seen, Whole, even, exact, leaf, lengthen, long, make, plant,
+    thin, used, whole,
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::{
-    BTree, Created, Directory, DropWalk, Dropped, GcStep, LiveTree, Marks, Rooted, SweepPos, Swept,
-    TreeEvent, TreeKind, TreeState, Walked,
+    BTree, Created, Directory, DropWalk, Dropped, GcStep, LiveTree, Marks, RestartCause, Rooted,
+    SweepPos, Swept, TreeEvent, TreeKind, TreeState, Walked,
 };
 use nucleus_store::buf::{Hold, HookPoint, ImageSlot, PageKey, Pool};
 use nucleus_store::meta::Ref;
@@ -56,7 +59,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A store with X of one shape and Y.
 struct World {
     file: Arc<WbFile>,
-    pool: StdPool,
+    pool: Arc<StdPool>,
     dir: Directory,
     /// The directory's events since the last look.
     log: Arc<Mutex<Vec<TreeEvent>>>,
@@ -86,7 +89,7 @@ impl World {
         make(&pool, &dir, Y)?;
         let mut w = World {
             file,
-            pool,
+            pool: Arc::new(pool),
             dir,
             log,
             act,
@@ -95,6 +98,16 @@ impl World {
         w.grow_y(9)?;
         lock(&w.log).clear();
         Ok(w)
+    }
+
+    /// Long values for X, of 2 to 4 pages: leaves with none, with one and with two.
+    fn lengthen_x(&self) -> Res {
+        let x = self.root(X)?;
+        let n = self.exact()?.trees.get(&X).map_or(0, |x| x.entries.len()) as u64;
+        for u in (1..=n.max(1)).filter(|u| u % 4 < 2 || n < 4) {
+            lengthen(&self.pool, x, &[u], 5000 + 4000 * (u as usize % 3))?;
+        }
+        Ok(())
     }
 
     fn root(&self, id: u64) -> Res<u64> {
@@ -134,7 +147,8 @@ impl World {
 
     /// One step: what it answered and which pages it freed, all by one
     /// operation, the only one that mutated, with no restart after a mutation
-    /// (§5.6, I-LINK-ATOMIC).
+    /// (§5.6, I-LINK-ATOMIC). One that frees a chain frees one and nothing else,
+    /// holding only its leaf (§6.8 step 2 "Chains first").
     fn step(&self, walk: &mut DropWalk<'_>) -> Res<(Walked, Vec<u64>)> {
         lock(&self.log).clear();
         let tree = self.dir.tree(walk.id())?;
@@ -160,12 +174,15 @@ impl World {
             return Err(invalid("the root was freed under its name"));
         }
         let (mut freed, mut done, mut now) = (Vec::new(), 0, 0);
+        let (mut alone, mut chains) = (0, Vec::new());
         for e in lock(&self.log).iter() {
             match e {
                 TreeEvent::Freed { lpid } => {
                     freed.push(*lpid);
                     now += 1;
                 }
+                TreeEvent::LeafOnly { .. } => alone += 1,
+                TreeEvent::ChainFreed { pages, .. } => chains.push(*pages as usize),
                 TreeEvent::Restart { mutated: true, .. } => {
                     return Err(invalid("a restart after a mutation"));
                 }
@@ -182,13 +199,17 @@ impl World {
         if done != u32::from(matches!(got, Walked::Step | Walked::Done)) {
             return Err(invalid(&format!("{got:?} after {done} mutations")));
         }
+        if alone != chains.len() || (alone > 0 && chains != [freed.len()]) {
+            return Err(invalid(&format!("chains of {chains:?} among {freed:?}")));
+        }
         Ok((got, freed))
     }
 
     /// Every step of X's walk, `between` before each.
     fn walk_out(&mut self, mut between: impl FnMut(&mut World) -> Res) -> Res<usize> {
         let before = self.exact()?.trees.remove(&X);
-        let mut left = before.ok_or_else(|| invalid("no X"))?.pages;
+        let mut was = before.ok_or_else(|| invalid("no X"))?;
+        let mut left = was.pages.clone();
         for n in 1.. {
             between(self)?;
             let (got, freed) = {
@@ -200,9 +221,38 @@ impl World {
                     return Err(invalid(&format!("step {n} freed {x}, not X's or again")));
                 }
             }
+            // A chain goes whole, with the first entry that names one and no other;
+            // a leaf goes when it has none.
+            if let Some((key, _)) = was.chains.iter().find(|c| c.1 == freed) {
+                let first = was.chains.first().map(|c| &c.0);
+                if first != Some(key) {
+                    return Err(invalid(&format!("step {n} took a later chain")));
+                }
+                was.entries.retain(|e| e.0 != *key);
+                was.chains.remove(0);
+            } else if let Some(x) = freed
+                .iter()
+                .find(|x| was.chains.iter().any(|c| c.1.contains(x)))
+            {
+                return Err(invalid(&format!(
+                    "step {n} freed {x}, of a chain, by itself"
+                )));
+            } else {
+                let last = |x: &Seen| x.entries.last().cloned();
+                let now = self.exact()?.trees.remove(&X);
+                let kept = now.as_ref().map_or(Vec::new(), |x| x.entries.clone());
+                if !was.entries.ends_with(&kept) || now.is_some_and(|x| last(&x) != last(&was)) {
+                    return Err(invalid(&format!("step {n} left other entries")));
+                }
+                was.entries = kept;
+            }
             let now = self.exact()?;
             match (got, now.trees.get(&X)) {
-                (Walked::Step, Some(x)) if x.state == DROPPING && x.pages == left => {
+                (Walked::Step, Some(x))
+                    if x.state == DROPPING
+                        && x.pages == left
+                        && (&x.entries, &x.chains) == (&was.entries, &was.chains) =>
+                {
                     BTree::at(&self.pool, x.root)
                         .check()
                         .map_err(StoreError::Corrupt)?;
@@ -249,11 +299,15 @@ fn shapes() -> Res<Vec<(&'static str, Shape)>> {
 /// At every step the pages in use are those of the live trees, the directory's
 /// and those the walk has not freed yet; each page of the tree goes once; the
 /// other tree is as if alone, though it takes the freed pages, and the walk goes
-/// on under a new claim each time. With everything in frames and with nothing.
+/// on under a new claim each time. With everything in frames and with nothing,
+/// without long values and with some.
 #[test]
 fn t_drop_model() {
-    let run = |shape: &Shape, cold: bool, reuse: bool| -> Res {
-        let mut w = World::new(200, 2, 5, shape)?;
+    let run = |shape: &Shape, cold: bool, reuse: bool, long: bool| -> Res {
+        let mut w = World::new(300, 2, 5, shape)?;
+        if long {
+            w.lengthen_x()?;
+        }
         let r = w.root(X)?;
         let leaves = w.exact()?.trees.remove(&X).map_or(0, |x| x.pages.len());
         assert_eq!(w.dir.drop_tree(&w.pool, X, 3)?, Dropped::Marked);
@@ -281,7 +335,10 @@ fn t_drop_model() {
     };
     for (name, shape) in shapes().unwrap() {
         for (cold, reuse) in [(false, false), (true, false), (false, true), (true, true)] {
-            run(&shape, cold, reuse).unwrap_or_else(|e| panic!("{name}, {cold} {reuse}: {e}"));
+            for long in [false, true] {
+                run(&shape, cold, reuse, long)
+                    .unwrap_or_else(|e| panic!("{name}, {cold} {reuse} {long}: {e}"));
+            }
         }
     }
 }
@@ -409,14 +466,167 @@ fn no_maps(pool: &StdPool) -> Res {
     Ok(())
 }
 
+/// The pins one thread holds, by page, and what it did wrong with them.
+#[derive(Default)]
+struct Pins {
+    now: HashMap<PageKey, usize>,
+    /// The most pages and the most MapLeafs at once, a page pinned twice twice.
+    pages: usize,
+    maps: usize,
+    /// The page a restart pins, until the retry has its latch: its pin stays
+    /// (§5.4's path term).
+    cold: Option<PageKey>,
+    /// The page a restart is about to pin: its load latches it too.
+    wanted: Option<PageKey>,
+    /// The leaf whose chain is being freed (§6.7 "Freeing").
+    leaf: Option<u64>,
+    chains: usize,
+    wrong: Vec<String>,
+}
+
+impl Pins {
+    fn count(&self, maps: bool) -> usize {
+        let of = |k: &&PageKey| matches!(k, PageKey::MapLeaf(_)) == maps;
+        self.now.keys().filter(of).map(|k| self.now[k]).sum()
+    }
+
+    fn pool(&mut self, point: HookPoint, key: PageKey) {
+        match point {
+            HookPoint::Pinned => *self.now.entry(key).or_default() += 1,
+            HookPoint::Unpinned => {
+                if let Some(n) = self.now.get_mut(&key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.now.remove(&key);
+                    }
+                }
+                if self.cold == Some(key) && !self.now.contains_key(&key) {
+                    self.wrong
+                        .push(format!("{key:?} let go before its retry came"));
+                }
+            }
+            HookPoint::LatchGranted if self.cold == Some(key) => self.cold = None,
+            _ => {}
+        }
+        self.pages = self.pages.max(self.count(false));
+        self.maps = self.maps.max(self.count(true));
+        // The load of a chain page pins the MapLeaf that the free holds once more.
+        let maps = self.now.keys().filter(|k| matches!(k, PageKey::MapLeaf(_)));
+        if self.leaf.is_some() && (self.count(false) > 2 || maps.count() > 1) {
+            self.wrong
+                .push(format!("a chain's free holds {:?}", self.now));
+        }
+    }
+
+    fn event(&mut self, e: &TreeEvent) {
+        match e {
+            TreeEvent::Restart {
+                cause: RestartCause::ColdPage(key),
+                ..
+            } => self.wanted = Some(*key),
+            TreeEvent::RestartPinned if self.wanted.is_some() => {
+                self.cold = self.wanted.take();
+            }
+            TreeEvent::LeafOnly { leaf } => {
+                self.leaf = Some(*leaf);
+                if self.now != HashMap::from([(PageKey::Lpid(*leaf), 1)]) {
+                    self.wrong
+                        .push(format!("beside leaf {leaf}: {:?}", self.now));
+                }
+            }
+            TreeEvent::ChainFreed { .. } => {
+                self.leaf = None;
+                self.chains += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Watch the pins of `pool` from here on; the tree's events are the caller's to
+/// give.
+fn watch(pool: &StdPool) -> Arc<Mutex<Pins>> {
+    let pins = Arc::new(Mutex::new(Pins::default()));
+    let seen = Arc::clone(&pins);
+    pool.set_probe(Arc::new(move |point, key, _| lock(&seen).pool(point, key)));
+    pins
+}
+
+/// Trees dropped under a directory of two levels, one from each leaf in turn
+/// (card A-7b-C-F1): the mark and the last step change the leaf that holds the
+/// entry, and no other page of the directory, and none of it is freed; the page a
+/// cold last step waited for keeps its pin through the retry's descent of the
+/// directory. With everything in frames, and at the least pool with nothing.
+#[test]
+fn a_drop_under_a_tall_directory() {
+    const TREES: u64 = 260;
+    let run = |cold: bool| -> Res {
+        let frames = if cold { f_min(1, 3) } else { 900 };
+        let w = World::new(frames, 1, 3, &even(&mut 1, 2, 2)?)?;
+        for id in 100..100 + TREES {
+            let root = make(&w.pool, &w.dir, id)?;
+            if id % 7 == 0 {
+                plant(&w.pool, root, &even(&mut 1, 2, 2)?)?;
+            }
+        }
+        let own = |all: &Whole| -> Pages {
+            let theirs: Pages = all.trees.values().flat_map(|t| t.pages.clone()).collect();
+            all.pages.difference(&theirs).copied().collect()
+        };
+        let mut want = w.exact()?;
+        let pages = own(&want);
+        assert!(pages.len() >= 3, "a directory of {} pages", pages.len());
+        let pins = watch(&w.pool);
+        let held = Arc::clone(&pins);
+        let (pool, mut retry) = (Arc::clone(&w.pool), false);
+        *lock(&w.act) = Some(Box::new(move |e| {
+            lock(&held).event(e);
+            match e {
+                // Each operation begins with nothing in a frame, the last step
+                // too, which follows another in the same call.
+                TreeEvent::GateAcquired if cold && !retry => {
+                    evict_everything(&pool).unwrap();
+                }
+                TreeEvent::Restart { .. } => retry = true,
+                TreeEvent::GateReleased { .. } => retry = false,
+                _ => {}
+            }
+        }));
+        for id in (0..20).map(|i| 100 + (i * 77) % TREES) {
+            assert_eq!(w.dir.drop_tree(&w.pool, id, 0)?, Dropped::Marked);
+            if let Some(x) = want.trees.get_mut(&id) {
+                x.state = DROPPING;
+            }
+            assert_eq!(w.exact()?, want);
+            let mut walk = w.walk(id)?;
+            while w.step(&mut walk)?.0 != Walked::Done {}
+            drop(walk);
+            if let Some(x) = want.trees.remove(&id) {
+                want.pages.retain(|p| !x.pages.contains(p));
+            }
+            assert_eq!(w.exact()?, want);
+        }
+        assert_eq!(own(&want), pages);
+        let pins = lock(&pins);
+        assert_eq!((&pins.now, &pins.wrong), (&HashMap::new(), &Vec::new()));
+        Ok(())
+    };
+    run(false).unwrap();
+    run(true).unwrap();
+}
+
 /// The step before the last and the last each meet every page they need out of
 /// its frame, and every MapLeaf: they restart before they change anything
 /// (§5.6, §6.8 step 3), at the least pool one thread may have, with no more pins
-/// than §5.4 counts for it: `H + 2` pages and `H + 2` MapLeafs.
+/// than §5.4 counts for it: `H + 2` pages and `H + 2` MapLeafs. A chain goes under
+/// its leaf's latch alone, one page and one MapLeaf at a time, however long it is.
 #[test]
 fn a_cold_walk_restarts_before_it_changes() {
-    let run = |shape: &Shape, h: u32, maps: bool| -> Res {
+    let run = |shape: &Shape, h: u32, maps: bool, long: &[(u64, usize)]| -> Res {
         let mut w = World::new(f_min(1, h), 1, h, shape)?;
+        for (u, len) in long {
+            lengthen(&w.pool, w.root(X)?, &[*u], *len)?;
+        }
         assert_eq!(w.pool.height_bound(), h);
         let chill = move |w: &World| {
             if maps {
@@ -427,32 +637,23 @@ fn a_cold_walk_restarts_before_it_changes() {
         };
         chill(&w)?;
         w.dir.drop_tree(&w.pool, X, 0)?;
-        let most = Arc::new(Mutex::new(BTreeMap::<bool, (usize, usize)>::new()));
-        let seen = Arc::clone(&most);
-        w.pool.set_probe(Arc::new(move |point, key, _| {
-            let mut seen = lock(&seen);
-            let (now, most) = seen.entry(matches!(key, PageKey::MapLeaf(_))).or_default();
-            match point {
-                HookPoint::Pinned => *now += 1,
-                HookPoint::Unpinned => *now = now.saturating_sub(1),
-                _ => {}
-            }
-            *most = (*now).max(*most);
-        }));
+        let pins = watch(&w.pool);
         evict_everything(&w.pool)?;
         let restarts = Arc::new(Mutex::new(0));
-        let count = Arc::clone(&restarts);
+        let (count, held) = (Arc::clone(&restarts), Arc::clone(&pins));
         *lock(&w.act) = Some(Box::new(move |e| {
             *lock(&count) += u32::from(matches!(e, TreeEvent::Restart { .. }));
+            lock(&held).event(e);
         }));
         w.walk_out(|w| chill(w))?;
         *lock(&w.act) = None;
         assert!(*lock(&restarts) > 0);
         let limit = h as usize + 2;
-        for (map, (now, most)) in lock(&most).iter() {
-            assert!(*now == 0 && *most <= limit, "{map}: {now}, {most}");
-            println!("map {map}: {most} of {limit}");
-        }
+        let pins = lock(&pins);
+        assert_eq!((&pins.now, &pins.wrong), (&HashMap::new(), &Vec::new()));
+        println!("pages {}, MapLeafs {} of {limit}", pins.pages, pins.maps);
+        assert!(pins.pages <= limit && pins.maps <= limit);
+        assert_eq!(pins.chains, long.len());
         Ok(())
     };
     let n = &mut 1;
@@ -462,8 +663,22 @@ fn a_cold_walk_restarts_before_it_changes() {
         (leaf(n, 2).unwrap(), 3),
     ];
     for (shape, h) in &shapes {
-        run(shape, *h, false).unwrap();
-        run(shape, *h, true).unwrap();
+        for maps in [false, true] {
+            run(shape, *h, maps, &[]).unwrap();
+        }
+    }
+    // More pages than the pool has frames, over many MapLeafs.
+    let long = 4056 * (f_min(1, 4) as usize + 9);
+    let n = &mut 1;
+    let shapes = [
+        (thin(3, leaf(n, 2).unwrap()), 4, [(1, 9000), (2, long)]),
+        (even(n, 3, 2).unwrap(), 4, [(4, long), (9, 4057)]),
+        (leaf(n, 2).unwrap(), 3, [(11, 4056 * 3), (12, long)]),
+    ];
+    for (shape, h, long) in &shapes {
+        for maps in [false, true] {
+            run(shape, *h, maps, long).unwrap();
+        }
     }
 }
 
@@ -474,15 +689,18 @@ fn a_cold_walk_restarts_before_it_changes() {
 /// `drop_crash.rs`'s.
 #[test]
 fn t_drop_images() {
-    let run = |shape: &Shape, evict: bool| -> Res {
-        let mut w = World::new(200, 2, 5, shape)?;
+    let run = |shape: &Shape, evict: bool, long: bool| -> Res {
+        let mut w = World::new(300, 2, 5, shape)?;
+        if long {
+            w.lengthen_x()?;
+        }
         s1_flip(&w.pool)?;
         w.pool.step2_data()?;
         w.pool.step2_map()?;
         w.pool.step2_free()?;
         assert_eq!(w.dir.drop_tree(&w.pool, X, 0)?, Dropped::Marked);
         let mut states = BTreeSet::new();
-        for _ in 0..40 {
+        for _ in 0..80 {
             if evict {
                 evict_everything(&w.pool)?;
             }
@@ -503,7 +721,7 @@ fn t_drop_images() {
             let at = w.pool.step2_map()?;
             let pages = s2_tree_pages(&w.file, at, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
             let got = whole(w.dir.root(), |x| match pages.get(&x) {
-                Some(bytes) => cells_in(bytes),
+                Some(bytes) => Ok(bytes.clone()),
                 None => Err(invalid(&format!("the image does not map {x}"))),
             })?;
             assert_eq!(got, want);
@@ -527,7 +745,9 @@ fn t_drop_images() {
     };
     for (name, shape) in shapes().unwrap() {
         for evict in [false, true] {
-            run(&shape, evict).unwrap_or_else(|e| panic!("{name}, {evict}: {e}"));
+            for long in [false, true] {
+                run(&shape, evict, long).unwrap_or_else(|e| panic!("{name}, {evict} {long}: {e}"));
+            }
         }
     }
 }
@@ -685,42 +905,6 @@ fn t_height_bound_background() {
     run().unwrap();
 }
 
-/// An entry with a chain is card A-7b-D's: the step that meets its leaf, the
-/// last step among them, frees nothing, leaks nothing and marks nothing, and
-/// the tree stays whole and `dropping`.
-#[test]
-fn a_chain_stops_the_walk() {
-    let run = |shape: &Shape, steps: usize| -> Res {
-        let w = World::new(200, 2, 4, shape)?;
-        let r = w.root(X)?;
-        BTree::at(&w.pool, r).insert(&ek(900, 5), &live(&[1; 6000])?, 0)?;
-        let mut chained = BTree::at(&w.pool, r).pages()?;
-        w.dir.drop_tree(&w.pool, X, 0)?;
-        let mut walk = w.walk(X)?;
-        for _ in 0..steps {
-            let (got, freed) = w.step(&mut walk)?;
-            assert_eq!(got, Walked::Step);
-            chained.retain(|x| !freed.contains(x));
-        }
-        for _ in 0..2 {
-            let (got, freed) = w.step(&mut walk)?;
-            assert!(matches!(got, Walked::Chained { tree: X, .. }), "{got:?}");
-            assert!(freed.is_empty());
-        }
-        assert_eq!(BTree::at(&w.pool, r).pages()?, chained);
-        assert!(
-            chained
-                .iter()
-                .all(|x| !w.pool.lpid_is_free(*x).unwrap_or(true))
-        );
-        assert_eq!(w.pool.poison().class(), None);
-        Ok(())
-    };
-    let n = &mut 1;
-    run(&leaf(n, 2).unwrap(), 0).unwrap();
-    run(&even(n, 2, 4).unwrap(), 3).unwrap();
-}
-
 /// Damage under a `dropping` entry that stays (§6.8 "Root names", §9.2): a root
 /// that no frame holds and the map does not name, and a child likewise. XX001,
 /// and the store is marked.
@@ -755,4 +939,128 @@ fn a_walk_that_meets_damage_marks() {
     run(&even(n, 2, 3).unwrap(), false).unwrap();
     run(&even(n, 2, 3).unwrap(), true).unwrap();
     run(&thin(2, leaf(n, 2).unwrap()), true).unwrap();
+}
+
+/// The bytes of page `x` changed past every check.
+fn poke(pool: &StdPool, x: u64, at: usize, with: &[u8]) -> Res {
+    rewrite(pool, x, |page| {
+        let to = page.get_mut(at..at + with.len());
+        to.ok_or_else(|| invalid("a poke past the page"))?
+            .copy_from_slice(with);
+        Ok(())
+    })
+}
+
+/// A damaged chain (§6.7 "Format"): a page that names another kind of page, its
+/// own leaf, a page before it, itself, one this free has freed already, one of
+/// another chain at another place, a free one or none. The step ends in XX001 and
+/// the mark; it has freed no page but the chain's own before the damage; the image
+/// from before is whole. A page of another chain at the same place is not told
+/// from its own (S-STORE §5.3 "One case is left open"): the other chain's own free
+/// then finds it gone.
+#[test]
+fn a_damaged_chain_marks() {
+    const Z: u64 = 9;
+    const NEXT: usize = 24;
+    let run = |what: &str| -> Res {
+        let w = World::new(200, 2, 4, &even(&mut 1, 2, 2)?)?;
+        let z = make(&w.pool, &w.dir, Z)?;
+        for root in [w.root(X)?, z] {
+            lengthen(&w.pool, root, &[1], 4056 * 4)?;
+        }
+        let was = w.exact()?;
+        let chain = |id: u64| -> Res<Vec<u64>> {
+            let chains = was.trees.get(&id).map(|t| &t.chains);
+            let first = chains.and_then(|c| c.first());
+            Ok(first.ok_or_else(|| invalid("no chain"))?.1.clone())
+        };
+        let (own, other) = (chain(X)?, chain(Z)?);
+        s1_flip(&w.pool)?;
+        w.pool.step2_data()?;
+        let at = w.pool.step2_map()?;
+        w.pool.step2_free()?;
+
+        let x = was.trees.get(&X).ok_or_else(|| invalid("no X"))?;
+        let leaf = BTree::at(&w.pool, x.root).pages()?;
+        let leaf = leaf.iter().find(|p| **p != x.root && !own.contains(p));
+        // Page `at` of the chain names `to`; the pages before `freed` go first.
+        let (at_page, to, freed) = match what {
+            "another kind" => (1, w.root(Y)?, 2),
+            "its leaf" => (1, *leaf.ok_or_else(|| invalid("no leaf"))?, 2),
+            "the page before" => (2, own[1], 3),
+            "itself" => (1, own[1], 2),
+            "its first" => (2, own[0], 3),
+            "another's, elsewhere" => (1, other[1], 2),
+            "a free page" => (1, w.pool.lpid_stats()?.next_lpid, 2),
+            "none" => (1, 0, 2),
+            "another's, the same place" => (1, other[2], 2),
+            _ => return Err(invalid(what)),
+        };
+        poke(&w.pool, own[at_page], NEXT, &to.to_le_bytes())?;
+        assert_eq!(w.dir.drop_tree(&w.pool, X, 0)?, Dropped::Marked);
+        let before = used(&w.pool)?;
+        let mut walk = w.walk(X)?;
+        let got = walk.step(&w.pool);
+        let after = used(&w.pool)?;
+        let gone: Pages = before.difference(&after).copied().collect();
+        let mut proved: Pages = own[..freed].iter().copied().collect();
+        if what == "another's, the same place" {
+            assert_eq!(got?, Walked::Step);
+            proved.extend(&other[2..]);
+            assert_eq!(gone, proved);
+            drop(walk);
+            w.dir.drop_tree(&w.pool, Z, 0)?;
+            let got = w.walk(Z)?.step(&w.pool);
+            assert!(matches!(got, Err(StoreError::Corrupt(_))), "{got:?}");
+        } else {
+            assert!(matches!(got, Err(StoreError::Corrupt(_))), "{got:?}");
+            // The page that names the wrong one may be refused by its own fields.
+            assert!(gone.is_subset(&proved), "{gone:?}, not {proved:?}");
+            assert!(matches!(walk.step(&w.pool), Err(StoreError::Stopped(_))));
+        }
+        assert_eq!(w.pool.poison().class(), Some(Sqlstate::DataCorrupted));
+        let pages = s2_tree_pages(&w.file, at, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
+        let image = whole(w.dir.root(), |x| match pages.get(&x) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => Err(invalid(&format!("the image does not map {x}"))),
+        })?;
+        assert_eq!(image, was);
+        Ok(())
+    };
+    for what in [
+        "another kind",
+        "its leaf",
+        "the page before",
+        "itself",
+        "its first",
+        "another's, elsewhere",
+        "a free page",
+        "none",
+        "another's, the same place",
+    ] {
+        run(what).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+/// Long values among short ones, of one page and of many, in a tree that inserts
+/// made, and one of the longest a leaf's worth of them; what the walk leaves is
+/// read back whole at each step.
+#[test]
+fn a_drop_of_long_values() {
+    let run = || -> Res {
+        let mut w = World::new(300, 2, 4, &leaf(&mut 1, 0)?)?;
+        let x = w.root(X)?;
+        for u in 1..=60 {
+            let len = [40, 4056, 4057, 30_000][u as usize % 4];
+            BTree::at(&w.pool, x).insert(&ek(u, 5), &live(&long(u, len))?, 0)?;
+        }
+        let all = w.exact()?.trees.remove(&X).ok_or_else(|| invalid("no X"))?;
+        assert_eq!(all.chains.len(), 45);
+        assert_eq!(w.dir.drop_tree(&w.pool, X, 0)?, Dropped::Marked);
+        let steps = w.walk_out(|w| w.grow_y(1))?;
+        // One for each chain, and one or more for the leaves.
+        assert!(steps > 45, "{steps}");
+        Ok(())
+    };
+    run().unwrap();
 }

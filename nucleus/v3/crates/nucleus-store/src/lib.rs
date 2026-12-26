@@ -120,8 +120,7 @@
 //!   job (§10.2) are not: B-3; no
 //!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
 //!   truncation: A-4d; the prune's `w` is its caller's argument (§10.1): B-1c;
-//! - the tree directory (§6.8): a drop's walk stops at a leaf that names an
-//!   overflow chain: A-7b-D; the read-write open builds the root table, but
+//! - the tree directory (§6.8): the read-write open builds the root table, but
 //!   refuses a `DropTree` above `T` and an image that holds a tree whose drop
 //!   had begun, so it goes on with no walk: A-7d-G;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the

@@ -1,10 +1,11 @@
-//! What the drop's tests share (card A-7b-C): the model that judges it, and
-//! trees of a given shape under a directory entry.
+//! What the drop's tests share (cards A-7b-C and A-7b-D): the model that judges
+//! it, and trees of a given shape under a directory entry.
 //!
 //! The model is one sentence: the pages in use are the directory's, those of
 //! the `live` trees and those a walk has not freed yet, each reached once from
-//! the directory's root. [`whole`] reads that off the pages' own bytes, from the
-//! pool or from an image, and asks nothing of the store's own walks.
+//! the directory's root, the pages of overflow chains with the entries that name
+//! them. [`whole`] reads that off the pages' own bytes, from the pool or from an
+//! image, and asks nothing of the store's own walks.
 
 #![allow(dead_code)]
 // Each test binary uses a part.
@@ -12,8 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nucleus_env::File;
-use nucleus_store::btree::{Directory, TreeKind};
+use nucleus_store::btree::{BTree, Directory, TreeKind};
 use nucleus_store::buf::{Hold, PageKey, PinOutcome, Pool};
+use nucleus_store::entry::{self, Tag};
 use nucleus_store::page::{self, PageKind};
 use nucleus_store::sync::Primitives;
 use nucleus_store::{PageId, StoreError};
@@ -41,7 +43,11 @@ pub struct Seen {
     pub root: u64,
     pub state: u8,
     pub pages: Pages,
+    /// The entries, a value in a chain as if it stood in the leaf.
     pub entries: Entries,
+    /// The pages of its chains, by the key of the entry that names each; `pages`
+    /// has them too.
+    pub chains: Vec<(Vec<u8>, Vec<u64>)>,
 }
 
 /// Everything the directory at one root leads to.
@@ -52,20 +58,61 @@ pub struct Whole {
     pub pages: Pages,
 }
 
-/// The pages and entries below `root`, in key order; `all` takes the pages too
-/// and refuses one it has.
+/// Eight bytes at `at`, little-endian.
+fn word(b: &[u8], at: usize) -> Result<u64, StoreError> {
+    let w = b.get(at..).and_then(|b| b.first_chunk());
+    Ok(u64::from_le_bytes(
+        *w.ok_or_else(|| invalid("a short page"))?,
+    ))
+}
+
+/// The pages of a chain in order, and the value as it would stand in the leaf.
+type Chained = (Vec<u64>, Vec<u8>);
+
+/// The chain that the entry value `v` names, by S-STORE §6.7 "Format" and §7.3.
+/// `None` if `v` names none.
+fn chain(
+    v: &[u8],
+    bytes: &impl Fn(u64) -> Result<Vec<u8>, StoreError>,
+) -> Result<Option<Chained>, StoreError> {
+    // Tag 4, a live value: its length and its first page.
+    let [4, reference @ ..] = v else {
+        return Ok(None);
+    };
+    let (len, mut x) = (word(reference, 0)?, word(reference, 8)?);
+    let (mut data, mut pages) = (Vec::new(), Vec::new());
+    while (data.len() as u64) < len {
+        let b = bytes(x)?;
+        let h = page::read_header(&b)?;
+        let (next, place) = (word(&b, 24)?, word(&b, 32)?);
+        let (index, used) = (place & u64::from(u32::MAX), (place >> 32) as usize);
+        if h.kind != page::Kind::Overflow || h.id != x || index != pages.len() as u64 {
+            return Err(invalid(&format!("page {x} is not chain page {index}")));
+        }
+        data.extend_from_slice(b.get(40..40 + used).ok_or_else(|| invalid("used"))?);
+        pages.push(x);
+        x = next;
+    }
+    if data.len() as u64 != len || x != 0 {
+        return Err(invalid("a chain that does not end with its length"));
+    }
+    Ok(Some((pages, entry::encode_value(Tag::Live, &data)?)))
+}
+
+/// What is below `root`, in key order; `all` takes the pages too and refuses one
+/// it has.
 fn below(
     root: u64,
-    cells: &impl Fn(u64) -> Result<Cells, StoreError>,
+    bytes: &impl Fn(u64) -> Result<Vec<u8>, StoreError>,
     all: &mut Pages,
-) -> Result<(Pages, Entries), StoreError> {
+) -> Result<Seen, StoreError> {
     let (mut pages, mut entries, mut todo) = (Pages::new(), Vec::new(), vec![root]);
     while let Some(x) = todo.pop() {
         if !all.insert(x) {
             return Err(invalid(&format!("page {x} is reached twice")));
         }
         pages.insert(x);
-        match cells(x)? {
+        match cells_in(&bytes(x)?)? {
             Cells::Leaf(leaf) => entries.extend(leaf),
             Cells::Inner(children, right) => {
                 todo.push(right);
@@ -73,28 +120,43 @@ fn below(
             }
         }
     }
-    Ok((pages, entries))
+    let mut chains = Vec::new();
+    for (key, value) in &mut entries {
+        if let Some((own, whole)) = chain(value, bytes)? {
+            for x in &own {
+                if !all.insert(*x) {
+                    return Err(invalid(&format!("chain page {x} is reached twice")));
+                }
+                pages.insert(*x);
+            }
+            chains.push((key.clone(), own));
+            *value = whole;
+        }
+    }
+    Ok(Seen {
+        root,
+        state: 0,
+        pages,
+        entries,
+        chains,
+    })
 }
 
-/// What the directory at `dir_root` leads to, page by page as `cells` gives
+/// What the directory at `dir_root` leads to, by the pages' bytes as `bytes` gives
 /// them.
 pub fn whole(
     dir_root: u64,
-    cells: impl Fn(u64) -> Result<Cells, StoreError>,
+    bytes: impl Fn(u64) -> Result<Vec<u8>, StoreError>,
 ) -> Result<Whole, StoreError> {
     let mut out = Whole::default();
-    let (_, entries) = below(dir_root, &cells, &mut out.pages)?;
-    for (k, v) in entries {
+    for (k, v) in below(dir_root, &bytes, &mut out.pages)?.entries {
         let id = <[u8; 8]>::try_from(&k[..]).map_err(|_| invalid("a directory key"))?;
         let v = <[u8; 10]>::try_from(&v[..]).map_err(|_| invalid("a directory value"))?;
         let [root @ .., _kind, state] = v;
         let root = u64::from_le_bytes(root);
-        let (pages, entries) = below(root, &cells, &mut out.pages)?;
         let seen = Seen {
-            root,
             state,
-            pages,
-            entries,
+            ..below(root, &bytes, &mut out.pages)?
         };
         out.trees.insert(u64::from_be_bytes(id), seen);
     }
@@ -112,10 +174,10 @@ pub fn used<H: File, P: Primitives>(pool: &Pool<H, P>) -> Result<Pages, StoreErr
     Ok(used)
 }
 
-/// The cells of page `x`, read through the pool.
-fn read<H: File, P: Primitives>(pool: &Pool<H, P>, x: u64) -> Result<Cells, StoreError> {
+/// The bytes of page `x`, read through the pool.
+fn read<H: File, P: Primitives>(pool: &Pool<H, P>, x: u64) -> Result<Vec<u8>, StoreError> {
     match pool.pin_page(PageKey::Lpid(x), &Hold::nothing())? {
-        PinOutcome::Pinned(p) => cells_in(&p.latch_shared()?),
+        PinOutcome::Pinned(p) => Ok(p.latch_shared()?.to_vec()),
         PinOutcome::Unmapped => Err(invalid(&format!("page {x} is not mapped"))),
     }
 }
@@ -216,6 +278,27 @@ pub fn even(next: &mut u64, levels: u32, width: usize) -> Result<Shape, StoreErr
     let children: Result<Vec<Shape>, StoreError> =
         (0..width).map(|_| even(next, levels - 1, width)).collect();
     crate::btree_support::over(children?)
+}
+
+/// The data of user key `u`'s long value of `len` bytes.
+pub fn long(u: u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (u as usize * 31 + i % 251) as u8)
+        .collect()
+}
+
+/// Give each user key of `keys` a long value of `len` bytes beside its entry, in
+/// the same leaf: a cell with a reference and a chain.
+pub fn lengthen<H: File, P: Primitives>(
+    pool: &Pool<H, P>,
+    root: u64,
+    keys: &[u64],
+    len: usize,
+) -> Result<(), StoreError> {
+    for u in keys {
+        BTree::at(pool, root).insert(&ek(*u, 4), &live(&long(*u, len))?, 0)?;
+    }
+    Ok(())
 }
 
 /// `inner` pages of one child each, one above the other, over `below`.

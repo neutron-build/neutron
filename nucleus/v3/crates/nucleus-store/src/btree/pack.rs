@@ -754,11 +754,11 @@ pub(super) const BESIDE: &str = "the parent's cell beside a page to pack";
 /// Latch the page `l_lpid`, which `by` named, at the end of the path, after the
 /// pages there (`delete`'s D5, `pack_for_tests`, and the drop's last step):
 /// pinned only if resident, since the caller holds an inner page's exclusive
-/// latch (§5.3), else the restart that pins it holding nothing, with `cold_depth` the depth its cause
-/// reports, one past the depth `depth` the page is latched at, so that the
-/// retry's own descent does not drop the pin before the page is reached
-/// ([`Op::passed`]: the cold pin goes once a page of that depth or its own
-/// is latched); looked at before its latch is asked for (`lpid.rs`);
+/// latch (§5.3), else the restart that pins it holding nothing, with
+/// `cold_depth` the depth its cause reports, one past the depth `depth` the
+/// page is latched at, so that the retry's own descent does not drop the pin
+/// before the page is reached ([`Op::passed`]: the cold pin goes once a page of
+/// that depth or its own is latched); looked at before its latch is asked for (`lpid.rs`);
 /// latched, put on the path at `depth`. The `Retry` is
 /// `op.restart`'s, which the caller returns.
 pub(super) fn latch_after<'o, H: File, P: Primitives>(

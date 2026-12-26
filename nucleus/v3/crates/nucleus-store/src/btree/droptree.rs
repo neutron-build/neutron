@@ -1,6 +1,6 @@
-//! DropTree (S-STORE §6.8; card A-7b-C): the mark, the walk that frees the
-//! tree's pages, and its last step. Every page is freed once, by the operation
-//! that takes away its only reference.
+//! DropTree (S-STORE §6.8; cards A-7b-C and A-7b-D): the mark, the walk that
+//! frees the tree's pages, and its last step. Every page is freed once, by the
+//! operation that takes away its only reference.
 //!
 //! Invariants owned here:
 //! - **The mark is one directory change** (§6.8 step 1): the entry's state, the
@@ -35,17 +35,38 @@
 //!   HEIGHT-SKIP-POISONS, HEIGHT-SKIP-ANY-OP, HEIGHT-SKIP-SILENT,
 //!   HEIGHT-SKIP-STICKY.
 //!
-//! What a crash leaves: an image holds the entry `live`, or `dropping` over a
-//! tree that is whole but for the pages already freed, or no entry and no page
-//! of the tree. A walk needs nothing else, so one begun after an open goes on
-//! where the image stands (§14 step 6).
+//! - **Chains first, one for each step** (§6.8 step 2 "Chains first"; card
+//!   A-7b-D): a step whose leaf has an entry that names an overflow chain lets go
+//!   of every page but that leaf, takes the first such entry out and frees its
+//!   chain, in one gated operation, as a delete does
+//!   ([`delete::remove_with_chain`]). The leaf goes only when no entry of it names
+//!   a chain, so a step holds the flip for one chain or for one path. Tests
+//!   `t_drop_model`, `a_drop_of_long_values`; mutants DROP-CHAIN-LEAKED,
+//!   DROP-CHAIN-FIRST-ONLY, DROP-LEAF-CHAINS, DROP-CHAIN-SPLIT,
+//!   DROP-CHAIN-UNDER-P, DROP-CHAIN-MAPLEAF-UNPINNED.
+//! - **A chain page is proved before it is freed** (§6.7 "Format"; `chain.rs`
+//!   F-C): one that is not the page its place in the chain says ends the step with
+//!   XX001 and the mark, so no image shows anything of that step. One case stays
+//!   open: a page of another chain that lies at the same place and has the same
+//!   `used`, with a `next` or without one as this chain's would, looks like this
+//!   chain's own. It is then freed, and the other chain's own read or free meets
+//!   it as damage. Test `a_damaged_chain_marks`.
 //!
-//! Overflow chains are card A-7b-D's: a step that meets a leaf whose entry names
-//! one changes nothing and answers [`Walked::Chained`]. Test
-//! `a_chain_stops_the_walk`; mutant DROP-CHAIN-LEAKED.
+//! The caller drops a tree only when no registered snapshot can read it (§10.5
+//! "Drops"). That is what keeps a chain under a reader that has left its leaf
+//! (§6.7 "Reading without the leaf latch"); the store cannot check it. A reader
+//! without that promise meets the freed page as XX001, and marks nothing. Tests
+//! `long_values`, `long_values_cold`.
+//!
+//! What a crash leaves: an image holds the entry `live`, or `dropping` over a
+//! tree that is whole but for the pages already freed and the entries already
+//! gone with their chains, or no entry and no page of the tree. A walk needs
+//! nothing else, so one begun after an open goes on where the image stands (§14
+//! step 6).
 
 use nucleus_env::File;
 
+use super::chain::ChainRef;
 use super::dir::Directory;
 use super::op::{Op, Progress, internal};
 use super::roots::{Root, Rooted, Tree, TreeState};
@@ -71,7 +92,7 @@ pub enum Dropped {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Walked {
-    /// It freed some pages; the tree has more.
+    /// It freed some pages, a leaf's path or one value's chain; the tree has more.
     Step,
     /// The tree is gone, its directory entry too. The caller gives back the
     /// [`super::ROOT_ENTRY_BYTES`] it had charged for the entry.
@@ -87,24 +108,15 @@ pub enum Walked {
         /// The height bound.
         bound: u32,
     },
-    /// The next leaf names an overflow chain, which this build's walk does not
-    /// free (card A-7b-D), and nothing changed. The tree stays `dropping`.
-    Chained {
-        /// The tree's id.
-        tree: u64,
-        /// The leaf's LPID.
-        leaf: u64,
-    },
 }
 
 /// What an attempt at an unlink step ends with.
 enum Unlinked {
-    /// A child of the page it kept is freed, and what was below that child.
-    Page,
+    /// A child of the page it kept is freed, and what was below that child; or an
+    /// entry of the leaf is gone, and its chain.
+    Part,
     /// Every page of the tree has at most one child: the last step is due.
     Last,
-    /// This leaf names a chain.
-    Chained(u64),
     /// The descent met the height bound.
     TooTall {
         /// The depth it would have reached.
@@ -276,8 +288,8 @@ impl<P: Primitives> Directory<P> {
             }
             x = h.right_child.0;
         }
-        if let Some(leaf) = chained(op)? {
-            return Ok(Progress::Done(Unlinked::Chained(leaf)));
+        if chained(op)?.is_some() {
+            return Err(internal("a dropping tree got a chain under its walk"));
         }
         let all: Vec<usize> = (0..op.path.len()).collect();
         if !write::pin_mapleafs(op, events, &all)? {
@@ -301,15 +313,16 @@ impl<P: Primitives> DropWalk<'_, P> {
         self.tree.id()
     }
 
-    /// Free the tree's next pages (S-STORE §6.8 steps 2 and 3): one gated
-    /// operation that changes something, before the last of them one more that
-    /// changes nothing. After [`Walked::Done`] a further call answers `Done`.
+    /// Free the tree's next pages (S-STORE §6.8 steps 2 and 3), the chain of one
+    /// value or a leaf with what it leaves empty: one gated operation that changes
+    /// something, before the last of them one more that changes nothing. After
+    /// [`Walked::Done`] a further call answers `Done`.
     ///
     /// # Errors
     ///
     /// The first error of the operation, after [`Pool::fail_stop`] marked the
-    /// store with it (§9.2), a freed or missing page of the tree among them
-    /// (XX001); [`StoreError::Stopped`] once a failure was marked.
+    /// store with it (§9.2), a freed or missing page of the tree, or a damaged
+    /// chain, among them (XX001); [`StoreError::Stopped`] once a failure was marked.
     pub fn step<H: File>(&mut self, pool: &Pool<H, P>) -> Result<Walked, StoreError> {
         pool.poison().check()?;
         if self.tree.name().is_none() {
@@ -323,9 +336,8 @@ impl<P: Primitives> DropWalk<'_, P> {
         };
         let id = tree.id();
         Ok(match ended {
-            Unlinked::Page => Walked::Step,
+            Unlinked::Part => Walked::Step,
             Unlinked::Last => Walked::Done,
-            Unlinked::Chained(leaf) => Walked::Chained { tree: id, leaf },
             Unlinked::TooTall { depth, bound } => Walked::Skipped {
                 tree: id,
                 depth,
@@ -368,8 +380,9 @@ fn unlink<'o, H: File, P: Primitives>(
     {
         return Ok(end);
     }
-    if let Some(leaf) = chained(op)? {
-        return Ok(Progress::Done(Unlinked::Chained(leaf)));
+    if let Some((slot, chain)) = chained(op)? {
+        let gone = delete::remove_with_chain(op, events, e, slot, chain)?;
+        return Ok(gone.ends().unwrap_or(Progress::Done(Unlinked::Part)));
     }
     {
         let mut path = op.path.iter();
@@ -409,18 +422,21 @@ fn unlink<'o, H: File, P: Primitives>(
     for at in 1..op.path.len() {
         free::lpid(op, events, e, at)?;
     }
-    Ok(Progress::Done(Unlinked::Page))
+    Ok(Progress::Done(Unlinked::Part))
 }
 
-/// The LPID of the leaf at the path's end, if an entry of it names a chain.
-fn chained<H: File, P: Primitives>(op: &Op<'_, H, P>) -> Result<Option<u64>, StoreError> {
+/// The first entry that names a chain in the leaf at the path's end: its slot and
+/// the chain, which names no page of the path.
+fn chained<H: File, P: Primitives>(
+    op: &Op<'_, H, P>,
+) -> Result<Option<(usize, ChainRef)>, StoreError> {
     let leaf = write::top(op)?;
     let named = leaf.page.key();
     let body = Body::parse(&leaf.page).map_err(|err| damaged(named, err))?;
     for i in 0..body.header().nslots {
-        let cell = body.leaf_cell(i).and_then(|(_, value)| chain::of(value));
-        if cell.map_err(|err| damaged(named, err))?.is_some() {
-            return Ok(Some(leaf.lpid));
+        let (_, value) = body.leaf_cell(i).map_err(|err| damaged(named, err))?;
+        if let Some(chain) = chain::of_held(op, named, value)? {
+            return Ok(Some((i, chain)));
         }
     }
     Ok(None)

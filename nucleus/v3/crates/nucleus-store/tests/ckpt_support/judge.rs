@@ -141,8 +141,8 @@ pub fn directory(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> 
 }
 
 /// As [`directory`], where the trees have pages: every page the image maps is the
-/// directory's or one of its trees', reached once (card A-7b-C). No entry names a
-/// chain.
+/// directory's or one of its trees', reached once, a chain's pages by the entry that
+/// names it (cards A-7b-C and A-7b-D).
 pub fn trees(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
     read_image(files, m, fanout, Is::OfAny)
 }
@@ -232,6 +232,23 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, is: Is) -> Result<Image, Str
                     roots.push(page::inner_cell(bytes, i).map_err(said)?.0.0);
                 }
                 roots.push(h.right_child.0);
+            } else {
+                let bytes = pages.get(&x).ok_or("a page not kept")?;
+                for i in 0..h.nslots {
+                    let (_, v) = page::leaf_cell(bytes, i).map_err(said)?;
+                    // Tag 4: the value's length and its chain's first page (§7.3),
+                    // and in each page the next one's LPID (§6.7).
+                    let mut next = match v {
+                        [4, reference @ ..] => reference.get(8..).and_then(|r| r.first_chunk()),
+                        _ => None,
+                    };
+                    while let Some(y) = next.map(|n| u64::from_le_bytes(*n)).filter(|y| *y != 0) {
+                        let r = lpids.remove(&y).ok_or_else(|| {
+                            format!("chain page {y} is unmapped, or reached twice")
+                        })?;
+                        next = page_at(r, y)?.get(24..).and_then(|b| b.first_chunk());
+                    }
+                }
             }
             continue;
         }
