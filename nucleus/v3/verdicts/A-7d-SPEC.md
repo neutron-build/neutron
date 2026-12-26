@@ -8,7 +8,7 @@ Gate-session: T3 Code review sub-agent, second gate (Opus 5.6, claude-code sessi
 Date: 2026-12-25
 Gate-exit: NONE (not run: the review found defects first; see "Not run")
 Commit: 8569b3a24976d3d4bc42fbaf81245b3221d7d40d
-Mutants: n/a (words only; the 16 new mutants are judged by argument, five of the creation's faults also in a model; none was run in code)
+Mutants: n/a (words only; the 16 new mutants are judged by argument, four of the creation's also in a model, where RESTART-USED-FILE and CREATE-LOOK-BY-NAME changed no result; none was run in code)
 Followups: A-7d-SPEC-F3, A-7d-SPEC-F4, A-7d-SPEC-F5, A-7d-SPEC-F6
 
 ## Verdict in brief
@@ -36,6 +36,8 @@ Words, for §14 step 8, after "No transaction starts until its step 5 has made t
 
 **R3. An unmapped page of the directory in step 2 falls between two rules (§14 steps 2 and 4a).** Step 2 lists a root that is null or "has no map position" (no place in the radix) and a directory that breaks §6.1's order or shape. A `dir_root`, or a child that a directory page names, that has a position but whose map entry is empty is in neither list. By "Whose bytes" it is "an LPID that a page names and the map does not", an untold refusal. But the explicit rollback, step 4a's "an untold refusal in pass 2" and §14.2's row all cover pass 2 only. So the ordinary open's detail names a rollback, and the rollback answers 55000. In step 2 the source is known, since nothing has been changed yet. Words: in step 2, after "one of the directory's own pages (§5.3).", add "So does a `dir_root`, or a child that a directory page names, that the map does not map."; in "Whose bytes", for "and an LPID that a page names and the map does not", write "and, in pass 2, an LPID that a page names and the map does not". Add the unmapped directory child to `t_fallback`'s FALLBACK-NOT-ON-REFS case.
 
+**R4. No case of `t_create_cut` catches RESTART-USED-FILE (§2.3).** Since the look at `wal/` was added, every case with a meta above 0 also has an acked commit, whose record makes that look refuse, so a build that ignores the metas passes. In the model the mutant gives the same faults, state for state in number, as the text. The look at the metas alone decides when an open wrote meta 1 and no commit followed, since a boot checkpoint appends no record. Words for the test, after "a creation refuses and every file is byte-identical;": "the same with no commit after the open, so that `wal/` holds only zeros and meta 1 alone refuses (RESTART-USED-FILE empties the file);".
+
 ## What was attacked, and how
 
 `model.py` in `~/.cache/nv3-review/gate-A-7d-SPEC-2/` enumerates every interleaving of creations and opens, call by call. It includes kills at nine of the creation's points, failed syncs of the store's directory, `wal/` and the page file, power cuts that keep a prefix or any subset of the directory changes, and an open that cannot read meta 1 and fences it. It is a model of the text, not store code. Each run below was complete, in at most 13 s.
@@ -56,7 +58,7 @@ By reading:
 - **The look at `wal/` (old R2) holds.** To leave no meta above 0, an open must have selected meta 0, so segment 0 was present and the acked records lie in it; or else the start segment has a higher name. Each is seen.
 - **F1, the ways out:** the rollback and the salvage take image `k−1` only with every check of item 2, and only a rollback that names meta `k` retires it. I found no path that gives up image `k`'s commits without the owner's word. One sentence is missing (F6).
 - **The sweep's fix and the author's table:** nothing in `wal/` or a temp file is used before the lock, and I found no contradiction with C-T0 §2.1. The table's rows are right but for "Every open's lock", whose (b) column has R2's gap, and "Emptying the page file", which leaves out the directory's entries (R1).
-- **New mutants:** each of the 16 can be caught by its named test. CREATE-LOOK-BY-NAME needs the test's own file moves, as the text says. The model does not reach it.
+- **New mutants:** 15 of the 16 can be caught by their named tests. RESTART-USED-FILE cannot, as `t_create_cut` stands (R4). CREATE-LOOK-BY-NAME needs the test's own file moves, as the text says. The model does not reach it.
 - **R-1-memory, C-T6-rehost, card A-7c-A:** no contradiction found beyond the changes the card already hands to A-7d-B. A-7c-A was looked at for its creation only.
 
 ## Checks run
