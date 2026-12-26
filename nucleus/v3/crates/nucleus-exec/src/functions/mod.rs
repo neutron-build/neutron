@@ -23,12 +23,14 @@
 //! calls another alike. There is no other way to a kernel, so no caller does any of it itself.
 //!
 //! A family of functions is one file with one table. No two families share a file, so the
-//! cards that fill them run side by side. A cast's function is of its result's family.
+//! cards that fill them run side by side. A cast's function is of its result's family, and what
+//! hashes a value of any type is of `hash`.
 
 pub mod array;
 pub mod boolean;
 pub mod datetime;
 pub mod float;
+pub mod hash;
 pub mod int;
 pub mod json;
 pub mod numeric;
@@ -327,6 +329,7 @@ const FAMILIES: &[&[Function]] = &[
     boolean::FUNCTIONS,
     datetime::FUNCTIONS,
     float::FUNCTIONS,
+    hash::FUNCTIONS,
     int::FUNCTIONS,
     json::FUNCTIONS,
     numeric::FUNCTIONS,
@@ -403,6 +406,10 @@ fn word<'a>(pace: &mut Pace<'_>, text: &'a str) -> Result<&'a str, ExecError> {
 fn invalid(account: &Arc<dyn Account>, name: &str, text: &str) -> ExecError {
     let message = format_args!("invalid input syntax for type {name}: \"{text}\"");
     ExecError::quoting("22P02", message, account)
+}
+
+fn zero() -> ExecError {
+    ExecError::data("22012", "division by zero")
 }
 
 fn argument<'a>(call: &Call<'a>, place: usize) -> Result<&'a Vector, Stop> {

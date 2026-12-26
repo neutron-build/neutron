@@ -3231,8 +3231,6 @@ fn t_surface_parenthesized() {
         ("COLLATE", &["b COLLATE \"C\""]),
         ("AT TIME ZONE", &["now() AT TIME ZONE 'UTC'"]),
         ("EXTRACT", &["EXTRACT(YEAR FROM now())"]),
-        ("CEIL TO", &["CEIL(a TO DAY)"]),
-        ("FLOOR TO", &["FLOOR(a TO DAY)"]),
         ("POSITION", &["POSITION('a' IN b)"]),
         ("SUBSTRING FROM", &["SUBSTRING(b FROM 2)"]),
         ("TRIM FROM", &["TRIM(BOTH 'x' FROM b)"]),
@@ -3303,7 +3301,15 @@ fn t_surface_parenthesized() {
             }
         }
     }
-    assert_eq!(count, 76);
+    assert_eq!(count, 74);
+    // The two names are functions, as to 17.11, not the grammar that the pin has for them.
+    for sql in [
+        "SELECT CEIL(a TO DAY) FROM t",
+        "SELECT (FLOOR(a TO DAY)) FROM t",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, "42601", "{sql}");
+    }
     all_fail(
         &c,
         unsupported("wildcards in expressions"),

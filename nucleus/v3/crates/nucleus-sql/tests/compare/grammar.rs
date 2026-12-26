@@ -311,6 +311,12 @@ const BAD: &[(u32, &str)] = &[
     (21, "32768"),
     (20, "9223372036854775808"),
     (20, "1.0"),
+    (700, "3.5e38"),
+    (700, "1e-46"),
+    (700, ""),
+    (701, "1e309"),
+    (701, "1.5x"),
+    (701, "nan("),
 ];
 
 /// The forms that are no function and no operator of the catalog: the type of the value, the
@@ -355,6 +361,13 @@ pub const FORMS: &[(&str, &str, usize)] = &[
     ("int4", "lcm(mod({int4}, 7), gcd({int4}, 12))", 1),
     ("int8", "abs(gcd({int8}, mod({int8}, 1000)))", 1),
     ("int2", "abs(mod({int2}, 100::smallint))", 1),
+    ("float8", "sqrt(abs({float8}))", 1),
+    ("float8", "trunc(round({float8}) - floor({float8}))", 1),
+    ("float8", "dtrunc(dround({float8}) / 2)", 1),
+    ("float8", "degrees(sign({float8}) * radians({float4}))", 1),
+    ("float4", "abs({float4} * 3::real)", 1),
+    ("int4", "width_bucket({float8}, -2, {float4}, 5)", 1),
+    ("int4", "hashfloat8({float4} + {int4})", 1),
 ];
 
 /// Whole statements that the tree of `case.rs` has no part for: the name, the tables whose columns
@@ -461,6 +474,22 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         "SELECT count({int4}), count({text}) FROM g3",
     ),
     ("sum", &["g3"], "SELECT sum({int4}) FROM g3 WHERE {bool}"),
+    (
+        "sum and avg of floats",
+        &["g3"],
+        "SELECT sum({float8}), sum({float4}), avg({float8}), avg({float4}) FROM g3 WHERE {bool}",
+    ),
+    (
+        "groups of floats",
+        &["g3"],
+        "SELECT {float8}, count(*), sum(sign({float8})), max({float8}), min({float4}) FROM g3 GROUP BY 1",
+    ),
+    (
+        "HAVING of floats",
+        &["g3"],
+        "SELECT g3.a, sum(sign({float8})), avg(sign({float4})) FROM g3 GROUP BY g3.a \
+         HAVING sum(sign({float4})) < count(*) - '0.5'::real OR max({float8}) >= avg({int4}::float8)",
+    ),
     (
         "GROUP BY",
         &["g3"],
@@ -601,6 +630,10 @@ pub const FIXED: &[(&str, &str)] = &[
         "SELECT count(DISTINCT b), sum(1 / (id - 1)) FROM g1 GROUP BY 2147483645 + id",
     ),
     (
+        "two errors in one row",
+        "SELECT sum('3e38'::real), sum(1 / (id - 2)) FROM g1",
+    ),
+    (
         "groups of a long join",
         "SELECT r.a, count(*), count(DISTINCT l.id), sum(l.id), max(r.s) FROM g3 AS l \
          LEFT JOIN g1 AS r ON l.a = r.a GROUP BY r.a",
@@ -674,6 +707,14 @@ pub const CLAUSES: &[(&str, &str)] = &[
     (
         "a count in a HAVING over a join",
         "SELECT count(*) FROM g1 JOIN g2 ON g1.a = g2.a HAVING count(*) > 0",
+    ),
+    (
+        "a float in a HAVING over a join",
+        "SELECT count(*) FROM g1 JOIN g2 ON g1.a = g2.a HAVING avg(g1.a::float8) > 0",
+    ),
+    (
+        "a float key of a join",
+        "SELECT g1.a::float8, count(*) FROM g1 JOIN g2 ON g1.a = g2.a GROUP BY 1",
     ),
     (
         "a merged column as a key",
@@ -849,10 +890,24 @@ pub struct Grammar {
 const OF_A_VALUE: &[&str] = &[
     "SELECT {A}({V}), count(*) FROM g3 WHERE {bool}",
     "SELECT {A}({V}) FROM g3",
-    "SELECT {A}({V}), {int4} FROM g3 GROUP BY 2",
-    "SELECT g3.b, {A}({V}), count(*), {A}({V}) FROM g3 GROUP BY g3.b",
-    "SELECT {A}(DISTINCT {V}), g3.a FROM g3 GROUP BY g3.a",
+    "SELECT {A}({S}), {int4} FROM g3 GROUP BY 2",
+    "SELECT g3.b, {A}({S}), count(*), {A}({S}) FROM g3 GROUP BY g3.b",
+    "SELECT {A}(DISTINCT {S}), g3.a FROM g3 GROUP BY g3.a",
 ];
+
+/// A value for an aggregate over rows whose order SQL leaves open: 17.11 sorts them, or joins in an
+/// order of its own. The last digits of a sum of floats follow the order, so there the floats are
+/// whole numbers near 0, whose sums are exact. And the greatest of 0 and -0 is the one that comes
+/// last: `0 +` leaves 0 of both, and every other value as it is.
+fn settled(aggregate: &str, ty: u32) -> String {
+    match (aggregate, ty) {
+        ("sum" | "avg", 700) => "sign({float4})::real".to_owned(),
+        ("sum" | "avg", 701) => "sign({float8})".to_owned(),
+        ("max" | "min", 700) => "(0::real + {float4})".to_owned(),
+        ("max" | "min", 701) => "(0::float8 + {float8})".to_owned(),
+        (_, ty) => format!("{{{}}}", short(ty)),
+    }
+}
 
 /// The same for a type of which there are no values but those that an aggregate gives.
 const OF_AN_AGGREGATE: &[&str] = &[
@@ -1049,23 +1104,44 @@ impl Grammar {
                 let ways: Vec<String> = match (row.aggregate, &row.args[..]) {
                     (true, []) => OF_A_VALUE[..4]
                         .iter()
-                        .map(|way| way.replace("{A}({V})", &format!("{name}(*)")))
+                        .map(|way| {
+                            let way = way.replace("{V}", "*").replace("{S}", "*");
+                            way.replace("{A}", name)
+                        })
                         .collect(),
                     (true, [arg]) => {
                         // `count` takes any type.
                         let any = *arg == 2276;
                         let of = |ty: &&u32| any || **ty == *arg;
                         let values = self.types.iter().filter(of);
-                        let values = values.map(|ty| (OF_A_VALUE, format!("{{{}}}", short(*ty))));
+                        let values = values.map(|ty| {
+                            (
+                                OF_A_VALUE,
+                                format!("{{{}}}", short(*ty)),
+                                settled(name, *ty),
+                            )
+                        });
                         // Without a literal of these, there are those of an aggregate.
                         let made = [(1700, "avg({int4})")];
                         let made = made
                             .iter()
                             .filter(|(ty, _)| of(&ty) && !self.types.contains(ty))
-                            .map(|(_, value)| (OF_AN_AGGREGATE, (*value).to_owned()));
-                        let way = |(ways, value): (&[&str], String)| {
-                            let write =
-                                |way: &&str| way.replace("{A}", name).replace("{V}", &value);
+                            .map(|(_, value)| {
+                                (OF_AN_AGGREGATE, (*value).to_owned(), String::new())
+                            });
+                        let way = |(ways, value, settled): (&[&str], String, String)| {
+                            let write = |way: &&str| {
+                                let way = way.replace("{A}", name).replace("{V}", &value);
+                                let way = way.replace("{S}", &settled);
+                                // Of equal averages with more zeros and fewer, the last is kept:
+                                // of one row each, equal ones have as many.
+                                if matches!(name, "max" | "min") && settled.is_empty() {
+                                    let way = way.replace("GROUP BY g3.a)", "GROUP BY g3.id)");
+                                    way.replace("GROUP BY {int4})", "GROUP BY g3.id)")
+                                } else {
+                                    way
+                                }
+                            };
                             ways.iter().map(write).collect::<Vec<_>>()
                         };
                         values.chain(made).flat_map(way).collect()
@@ -1084,7 +1160,7 @@ impl Grammar {
                             let of = |ty: &&u32| *arg == 2276 || **ty == *arg;
                             let types = self.types.iter().filter(of);
                             let ways = |ty: &u32| {
-                                ["", "DISTINCT "].map(|d| format!("{d}{{{}}}", short(*ty)))
+                                ["", "DISTINCT "].map(|d| format!("{d}{}", settled(name, *ty)))
                             };
                             types.flat_map(ways).collect()
                         }
@@ -1679,6 +1755,25 @@ impl<'a> Generator<'a> {
                 let ty = self.any_type();
                 self.expr(ty, 1, &scope)
             };
+            // 0 and -0 are one group, and the first that comes names it.
+            let zero = match key.ty() {
+                700 => Some("(0::real + {float4})"),
+                701 => Some("(0::float8 + {float8})"),
+                _ => None,
+            };
+            let key = match zero {
+                Some(text) => {
+                    let rule = rule(
+                        "a float key of a join".to_owned(),
+                        key.ty(),
+                        text,
+                        0,
+                        (0, 0),
+                    );
+                    Expr::Form(rule, vec![key])
+                }
+                None => key,
+            };
             items.push((key, None));
         }
         let grammar = self.grammar;
@@ -1700,6 +1795,7 @@ impl<'a> Generator<'a> {
         let having = self.rng.percent(30).then(|| {
             let counts = "a count in a HAVING over a join";
             let other = "a condition of a HAVING";
+            let floats = "a float in a HAVING over a join";
             let (tag, text) = *self.rng.pick(&[
                 (other, "(max({int4}) > 0)"),
                 (other, "(min({text}) IS NOT NULL)"),
@@ -1710,6 +1806,9 @@ impl<'a> Generator<'a> {
                 (counts, "(sum({int4}) - count(*) < 10)"),
                 (counts, "(count({text}) <= count(DISTINCT {int4}))"),
                 (counts, "(count(*) >= max({int4}))"),
+                (floats, "(avg(sign({float8})) < 1)"),
+                (floats, "(max({float4}) > min({float8}))"),
+                (floats, "(sum(sign({float4})) IS DISTINCT FROM 1)"),
             ]);
             let rule = rule(tag.to_owned(), BOOL, text, 0, (0, 0));
             self.form(&rule, 2, &scope)
@@ -1849,6 +1948,8 @@ impl<'a> Generator<'a> {
                     | "aggregates of a join"
                     | "HAVING over a join"
                     | "a count in a HAVING over a join"
+                    | "a float in a HAVING over a join"
+                    | "a float key of a join"
                     | "a merged column as a key"
                     | "an aggregate of a merged column" => self.grouped(world),
                     "USING over joins" | "aggregates over USING over joins" => self.chain(world),

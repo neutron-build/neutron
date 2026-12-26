@@ -35,6 +35,9 @@ pub enum When {
     /// The engine and 17.11 for the fenced statement both raise an error of a value (class 22),
     /// and the statement holds this.
     Another(&'static str),
+    /// The engine raises an error of a value (class 22), and 17.11 for the fenced statement the
+    /// overflow of a sum of floats; and the statement has such a sum before another call.
+    Overflow,
     /// The engine's SQLSTATE and 17.11's (`""` for an answer), and what the statement holds.
     Codes(&'static str, &'static str, &'static str),
 }
@@ -49,9 +52,10 @@ pub fn holds(case: &Case, part: &str) -> bool {
     }
 }
 
-/// Whether the types of literals are open: an operator stands between two of them or before one, a
-/// call is given one, or a query's output is one. 17.11's rules then pick the function, a text's or
-/// a float8's, whatever the statement was written for.
+/// Whether the types of literals are open: an operator stands between two of them, a call is given
+/// one, or a query's output is one. 17.11's rules then pick the function, mostly a text's, whatever
+/// the statement was written for. The one operator before a literal is a float8's, which all have
+/// their kernels but `||/`.
 fn untyped(sql: &str) -> bool {
     let words: Vec<&str> = sql.split(' ').collect();
     let begins = |word: &str| word.starts_with('\'') || word.starts_with("NULL");
@@ -74,15 +78,23 @@ fn untyped(sql: &str) -> bool {
         let output = words[1] == "AS" && !words[0].contains("CAST(");
         ends(words[0]) && (output || operator(words[1]) && begins(words[2]))
     };
-    let before = |words: &[&str]| {
-        // `(+ '2')`, and `max((+ '2'))`.
-        let alone = words[0].rsplit_once('(');
-        alone.is_some_and(|(_, word)| operator(word)) && begins(words[1])
-    };
     words.windows(3).any(between)
-        || words.windows(2).any(before)
         || words.iter().any(given)
         || sql.contains("VALUES (") && words.iter().any(|word| whole(word))
+}
+
+/// Whether a sum or an average stands before another aggregate, so that its transition may raise
+/// before 17.11 comes to the argument of the other.
+pub fn sums_before(sql: &str) -> bool {
+    let first = ["sum(", "avg("]
+        .iter()
+        .filter_map(|name| sql.find(name))
+        .min();
+    first.is_some_and(|at| {
+        let rest = &sql[at + 4..];
+        let names = ["sum(", "avg(", "count(", "max(", "min(", "bool_", "every("];
+        names.iter().any(|name| rest.contains(name))
+    })
 }
 
 /// The line by which the engine may refuse this statement with this SQLSTATE and message.
@@ -95,7 +107,7 @@ pub fn refusal((code, message): &(String, String), case: &Case) -> Option<usize>
             let none = |oid: &str| oid.parse().is_ok_and(|oid| function(oid).is_none());
             code == "0A000" && oid.is_some_and(none) && (any(parts) || untyped(&case.plain.sql))
         }
-        When::AsWritten | When::Another(_) | When::Codes(..) => false,
+        When::AsWritten | When::Another(_) | When::Overflow | When::Codes(..) => false,
     })
 }
 
@@ -278,6 +290,12 @@ pub const INTENDED: &[Line] = &[
                  before an argument of the first. Which of two errors ends the statement is its \
                  plan's. An answer on one side only is a difference, and the order within one row is \
                  recorded in support/pg17_groups.sql.",
+    },
+    Line {
+        name: "two errors in one row of an aggregation",
+        when: When::Overflow,
+        reason: "nucleus_exec::ops::aggregate says so at its head: of an argument and the transition \
+                 of a call before it that both raise for one row, the argument's error is told.",
     },
     Line {
         name: "the words of a syntax error",

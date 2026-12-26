@@ -195,6 +195,8 @@ fn type_by_regtype(name: &str) -> Option<u32> {
         "json" => 114,
         "\"char\"" => 18,
         "money" => 790,
+        "macaddr" => 829,
+        "macaddr8" => 774,
         "bit" => 1560,
         "time with time zone" => 1266,
         "regclass" => 2205,

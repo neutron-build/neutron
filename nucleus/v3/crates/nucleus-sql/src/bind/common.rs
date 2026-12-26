@@ -49,9 +49,15 @@ pub(crate) fn common_type(
     let Some(&candidate) = known.first() else {
         return Ok(PgType::bare(types::TEXT));
     };
-    // 3. One category.
+    // 3. and 4., one walk in PG17: every input is of the candidate's category, and the
+    // candidate moves to a type it converts to and that does not convert back, unless it is a
+    // preferred one. So a message names the candidate that the inputs before made.
     let category = b.category(candidate.oid);
-    for input in &known {
+    let mut candidate = candidate;
+    for input in known.iter().skip(1) {
+        if input.oid == candidate.oid {
+            continue;
+        }
         if b.category(input.oid) != category {
             // Without a typmod, as 42846 is (§3.1; card C-2k, D-5).
             return Err(BindError::TypesCannotBeMatched {
@@ -60,21 +66,11 @@ pub(crate) fn common_type(
                 second: types::format_type(PgType::bare(input.oid)),
             });
         }
-    }
-    // 4. The candidate moves to a type it converts to and that does not
-    // convert back; a preferred candidate stops the search.
-    let mut candidate = candidate;
-    for input in known.iter().skip(1) {
-        if input.oid == candidate.oid {
-            continue;
-        }
-        let forward = coerce::can_coerce(b, candidate.oid, input.oid, coerce::Context::Implicit);
-        let backward = coerce::can_coerce(b, input.oid, candidate.oid, coerce::Context::Implicit);
-        if forward && !backward {
+        if !b.preferred(candidate.oid)
+            && coerce::can_coerce(b, candidate.oid, input.oid, coerce::Context::Implicit)
+            && !coerce::can_coerce(b, input.oid, candidate.oid, coerce::Context::Implicit)
+        {
             candidate = *input;
-            if b.preferred(candidate.oid) {
-                break;
-            }
         }
     }
     // 5. Every input converts to the candidate, else 42846 (PG17 `coerce_to_common_type`,
