@@ -1,10 +1,12 @@
 # C-T6 re-host: rows, large values, catalog trees and index builds (normative)
 
-Status: draft 2.1 (card S-3-F1, 2026-10-24; the follow-ups of `verdicts/S-3.md` at c0e7fe20, on draft 2 of card S-3). This is a P-authored spec and needs a P gate before it is normative. The row-layer cards implement against this file: B-4a (catalog re-host), B-4b (row format and lazy upgrade), B-4c (TOAST), B-4d (online index build and the bulk-load rule), B-4e (DDL WAL ops), and B-6's drop cleanup. A change to an invariant (`I-*`, §12) is made here first, then in the tests and mutants that pin it, and only then in code.
+Status: draft 3 (card S-ROW-1, 2026-12-26: the bytes of rows, definitions and the hidden row key are v3's own and no longer v2's; a definition keeps type, modifier and collation) on draft 2.1 (card S-3-F1, 2026-10-24; the follow-ups of `verdicts/S-3.md` at c0e7fe20, on draft 2 of card S-3). This is a P-authored spec and needs a P gate before it is normative. The row-layer cards implement against this file: B-4a (catalog re-host), B-4b (row format and lazy upgrade), B-4c (TOAST), B-4d (online index build and the bulk-load rule), B-4e (DDL WAL ops), and B-6's drop cleanup. A change to an invariant (`I-*`, §12) is made here first, then in the tests and mutants that pin it, and only then in code.
 
 **What this file is.** It re-hosts two v2 bodies of rules on S-STORE trees and C-T0 v8. "C-T0 v8" here means draft 8.1 (S-2-F1, merged at 5ff1bd06), whose names this file uses: the boot id and I-BOOT-ID, the snapshot registry, and §2.6's lock order. The two bodies are:
 - **C-T6** draft 1 (`nucleus/v2/docs/C-T6-rows-schema-indexes.md` at `nucleus/v2-scaffold` 2e4776fb), together with card C-T6e4fix2's NOT NULL era rule. That rule landed in code (`nucleus-codec/src/row/schema.rs`, 180f9503) but **not** in the v2 file's text, whose §2/§3 NULL clause still states the superseded e4 rule. §3.3 here is normative for it.
 - **The C-T5 catalog** as v7.8 §10 states it: catalog rows, storage ids, oids, sequences and the retired-storage record. C-T0 v8 hands every one of these to S-3 (§0.2 "`/sys/catalog/…` rows → catalog trees (S-3)"; §9.3 "its representation belongs to S-3"; §10 tree ids, sequences, catalog).
+
+**No v3 program opens a v2 store**, so v2's bytes bind nothing here. Since draft 3, §3.1 and §3.2 state the bytes in full.
 
 PLAN-v3 §3.5 asks for this addendum, and §9's S-3 row lists its deliverables: rows, TOAST on overflow pages, and the online index build with the bulk-load rule. S-STORE §17 adds the build's `R`-before-`S` pin, the restart of an unfinished build, and the record of why the pin has no mutant.
 
@@ -28,10 +30,10 @@ PLAN-v3 §3.5 asks for this addendum, and §9's S-3 row lists its deliverables: 
 | v2 C-T6 | Here | Status |
 |---|---|---|
 | §1 Layering | §1, §2 | Replaced |
-| §2 Row format | §3.1 | Bytes kept verbatim. The NULL clause is replaced (§3.3) |
-| §2.1 Value bytes | §3.1 | **Kept verbatim** |
-| §3 Table definition | §3.2–§3.4 | Kept with §0.2. The def bytes gain `not_null_since` (§3.2), the decode rule's NOT NULL clause is replaced (§3.3), and the 2704-byte key limit is replaced (§3.4) |
-| §3.1 Type tags | §3.1 | **Kept verbatim** |
+| §2 Row format | §3.1 | Replaced (draft 3). The NULL clause is replaced by §3.3 |
+| §2.1 Value bytes | §3.1 | Replaced (draft 3) |
+| §3 Table definition | §3.2–§3.4 | The bytes are replaced (§3.2, draft 3). The rules are kept with §0.2: the decode rule's NOT NULL clause is replaced (§3.3), and the 2704-byte key limit is replaced (§3.4) |
+| §3.1 Type tags | §3.2 | Replaced by type OIDs (draft 3) |
 | §4 Catalog use by DML and reads | §5.2 | Kept with §0.2 |
 | §5 Large values | §4 | Replaced. I-TOAST is kept (§4.6) |
 | §6 Index definition and states | §2.2, §8 | Kept with §0.2. The entry layout is replaced (§2.2) |
@@ -89,10 +91,10 @@ A relation tree holds two disjoint regions:
 
 | Region | User key | Entry value (S-STORE §7.3 tag, via C-T0 v8 §2.3) |
 |---|---|---|
-| rows | `encode_key(pk)`, the C-Q3s §3 composite key; or, for a table with no primary key, the hidden-rowid key `encode_key([bytea ASC], rowid)` (v2 §3, kept) | the row bytes of §3.1: tags 0, 2, 4, 5 (live), 1, 3 (tombstones), 6–8 (provisional) |
+| rows | `encode_key(pk)`, the C-Q3s §3 composite key; or, for a table with no primary key, the hidden row key (§3.4) | the row bytes of §3.1: tags 0, 2, 4, 5 (live), 1, 3 (tombstones), 6–8 (provisional) |
 | toast | `0xFF ‖ toast_id ‖ be32(i)` (§4.2) | the chunk's bytes: tag 0, or 4 when over `V_INLINE`; tombstone tag 1; provisional tags 6–8 |
 
-- **Why the regions cannot collide.** Every C-Q3s encoded key begins with a marker byte `0x00`–`0x02`, which DESC does not invert (C-Q3s §2). No row key therefore starts with `0xFF`, and the escape of S-STORE §7.2 maps both regions monotonically, so every toast entry sorts after every row entry.
+- **Why the regions cannot collide.** Every C-Q3s encoded key begins with a marker byte `0x00`–`0x02`, which DESC does not invert (C-Q3s §2). A hidden row key begins with a byte from `0x01` to `0x05` (§3.4). No row key therefore starts with `0xFF`, and the escape of S-STORE §7.2 maps both regions monotonically, so every toast entry sorts after every row entry.
 - **Row scans** are bounded to the user range `[∅, 0xFF)`. In encoded form the upper bound is `prefix(0xFF)`, excluded (S-STORE §8.3 bounds table). Mutant **SCAN-INTO-TOAST** (I-TOAST-REGION).
 - **Why one tree.** It keeps S-STORE §6.1's one tree per relation. TRUNCATE and DROP retire rows and chunks together (§7). GC, the DropTree walk and the lock table each see one tree. A toast tree per relation would add a tree id to every relation row, and a second CreateTree and DropTree to every TRUNCATE, for no gain in 2.0.
 
@@ -131,37 +133,128 @@ S-STORE §6.8's `kind u8`:
 
 ## 3. Rows
 
-### 3.1 Row bytes (v2 §2, §2.1, §3.1, kept verbatim)
+### 3.1 Row bytes (card S-ROW-1; replaces v2 §2 and §2.1)
 ```
-row           = 0x52 0x01 be32(schema_version) be16(natts) nullmap datum*
-datum         = 0x00 be32(len) value_bytes  |  0x01 toast_pointer
-toast_pointer = toast_id(20) be32(raw_len) be32(chunk_count)
+row           = 0x01 len(schema_version) len(natts) nullmap datum*
+nullmap       = ⌈natts / 8⌉ bytes; attnum a is bit (a − 1) mod 8, the lowest first, of byte (a − 1) / 8; 1 = NULL
+datum         = value_bytes                           a type of fixed width
+              | len(n) value_bytes, n of them         any other type, in the row
+              | 0xFF toast_pointer                    any other type, outside it (§4)
+toast_pointer = 0x01 toast_id(20) be32(raw_len)
+len(x)        = x in one byte, x ≤ 252  |  0xFD be16(x), x ≤ 65,535  |  0xFE be32(x)
 ```
-The nullmap, the value bytes (v2 §2.1) and the type tags (v2 §3.1) are kept verbatim.
+**One form.** Of the forms of `len(x)` only the shortest is valid. The bits of the null map past `natts` are 0. A dropped attnum is written NULL. So a row has one encoding for its values, its version and its `natts`.
 
-**Decoding errors.** Trailing bytes, a short datum, an unknown tag or an undecodable value is XX001, never a panic.
+**The format byte.** The row's first byte, `0x01`, says the form of everything in the row, the value bytes included. A later form takes another byte, and rows of both lie in one tree: a row gets the newer form when it is next written. A change that brings one also raises the file's `format_version` (S-STORE §2.1), so an older program refuses the file with 55000 before it reads a row, and an unknown byte here is damage. The toast pointer has a form byte of its own, also `0x01`, because a pointer is carried from an old row into a new one (§4.4) while its chunks stay as they were written: the byte says what the chunks hold, the value bytes of this section, uncompressed.
+
+**Widths.** The definition says which types have a fixed width, and no byte of the row repeats it. A row is therefore read only with its definition, the raw read of §4.4 included. Any definition of the table from the row's version on will do. A column's type never changes but where §3.2 "A type changed in place" allows it, which leaves the width and the bytes alone, and a dropped column keeps its type.
+
+**Reaching a column.** To pass over a column costs nothing for a NULL, one addition for a type of fixed width, and one look at a length for any other. No value is decoded on the way. A reader may work out once for each definition where the columns before the first one without a fixed width lie, for the rows that have no NULL among them. There is no table of offsets: it would take a byte or two for each column in every row, and save a reader the look at one length for each column before the one it wants.
+
+**Value bytes.** Numbers are big-endian.
+
+| Type | Bytes | Width |
+|---|---|---|
+| bool | 0x00 or 0x01 | 1 |
+| int2, int4, int8 | two's complement | 2, 4, 8 |
+| float4, float8 | the IEEE bits, every NaN and −0 as given | 4, 8 |
+| date | i32, days since 2000-01-01 | 4 |
+| time, timestamp, timestamptz | i64, microseconds; a time from 0 to 86,400,000,000 | 8 |
+| interval | i32 months, i32 days, i64 microseconds | 16 |
+| uuid | the 16 bytes | 16 |
+| text, varchar, bpchar | UTF-8; a bpchar's with its padding | — |
+| bytea | the bytes | — |
+| numeric | below | — |
+| jsonb | below | — |
+| an array | below | — |
+
+*numeric:*
+```
+numeric = 0x80 NaN | 0x81 Infinity | 0x82 -Infinity | head [be16(scale)] pair*
+head    = bit 7: 0; bit 6: below zero; bits 0-5: the display scale up to 62, or 63: the scale follows
+pair    = one byte, 0 to 99: two decimal digits
+```
+- The pairs are the digits of `|v| × 10^scale`, a whole number, the highest pair first and the last digit in the last pair. The first pair is not 0. Zero has no pair, and bit 6 is 0 for it.
+- **One form for each value and display scale.** The display scale is part of the value: `1.50` is `0x02 0x01 0x32` and `1.5` is `0x01 0x0F`. Leading zeros and a negative zero have no form. A scale that follows is at least 63 and at most 16,383. There are at most 131,072 digits before the point.
+- **Why pairs and not digits of 10,000.** Measured on a quiet x86-64 machine (card S-ROW-1), decoding to the executor's `i64` and scale, sizes with the length byte:
+
+  | | numeric(12,2), all lengths | 0.01 to 9999.99 | whole numbers to 18 digits | 30 digits, to limbs of 10^8 |
+  |---|---|---|---|---|
+  | two digits a byte | 5.45 bytes, 5.7 ns | 3.95, 4.7 | 6.95, 6.2 | 15 bytes of digits, 18 ns |
+  | digits of 10,000 at the point, as PostgreSQL | 7.92, 9.8 | 6.25, 7.7 | 8.49, 6.4 | 16, 8 ns |
+  | a binary integer | 5.15, 6.7 | 3.90, 5.2 | 6.39, 6.3 | — |
+  | v2: a digit a byte | 17.41, 6.6 | 14.40, 5.5 | 20.39, 7.5 | — |
+
+  Pairs decode fastest wherever the value fits an `i64`, which nearly all do, and lose only above that. A binary integer would be 1 to 8% smaller and would need a second form for what is longer. The decoded value takes memory in proportion to its bytes.
+
+*jsonb:*
+```
+jsonb = 0x01 node
+node  = 0x00 null | 0x01 false | 0x02 true
+      | 0x03 len(n) numeric, n bytes, finite          | 0x04 len(n) UTF-8, n bytes
+      | 0x05 len(count) node*                         | 0x06 len(count) (len(n) key node)*
+```
+- **Objects.** The keys stand in PostgreSQL's order, the shorter first and those of one length by their bytes, each strictly after the one before it. The input function sorts them and keeps the last value of a key that is given twice. An encoder refuses any other order, and a decoder finds it to be damage.
+- **The form byte.** The first byte is the form. `0x02` is kept for a form with offsets, for a look-up that does not read what lies before (D-2a). Both can lie in one column, and the type stays the same.
+- **Depth.** A node lies at most 1,000 deep, the outermost at 0 (§14 D12).
+
+*Arrays:*
+```
+array   = head be32(length)*ndims [be32(lower)*ndims] [nullmap] element*
+head    = bits 0-2: ndims, 0 to 6; bit 3: there is a null map; bit 4: there are lower bounds; the others 0
+element = value_bytes for a type of fixed width, else len(n) value_bytes
+```
+- The number of elements is the product of the lengths, and 0 for `ndims` 0. The null map has the row's form, over the elements in row-major order. A NULL has no element bytes.
+- **One form.** Bit 3 is set iff an element is NULL, and bit 4 iff a lower bound is not 1. Each length is at least 1, and lower bound + length − 1 is at most 2^31 − 1.
+- An array of a type of fixed width without a NULL has its elements at fixed places.
+
+**Decoding errors.** Bytes that break any rule of this section are XX001, never a panic: trailing bytes, a short datum, an unknown byte where a form or a kind is said, a value outside its type. No allocation is larger than the bytes at hand allow.
 
 **Column limit (new).** `natts ≤ 1600`. A CREATE TABLE or an ADD COLUMN that would allocate attnum 1601 gets 54011, as in PostgreSQL (`MaxHeapAttributeNumber`). §4.1's row bound depends on this limit.
 
-### 3.2 Definition bytes (v2 §3, with C-T6e4fix2's marker)
+### 3.2 Definition bytes (card S-ROW-1; v2 §3 with types in full and C-T6e4fix2's marker)
 ```
-def   = 0x54 0x01 be32(version) u8(hidden_rowid) be16(ncols) col* be16(npk) be16(pk_attnum)*
+def   = 0x54 0x02 0x01 be32(version) u8(hidden_rowid) be16(ncols) col* be16(npk) be16(pk_attnum)*
 col   = be16(attnum) be32(namelen) name type flags(1) [be32(not_null_since)] [be32(len) value_bytes]
+type  = be32(type OID) be32(typmod) be32(collation OID)
 flags = bit0 not_null, bit1 dropped, bit2 has_missing, bit4 has_not_null_since
 ```
+**The three bytes in front.** `0x54` says that it is a table's definition. The second byte is the form of the definition, `missing`'s value bytes included, which are §3.1's. The third is the form of the relation tree's row keys: `0x01`, C-Q3s with §3.4's hidden rowid. The two are apart because a DDL writes the definition anew and leaves the tree's keys as they are; the key's form changes only with a new tree. An unknown byte in either place is XX001, as in §3.1. An index's definition (v2 §6, kept) has one such byte for both, `0x01`: a rewrite keeps it unless the index gets a new tree.
+
+**Types** (card S-ROW-1).
+- *type OID* is PostgreSQL 17's `pg_type` OID. The types are those of C-Q3s §4 to §7: 16, 17, 20, 21, 23, 25, 700, 701, 1043, 1082, 1083, 1114, 1184, 1186, 1700, 2950 and 3802, and also 1042 (bpchar), with their array types 1000, 1001, 1016, 1005, 1007, 1009, 1021, 1022, 1015, 1182, 1183, 1115, 1185, 1187, 1231, 2951, 3807 and 1014. Any other OID is XX001. The array's OID names its element's type.
+- *typmod* is PostgreSQL's `atttypmod`, −1 for none; an array's is its elements'. It is kept as the client said it, and only a value that PostgreSQL gives is valid:
+
+  | Type | typmod, when not −1 |
+  |---|---|
+  | varchar(n), bpchar(n) | n + 4, n from 1 to 10,485,760 |
+  | numeric(p, s) | (p · 65,536 + (s mod 2,048)) + 4, p from 1 to 1,000, s from −1,000 to 1,000 |
+  | time(p), timestamp(p), timestamptz(p) | p, from 0 to 6 |
+  | interval | fields · 65,536 + p: *fields* one of PostgreSQL's 13 masks or 32,767 for all, p from 0 to 6 or 65,535 for none; not all fields with none |
+  | any other | — |
+
+- *collation OID* is 100, the database's default, or 950, `C`, for text, varchar, bpchar and their arrays, and 0 for any other type. In every file of `format_version` 1 the default is `C` (C-Q3s §5). ICU (D8) says in the file which collation 100 is.
+- *Who applies them.* The typmod is applied to a value before it comes here, by the binder's length coercion (C-2-binder §3.4). The row's bytes do not depend on it, and neither encoder nor decoder checks a value against it. Mutant **TYPMOD-DROPPED**: the definition is written with typmod −1.
+- *bpchar.* Its key is the text key of its value without the trailing spaces (PostgreSQL's `bpcharcmp`), and its row bytes keep them. Creating a column of the type stays 0A000 until the executor has it (§14 D10). bit and varbit come later; the form has room for them.
+
+**A type changed in place.** An ALTER COLUMN TYPE may change these three words without a rewrite only if every stored value keeps its bytes and is valid under the new type: varchar(n) to a longer varchar, to varchar or to text; text to varchar; numeric(p, s) to a larger p or to no typmod; time, timestamp, timestamptz and interval with p to a larger one or to none, the fields as they were. It is a def-changing DDL. Any other change is a rewrite (§14 D3).
+
 **`not_null_since`** is the def version at which the column's NOT NULL constraint last came into force. 0 means the column is nullable.
-- **The word's presence.** The `be32` word is present iff the column is live and its `not_null_since` differs from the **derived** value, which is `version` for a NOT NULL column and 0 otherwise. The elision keeps every def a DDL helper produces round-tripping exactly. Reference: `nucleus/v2/crates/nucleus-codec/src/row/schema.rs` at 2e4776fb.
+- **The word's presence.** The `be32` word is present iff the column is live and its `not_null_since` differs from the **derived** value, which is `version` for a NOT NULL column and 0 otherwise. The word is left out exactly then, so a definition has one encoding. The elision keeps every def a DDL helper produces round-tripping exactly. Reference: `nucleus/v2/crates/nucleus-codec/src/row/schema.rs` at 2e4776fb.
 - **Decoding rejects**, with XX001:
   - `not_null` with since 0;
   - a nullable column with since ≠ 0;
-  - since > `version`;
-  - any unknown flag bit.
+  - since > `version`, or since = `version`, which is derived and not written;
+  - any unknown flag bit, and any other flag beside bit1;
+  - a type, typmod or collation that is not one of the above, and a `missing` that is no value of its type;
+  - `version` 0, more than 1,600 columns, an attnum out of its place;
+  - a primary key that names a column twice, or one that is not there, dropped or nullable; a `hidden_rowid` other than 1 for `npk` = 0 and 0 otherwise.
 - **Maintenance.**
   - CREATE TABLE sets since = 1 on each NOT NULL column, primary-key columns included.
   - ADD COLUMN … NOT NULL sets it to the new version. So does SET NOT NULL on a nullable column, including a re-SET after a DROP NOT NULL.
   - **SET NOT NULL on a column that is already NOT NULL keeps its original since.** The def version still goes +1, as for every def-changing DDL. This is v2's `(true, true)` arm of `TableSchema::set_not_null` (`schema.rs` at 2e4776fb; `nucleus-catalog/src/ddl.rs` "a SET on an already-constrained column keeps its original era"). Re-arming would be wrong: rows encoded between the old since and the new one went through `encode_row`, which refused NULL, so a NULL among them is corruption, and a re-armed since would serve it. Mutant **SET-REARMS-CONSTRAINED**: the redundant SET takes the new version.
   - DROP NOT NULL resets it to 0.
-  - A dropped column carries no era: encode canonicalises it to flags bit1 only.
+  - A dropped column carries no era: encode canonicalises it to flags bit1 only, so its `missing` goes too. Its name and type stay: the type gives its width in older rows (§3.1).
 
 The rest of v2 §3 is kept with §0.2:
 - the hidden rowid;
@@ -180,7 +273,8 @@ Take a row with header version `v`, decoded under def `D`. A NULL bit on a live 
 - **The audit probe.** SET NOT NULL (v2), then ADD COLUMN (v3), then a planted v2 row with a NULL on that column: the read must give XX001. The superseded `v == V` rule served it.
 
 The rule is **one shared helper**, used by every decode path (reads, EPQ base decode, UPDATE/DELETE decode) and by amcheck's I-ROWFMT. The rest of v2 §3's decode rule is kept:
-- `v > V` or `n > D.ncols` → XX001;
+- `v > V`, `v = 0` or `n > D.ncols` → XX001;
+- **a row with too few columns** (card S-ROW-1): `v = V` and `n < D.ncols` → XX001, since every write at `V` has all columns. So is an attnum `a > n` with `a.not_null` and `v ≥ a.not_null_since`: the column was there when the constraint came into force. Mutant **ROW-SHORT-AT-V**: such a row is served with the columns' defaults;
 - attnum `> n` → `missing` if present, else NULL;
 - dropped attnums are skipped;
 - `decode_row_raw` returns every attnum `≤ n`, dropped ones included.
@@ -189,6 +283,19 @@ The rule is **one shared helper**, used by every decode path (reads, EPQ base de
 
 ### 3.4 Key limits (replaces v2's 2704 bytes)
 **The limit.** A row's user key and an index entry's user key are bounded by S-STORE I-KEY-SIZE: the entry key `|k| + zeros(k) + 10 ≤ K_MAX(page_size)`.
+
+**The hidden row key** (card S-ROW-1; replaces v2 §3's `encode_key([bytea ASC], rowid)`). A row of a table with no primary key has this user key:
+```
+rowid_key = num(boot) num(n) num(seq0) num(ord)        the four numbers of §4.2, in their order
+num(x)    = (1 + c) then the c bytes of x, big-endian, the first not 0x00; x = 0 has c = 0
+            c ≤ 4 for boot, seq0 and ord; c ≤ 8 for n
+```
+- **Length.** 4 bytes at least and **24 at most** (5 + 9 + 5 + 5). The first byte of a `num` is never `0x00`, so S-STORE §7.2's escape adds a byte only for a zero inside a number, 16 at most, and the longest entry key is 50 bytes. That is far below `K_MAX` at every page size.
+- **Order.** Of two numbers the one with more bytes is the larger, and its first byte is the larger; with as many bytes the bytes decide. So the keys compare as the four numbers do, one after the other, and a transaction's rows lie in the order it wrote them. A `num` says where it ends, so no key begins another, and where the keys of a general-form index entry end, its row key begins (§2.2).
+- **Uniqueness.** Two rows have the same key only if all four numbers are the same, which the ordinal counter and the boot id exclude (§4.2).
+- **One form.** A decoder answers XX001 for a first byte of `0x00` or above `0x05` (above `0x09` for `n`), for a number whose first byte is `0x00`, for a key that ends inside a number, and for bytes behind the fourth. Mutant **ROWID-TWO-FORMS**: it accepts a number with a zero byte in front, or a first byte out of its range.
+- **Apart from the toast region.** The key's first byte is `0x01` to `0x05` for every boot id, so no rule is needed.
+- **Size.** With boot 1,000, n 1,000,000, statement 1 and row 500 the key is 12 bytes and its entry key 22. The 20 bytes as they are would make 42, and v2's form 58.
 
 **Where it is checked:**
 - **Writes.** It is checked when the write enters the write set, with 54000. That covers an insert, a primary-key change and an index-maintenance insert.
@@ -203,21 +310,21 @@ The limit now depends on the page size and on the escape (§14 D7).
 
 ### 4.1 When a datum goes out of line
 At row encode:
-1. **Threshold.** Every non-NULL datum whose value bytes exceed **2048** goes out of line (v2's rule, kept).
+1. **Threshold.** Every non-NULL datum whose value bytes exceed **2048** goes out of line (v2's rule, kept; §14 O4). A type of fixed width never does.
 2. **Row bound.** Then, while the encoded row exceeds `ROW_LIMIT = 1 MiB`, the largest remaining inline datum goes out of line too. Ties go to the lowest attnum.
 
 The result is deterministic in `(def, values)`.
-- **Why the bound always holds.** After step 2 the row is at most `ROW_LIMIT`. Even a 1600-column row of toast pointers is about 46 KB.
+- **Why the bound always holds.** After step 2 the row is at most `ROW_LIMIT`. Even a 1600-column row of toast pointers is under 42 KB.
 - **No compression in 2.0** (§14 D8).
 
 ### 4.2 Toast ids and chunks
 **Toast id.** `toast_id = be32(boot) be64(n) be32(seq0) be32(ord)`: the inserting txn's `TxnId` (its boot id and per-boot counter), the statement's `seq0`, and `ord` from the statement's single ordinal counter. That counter is shared with the hidden rowid and is never reset per call (v2, kept).
-- **Uniqueness.** A toast id is unique forever, because `TxnId`s never repeat across boots (C-T0 v8 §2.5, I-BOOT-ID). The hidden rowid relies on the same fact.
+- **Uniqueness.** A toast id is unique forever, because `TxnId`s never repeat across boots (C-T0 v8 §2.5, I-BOOT-ID). The hidden rowid relies on the same fact. A boot id has 32 bits, so both hold for the file's first 2^32 checkpoints, 136 years at one a second.
 
-**Chunks.** A value of `raw_len` bytes is split into `chunk_count = ⌈raw_len / toast_chunk⌉` chunks.
+**Chunks.** A value of `raw_len` bytes, at least 1, is split into `chunk_count = ⌈raw_len / toast_chunk⌉` chunks. The pointer does not hold the count (card S-ROW-1): `toast_chunk` belongs to the pointer's form, `0x01` (§3.1), so `raw_len` gives it.
 - **Size.** `toast_chunk = 256 KiB`. Every chunk is full except the last, which is non-empty.
 - **Keys.** Chunk `i` is the toast-region user key `0xFF ‖ toast_id ‖ be32(i)` in the relation tree (25 bytes).
-- **Storage.** The store keeps a chunk's bytes inline or in an overflow chain (S-STORE §6.7, tags 4 and 8). The row layer never addresses pages: "TOAST on overflow pages" (PLAN-v3 §3.5) means that every chunk is one entry, and the store places its bytes.
+- **Storage.** The store keeps a chunk's bytes inline or in an overflow chain (S-STORE §6.7, tags 4 and 8). The pointer and the store's reference to a chain (S-STORE §6.7) are not two of a kind. The reference says where the bytes of one entry are, and it changes whenever the entry is written. The pointer names a value for as long as any row version has it, whichever transaction wrote that version, so an UPDATE that leaves the value alone writes none of its bytes (§4.4); it lets a value be longer than one record; and it keeps the row itself in its leaf. Its `raw_len` is compared with the chunks that are found (§4.5). The row layer never addresses pages: "TOAST on overflow pages" (PLAN-v3 §3.5) means that every chunk is one entry, and the store places its bytes.
 
 ### 4.3 Why chunk at all (I-OP-BOUND)
 **Every op fits a record.** Every op the row layer writes must fit one WAL record. A record is at most `wal_seg_size / 4` bytes and never spans segments (S-STORE §12.2). A 1 GB datum stored as one entry would be one `Put` that no record can hold. Every row-layer op is at most `ROW_LIMIT` plus its key and framing:
@@ -257,6 +364,7 @@ The result is deterministic in `(def, values)`.
 - **Own rows.** The chunks of the txn's own uncommitted rows are read through its own layers (C-T0 v8 §2.1, §4 step 1).
 - **No SIREAD.** The row read took the SIREAD, and a chunk's content is a function of the row version.
 - **Errors.** Each of these is XX001:
+  - a pointer with `raw_len` 0 or another form byte than `0x01`;
   - a missing chunk;
   - a chunk with `i ≥ chunk_count`;
   - an empty chunk;
@@ -625,7 +733,7 @@ The row layer needs no test of its own for this beyond A-4a/A-4b's.
 
 ## 11. amcheck (v2 §8 kept with §0.2; A-8 checks pages and trees, B-4a–e extend it)
 At a registered snapshot `S`, with the catalog at `S`:
-- **I-ROWFMT:** each visible row decodes under the def at `S` with §3.3's era rule, through the shared helper. `schema_version ≤ def.version`, and the primary-key columns (or the rowid) re-encode to the row's key.
+- **I-ROWFMT:** each visible row decodes under the def at `S` with §3.3's era rule, through the shared helper. Every value of it is decoded, those of columns that no query asks for included. `schema_version ≤ def.version`, and the primary-key columns (or the rowid) re-encode to the row's key.
 - **I-IDX, I-IDX-WO, I-IDX-DO:** v2 §8, kept, with these readings:
   - "payload compared, header bit ignored" reads as: the entry's user key and value are compared, and tags 0 and 2 (the `key_changed` stickiness) count as equal;
   - rows, entries, index states and the catalog are all read at `S`, never at the latest state (v2 C-T6b3bfix/fix2);
@@ -639,7 +747,7 @@ At a registered snapshot `S`, with the catalog at `S`:
   - **AMCHECK-TAG-STRICT:** tags 0 and 2 are compared, so a delete and re-insert in one txn is reported (`clean_after_a_mixed_history`, v2's N14);
   - **AMCHECK-AT-LATEST:** the catalog, rows, entries or index states are read at the latest state instead of `S` (`catalog_is_read_at_at_not_the_latest`, `rows_and_entries_are_read_at_at_not_the_latest`, `both_data_sides_are_read_at_at_not_the_latest_together`, `index_state_is_read_at_at_not_the_latest`; v2's N23).
 - **I-TOAST** (§4.6).
-- **I-TOAST-REGION:** every user key `≥ 0xFF` in a relation tree decodes as `0xFF ‖ 20 bytes ‖ be32`. Every key below `0xFF` decodes as a row key. Anything else is XX001.
+- **I-TOAST-REGION:** every user key `≥ 0xFF` in a relation tree decodes as `0xFF ‖ 20 bytes ‖ be32`. Every key below `0xFF` decodes as a row key, a hidden one in §3.4's one form. Anything else is XX001.
 - **I-CAT-TREES** (§5.3), on a quiescent file.
 
 ---
@@ -650,12 +758,12 @@ Each invariant needs a test and a named mutant that the test catches (PLAN-v3 §
 
 | ID | Statement | Pinned by | Named mutants |
 |---|---|---|---|
-| I-ROWFMT | §3.1–§3.2, §11: rows and defs decode totally (XX001, never a panic) | B-4b (port `nucleus-codec`'s `row_golden`, `row_props`, `row_errors`, `row_defs`) | ROW-DECODE-PANIC |
-| I-ERA-NULL | §3.2–§3.3: a NULL on a NOT NULL attnum is XX001 iff `v ≥ not_null_since`, on every decode path and in amcheck; a redundant SET NOT NULL keeps the original since | B-4b (port `t6e4fix2_not_null_since.rs` and the e4 pins of `t6e3_regress.rs`) | CLEAR-ALL, SINCE-OFF-BY-ONE, NO-RESET, AMCHECK-OLD, E4-REGRESS, SET-REARMS-CONSTRAINED |
+| I-ROWFMT | §3.1–§3.3, §11: rows and defs decode totally (XX001, never a panic); each value, row and def has one form; a row with too few columns is damage; a def keeps type, typmod and collation | SQL-1 (the crate, with golden rows made by a program that is not the crate), B-4b (the paths) | ROW-DECODE-PANIC, LEN-NOT-SHORTEST, NUMERIC-TWO-FORMS, JSON-UNSORTED, ARRAY-TWO-FORMS, ROW-SHORT-AT-V, TYPMOD-DROPPED |
+| I-ERA-NULL | §3.2–§3.3: a NULL on a NOT NULL attnum is XX001 iff `v ≥ not_null_since`, on every decode path and in amcheck; a redundant SET NOT NULL keeps the original since | SQL-1 (the bytes and the rule), B-4b (port `t6e4fix2_not_null_since.rs` and the e4 pins of `t6e3_regress.rs`) | CLEAR-ALL, SINCE-OFF-BY-ONE, NO-RESET, AMCHECK-OLD, E4-REGRESS, SET-REARMS-CONSTRAINED |
 | I-LAZY | §3.3: every write encodes at the current version with `natts = ncols`; no DDL rewrites | B-4b | ENCODE-AT-ROW-ERA |
 | I-KEY-LIMIT | §3.4: row and entry keys over `K_MAX` → 54000 at write-set entry; a build meeting one fails with 54000 | B-4b (rows), B-4d (builds) | SIZE-CHECK-OFF (S-STORE's), BUILD-SKIPS-LONG-KEY |
 | I-TOAST | §4.4–§4.6: pointers name exactly their visible chunks; carried pointers keep their chunks; dropped ones lose them | B-4c (port `t6d_toast.rs` and the amcheck half `t6d2_amcheck.rs`) | TOAST-OLD-KEPT, TOAST-CARRIED-DELETED, TOAST-DECODED-NOT-RAW |
-| I-TOAST-REGION | §2.1, §11: row scans stay in `[∅, 0xFF)`; toast keys have the chunk shape | B-4c | SCAN-INTO-TOAST |
+| I-TOAST-REGION | §2.1, §3.4, §11: row scans stay in `[∅, 0xFF)`; toast keys have the chunk shape; a hidden row key has one form | B-4c, SQL-1 (the hidden row key) | SCAN-INTO-TOAST, ROWID-TWO-FORMS |
 | I-OP-BOUND | §4.1, §4.3, §5.1, §5.5, §7.1: every row-layer op (rows, chunks, catalog rows, `Ddl` ops) is ≤ `ROW_LIMIT` plus framing, so it fits one WAL record | B-4c (rows, chunks), B-4a (catalog rows, RetiredRow), B-4e (`Ddl`) | ROW-LIMIT-OFF, CHUNK-UNBOUNDED, CAT-ROW-UNBOUNDED, RETIRED-ROW-UNBOUNDED, DDL-OP-UNBOUNDED |
 | I-CAT-TREES | §5.3: live kind-2/3 trees = trees named by committed catalog rows; named trees exist; the orphan job reads the catalog before it lists the directory | B-4a (+ the B-6 orphan job) | ABORT-KEEPS-TREE, BOOT-NO-ORPHAN-SWEEP, CREATE-NOT-LOGGED, ORPHAN-LIST-FIRST |
 | I-DDL-WAL | §5.5–§5.6: create before use, drop after use, in and across records; a catalog-writing txn lists each oid it changes exactly once, across one or more `Ddl` ops split at `DDL_OIDS` | B-4e | CREATE-AFTER-PUT, DDL-OP-MISSING |
@@ -673,7 +781,7 @@ Each test catches the mutants named in its row above.
 
 | Test | Invariants | Card |
 |---|---|---|
-| the ported codec suites; `t_era_null_audit_probe`, `t_era_null_drop_reset`, `t_era_null_e4_scene_after_add_column`; `t_era_null_redundant_set` (SET NOT NULL at v2, ADD COLUMN at v3, SET NOT NULL on the first column again at v4, then a planted row encoded at v3 with a NULL on that column: the read must give XX001, and the def must still say since = 2); `t_lazy_upgrade_add_column_update` | I-ROWFMT, I-ERA-NULL, I-LAZY | B-4b |
+| `nucleus-codec`'s tests (SQL-1): the golden rows, each damage of §3.1 and §3.2, a second form of each value, and the key order; with B-4b, `t_era_null_audit_probe`, `t_era_null_drop_reset`, `t_era_null_e4_scene_after_add_column`; `t_era_null_redundant_set` (SET NOT NULL at v2, ADD COLUMN at v3, SET NOT NULL on the first column again at v4, then a planted row encoded at v3 with a NULL on that column: the read must give XX001, and the def must still say since = 2); `t_lazy_upgrade_add_column_update` | I-ROWFMT, I-ERA-NULL, I-LAZY | SQL-1, B-4b |
 | `t_pk_over_kmax_54000` (at every allowed page size) | I-KEY-LIMIT | B-4b |
 | ported `t6d_toast.rs` and `t6d2_amcheck.rs`; `t_toast_carry_unchanged` (an UPDATE of another column writes no chunk and keeps the old chunks visible at `S` below it); `t_toast_drop_column_raw` | I-TOAST | B-4c |
 | `t_full_scan_skips_toast`; amcheck on a planted `0xFF` key of the wrong shape | I-TOAST-REGION | B-4c |
@@ -736,15 +844,23 @@ N5 of draft 1 (the scan yields each version's ts) is retired: the load at `f` sk
 - **D5.** A crashed CONCURRENTLY build leaves a non-public index, as in PostgreSQL. A crashed plain build is dropped at the next open. An index born public under a Share lock is not used by its creating RR/SER txn's own reads.
 - **D6.** Expression, partial and INCLUDE indexes give 0A000 until follow-on S-3c (§13.3 P5).
 - **D7.** The key limit is `K_MAX(page_size)` after the escape (§3.4), not PostgreSQL's ~2704 bytes. At 8 KiB pages it is lower, and keys with many `0x00` bytes lose more. General-form entries also spend part of `K_MAX` on the row key (`0x02 ‖ key ‖ row key`, §2.2), so a non-unique index's key gets less room the longer the table's primary key is. PostgreSQL's index tuples carry a fixed 6-byte TID instead. A-2 publishes the values.
-- **D8.** There is no TOAST compression (pglz/lz4). Trigger: an NBench space or document row misses target, and a profile attributes more than 20% of bytes to toasted values. An Opus card then adds a compression tag to the toast pointer, which is a format change (D-8).
+- **D8.** There is no TOAST compression (pglz/lz4). Trigger: an NBench space or document row misses target, and a profile attributes more than 20% of bytes to toasted values. An Opus card then adds a form of the toast pointer for compressed chunks (§3.1), which is a format change (D-8).
 - **D9.** `natts ≤ 1600` with 54011, as in PostgreSQL (§3.1).
-- **D10.** Column types are the C-Q3s key types only (v2 §9 item 8, kept; PLAN-v3 N7). A type outside C-Q3s is 0A000 at CREATE TABLE and ADD COLUMN. New types arrive with their own cards as C-Q3s edits (for example jsonb in D-2a), and §3.1's type tags grow with them.
+- **D10.** Column types are the C-Q3s key types only (v2 §9 item 8, kept; PLAN-v3 N7). A type outside C-Q3s is 0A000 at CREATE TABLE and ADD COLUMN. New types arrive with their own cards as C-Q3s edits (for example jsonb in D-2a), and §3.2's list of types grows with them.
 - **D11.** A table's encoded definition, fast defaults included, is at most `ROW_LIMIT`, and a DDL past it gets 54000 (§5.1). PostgreSQL toasts `attmissingval`, so it has no such cap. Trigger: an import or ORM migration in G3 or C-12 hits the cap. A P card then moves large `missing` values out of line.
+
+- **D12.** A jsonb is at most 1,000 deep (§3.1), and its input function refuses a deeper one with 54001. PostgreSQL's limit is its stack, some thousands. A browser gives 1 MiB of stack, and a bound that all platforms share keeps a file readable on each.
 
 **Open questions:**
 - **O1.** Build throughput: sorted inserts against a bottom-up build (§9.8 trigger).
 - **O2.** The build pin holds `W` for the whole build (§9.8). Trigger: a G9 soak or NBench operational row in which an index build's retention exhausts disk.
 - **O3.** A sequence costs one synchronous commit per 32 `nextval` (§6, "Cost"). D-10b measures it. Trigger: an NBench row or C-12's ORM matrix is bound by sequence reservations.
+- **O4.** §4.1's threshold of 2048 bytes is v2's and does not look at the page. A row longer than `V_INLINE` (S-STORE §3.2: 669, 1352, 2717, 5448 and 10,909 bytes at 4 to 64 KiB pages) lies in a chain as a whole. So at 4 and 8 KiB a text of 1,500 bytes takes the row's short columns out of the leaf, and a scan that wants only those reads a chain page for every row. B-4c measures this rule against one that moves the largest datum out while the row is longer than `V_INLINE`, as PostgreSQL does for its page, and proposes the better one:
+  - *Pages:* 4, 8, 16, 32 and 64 KiB.
+  - *Rows:* a primary key, four integers and one text of 500, 1,000, 1,500, 2,000, 3,000, 6,000 or 12,000 bytes; and a row of eight texts of 400 bytes, which is long though no datum is.
+  - *Work:* a scan that reads the integers only; a scan and a point read that read the text too; an UPDATE of one integer; the load.
+  - *Numbers:* pages read a row and time a row, warm and cold; WAL bytes an UPDATE; the file's size after the load.
+  - No byte of §3.1 depends on the choice.
 
 **Follow-on cards** (P spec, each S–M, queued by the orchestrator):
 - **S-3a**: table-rewriting ALTER on v3. New trees as in TRUNCATE (§7.3), then a large-txn copy under AccessExclusive, with the old trees retired. It closes D3. It must land before the 2.0 parity rows (D-10).
@@ -761,6 +877,15 @@ N5 of draft 1 (the scan yields each version's ts) is retired: the load at `f` sk
 ---
 
 ## Changelog
+- **Draft 3** (2026-12-26, card S-ROW-1; the orchestrator's ruling on card SQL-1's formats F-1 to F-8). The bytes on disk change; no code but card SQL-1's writes them.
+  - **F-1, F-2, F-5, F-7** (§3.1): types of fixed width without a length, a short length for the others, a header of 3 bytes for 8; numerics with two digits a byte and one form for each value; arrays without what their type or their dimensions say; jsonb with sorted keys, each once, and a form byte.
+  - **F-3** (§3.2): a definition keeps type OID, typmod and collation OID; which types may change in place.
+  - **F-4** (§2.1, §3.4): the hidden row key is its four numbers without their leading zeros, each behind a byte for its length: 4 to 24 bytes.
+  - **F-6** (§3.1, §4.2, §4.5): the toast pointer loses its chunk count and gains a form byte; why it is not the store's reference.
+  - **F-8** (§3.3): a row with too few columns is XX001.
+  - **Forms** (§3.1, §3.2): a byte each for the row, the pointer, the definition and the row keys.
+  - **C-T6e4fix2** (§3.2): a since equal to the version is not written and not read; the other rejections are listed in full.
+  - New: D12 and O4 (§14); mutants LEN-NOT-SHORTEST, NUMERIC-TWO-FORMS, JSON-UNSORTED, ARRAY-TWO-FORMS, ROW-SHORT-AT-V, TYPMOD-DROPPED and ROWID-TWO-FORMS, all judged by card SQL-1.
 - **Draft 2.1** (2026-10-24, card S-3-F1, the follow-ups of `verdicts/S-3.md` at c0e7fe20):
   - **F1-1.** §9.4 and §12.1: `t_load_at_fence` makes both writes in one txn, so a single run kills both LOAD-AT-VISIBLE and SKIP-AT-S;
   - **F1-2.** §9.5 and §12.1: the scene that catches RESUME-OLD-S's admission-bypass form (a non-indexed UPDATE of a pre-index row with no image leftover, before `W` advances);
