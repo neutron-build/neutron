@@ -18,61 +18,17 @@ use nucleus_exec::context::{Cause, Interrupt};
 use nucleus_exec::eval::Evaluator;
 use nucleus_exec::functions::{Call, Function, Stop, Volatility};
 use nucleus_exec::memory::{Account, Capped, List};
-use nucleus_exec::pipeline::{Given, Operator, Pipeline};
+use nucleus_exec::ops::{filter::Filter, project::Project};
+use nucleus_exec::pipeline::{Operator, Pipeline};
 use nucleus_exec::program::Program;
 use nucleus_exec::scan::{Source, Storage};
 use nucleus_exec::vector::Num;
-use nucleus_exec::{Batch, Context, ExecError, Form, Kind, Vector};
+use nucleus_exec::{Context, ExecError, Form, Kind, Vector};
 use nucleus_exec_testkit::table::{Limit, MemStorage, Table};
 use nucleus_exec_testkit::values::{self, Got, Value, context, read, text, vector};
 use nucleus_sql::lower::{Lowering, lower};
 use nucleus_sql::{BoundQuery, BoundSelect, BoundStatement, Expr, Head, RteKind, SetExpr};
 use support::MemCatalog;
-
-/// A program as an operator: a filter, which hands its input's columns on, or a projection.
-#[derive(Debug)]
-struct Compute {
-    program: Arc<Program>,
-    evaluator: Evaluator,
-    project: bool,
-}
-
-impl Compute {
-    fn filter(program: Arc<Program>) -> Box<dyn Operator> {
-        Box::new(Compute {
-            program,
-            evaluator: Evaluator::new(),
-            project: false,
-        })
-    }
-
-    fn project(program: Arc<Program>) -> Box<dyn Operator> {
-        Box::new(Compute {
-            program,
-            evaluator: Evaluator::new(),
-            project: true,
-        })
-    }
-}
-
-impl Operator for Compute {
-    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
-        let done = self.evaluator.run(&self.program, batch, cx)?;
-        let given = if self.project {
-            batch.with_columns(done.columns)?
-        } else {
-            batch.clone()
-        };
-        Ok(Given {
-            batch: Some(given.select(done.rows)?),
-            fault: done.fault.map(|fault| fault.error),
-            ..Given::default()
-        })
-    }
-
-    /// Nothing of a run is in it: the evaluator keeps buffers alone.
-    fn reset(&mut self) {}
-}
 
 thread_local!(static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
 
@@ -297,9 +253,9 @@ fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Row
     let mut operators: Vec<Box<dyn Operator>> = Vec::new();
     for (n, (project, program)) in plan.programs.iter().enumerate() {
         operators.push(if *project {
-            Compute::project(Arc::clone(program))
+            Box::new(Project::new(Arc::clone(program)))
         } else {
-            Compute::filter(Arc::clone(program))
+            Box::new(Filter::new(Arc::clone(program)))
         });
         for (_, (skip, take)) in plan.limits.iter().filter(|(after, _)| *after == n + 1) {
             operators.push(Box::new(Limit::of(*skip, *take)));
@@ -468,7 +424,7 @@ fn what_is_not_lowered_yet_says_so() {
         ("SELECT a = ANY (ARRAY[b]) FROM z", "ANY and ALL"),
         ("SELECT ARRAY[a] FROM z", "ARRAY[]"),
         ("SELECT (SELECT 1) FROM z", "a subquery in an expression"),
-        ("SELECT a::int8 FROM z", "the function with OID 481"),
+        ("SELECT a::int2 FROM z", "the function with OID 314"),
         (
             "SELECT NULL::varchar[]::varchar(3)[] FROM z",
             "the length coercion of an array",

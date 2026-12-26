@@ -34,7 +34,18 @@ pub const FUNCTIONS: &[Function] = &[
     Function::strict(181, "int4mi", 2, |c| {
         binary(c, i32::overflowing_sub, |_, _| range())
     }),
+    Function::strict(481, "int8", 1, widened),
 ];
+
+/// `int8(int4)`: LIMIT and OFFSET are bigints, and written as int4.
+fn widened(call: &mut Call<'_>) -> Result<(), Stop> {
+    let step = call.args[0].stride();
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        let value = call.args[0].cells::<i32>()?[row * step];
+        call.out.cells_mut::<i64>()?[row] = i64::from(value);
+    }
+    Ok(())
+}
 
 fn range() -> ExecError {
     ExecError::data("22003", "integer out of range")
