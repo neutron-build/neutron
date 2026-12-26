@@ -24,6 +24,7 @@ use support::MemCatalog;
 
 use crate::case::{Asked, Body, Case, Expr, From, Query, Statement, Text};
 use crate::grammar::World;
+use crate::intended;
 
 /// What a statement gives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,6 +37,14 @@ pub struct Answer {
     pub error: Option<(String, String)>,
     /// The table's rows after a statement that writes.
     pub after: Option<Vec<Vec<Text>>>,
+}
+
+impl Answer {
+    /// Whether it has a row, of its own or of the table that was written.
+    pub fn shows(&self) -> bool {
+        let after = self.after.as_ref().is_some_and(|rows| !rows.is_empty());
+        self.error.is_none() && (after || !self.rows.is_empty())
+    }
 }
 
 /// How often a function was called, for how many rows, and what it raised.
@@ -354,10 +363,21 @@ impl Engine {
         planner.plan(bound).map_err(|error| told(&error))
     }
 
-    /// Whether the statement is refused as one that has no operator yet.
-    pub fn waits(&self, asked: &Asked) -> bool {
-        let refused = self.bind(asked).and_then(|bound| self.plan(&bound)).err();
-        refused.is_some_and(|(code, _)| code == "0A000")
+    /// Whether the statement is bound and planned, whatever becomes of its values.
+    pub fn runs(&self, asked: &Asked) -> bool {
+        self.bind(asked).and_then(|bound| self.plan(&bound)).is_ok()
+    }
+
+    /// Whether the statement is refused as one that waits for its card.
+    pub fn waits(&self, case: &Case) -> bool {
+        let planned = self.bind(&case.plain).and_then(|bound| self.plan(&bound));
+        let refused = planned.err().filter(|(code, _)| code == "0A000");
+        refused.is_some_and(|error| intended::refusal(&error, case).is_some())
+    }
+
+    /// Whether the statement runs and shows a row.
+    pub fn shows(&self, case: &Case) -> bool {
+        self.ask(case).is_ok_and(|answer| answer.shows())
     }
 
     /// What becomes of a form.
@@ -375,8 +395,9 @@ impl Engine {
             limit: None,
             offset: None,
         };
-        let asked = Statement::Query(query).case().plain;
-        match self.bind(&asked).map(|bound| self.plan(&bound)) {
+        let case = Statement::Query(query).case();
+        let asked = &case.plain;
+        match self.bind(asked).map(|bound| self.plan(&bound)) {
             Ok(Ok(_)) => Probe::Runs,
             Err((code, _)) if code != "0A000" => Probe::Fails,
             Ok(Err((code, message))) if code != "0A000" => panic!("{}: {message}", asked.sql),
@@ -448,12 +469,20 @@ impl Engine {
         let (rows, error) = first.unwrap();
         // With little memory it is the same answer or a refusal.
         let sum: usize = asked.sql.bytes().map(usize::from).sum();
-        let (few, short) = self.run(&plan, &types, &params, (1024, 16 << (sum % 9), 1))?;
-        if short != error && short.as_ref().is_none_or(|(code, _)| code != "53200") {
-            return Err(format!("with little memory {short:?} and not {error:?}"));
-        }
-        if short.is_none() && few != rows {
-            return Err(format!("with little memory {few:?} and not {rows:?}"));
+        // Of a full batch some amounts are enough for a part only, and it is cut in two.
+        let rooms = if rows.len() > 1000 {
+            0..14
+        } else {
+            sum % 9..sum % 9 + 1
+        };
+        for room in rooms.map(|n| 16 << n) {
+            let (few, short) = self.run(&plan, &types, &params, (1024, room, 1))?;
+            if short != error && short.as_ref().is_none_or(|(code, _)| code != "53200") {
+                return Err(format!("with little memory {short:?} and not {error:?}"));
+            }
+            if short.is_none() && few != rows {
+                return Err(format!("with little memory {few:?} and not {rows:?}"));
+            }
         }
         let columns = bound.outputs.iter().map(column).collect();
         // A client is told the columns of a statement that then fails, but 17.11 is not asked.

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use nucleus_exec::functions::{Volatility, function};
 use nucleus_sql::{Catalog, SchemaId};
 
-use crate::case::{Body, Case, Expr, From, Query, Rule, Statement, Style, Table, Text, quoted};
+use crate::case::{
+    Asked, Body, Case, Expr, From, Query, Rule, Statement, Style, Table, Text, quoted,
+};
 use crate::engine::{Engine, Probe};
 
 const BOOL: u32 = 16;
@@ -78,6 +80,10 @@ pub const TYPES: &[(u32, &str, usize, &[&str])] = &[
             "of",
             "o",
             "on",
+            "n",
+            "ye",
+            "\u{b}3\u{c}",
+            "\u{b}t\u{c}",
             "NULL",
             "null",
             "'",
@@ -343,8 +349,9 @@ pub const FORMS: &[(&str, &str, usize)] = &[
 ];
 
 /// Whole statements that the tree of `case.rs` has no part for: the name, the tables whose columns
-/// their expressions read, and the text. A `{type}` is an expression of that type. The rows
-/// compare without their order.
+/// their expressions read, and the text. A `{type}` is an expression of that type; each shape
+/// has one, or all its statements would be the same. The rows compare without their order, except
+/// in a shape with an ORDER BY, which must settle the order of all its rows.
 pub const SHAPES: &[(&str, &[&str], &str)] = &[
     ("*", &["g1"], "SELECT * FROM g1 WHERE {bool}"),
     (
@@ -393,11 +400,6 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         "SELECT int8(NULL), {int4} FROM g1",
     ),
     (
-        "a NULL condition ends the row",
-        &["g1"],
-        "SELECT {int4} FROM g1 WHERE a > NULL AND b / 0 > 1",
-    ),
-    (
         "inner join",
         &["g1", "g2"],
         "SELECT {int4}, {bool} FROM g1 JOIN g2 ON g1.a = g2.a AND {bool}",
@@ -417,7 +419,59 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         &["g1", "g2"],
         "SELECT {int4}, {bool} FROM g1, g2 WHERE {bool}",
     ),
+    (
+        "right join",
+        &["g1", "g2"],
+        "SELECT {int4}, {int4} FROM g1 RIGHT JOIN g2 ON g1.a = g2.a",
+    ),
+    (
+        "a join in order",
+        &["g2", "g3"],
+        "SELECT g3.id, g2.id, {int4} FROM g3 JOIN g2 ON g3.a = g2.b ORDER BY g3.id, g2.id",
+    ),
+    (
+        "a left join in order",
+        &["g2", "g3"],
+        "SELECT g3.id, g2.id, {int4} FROM g3 LEFT JOIN g2 ON g3.a = g2.b AND {bool} \
+         ORDER BY g3.id DESC, g2.id",
+    ),
+    (
+        "ORDER BY, a column that is not shown",
+        &["g3"],
+        "SELECT {int4} FROM g3 WHERE {bool} ORDER BY g3.id DESC",
+    ),
+    (
+        "ORDER BY, two columns",
+        &["g3"],
+        "SELECT g3.a, g3.id, {int4} FROM g3 ORDER BY g3.a DESC NULLS LAST, g3.id",
+    ),
+    (
+        "ORDER BY and LIMIT",
+        &["g3"],
+        "SELECT g3.id, {text} FROM g3 WHERE {bool} ORDER BY g3.b, g3.id LIMIT 3 OFFSET 1",
+    ),
+    (
+        "WITH TIES",
+        &["g3"],
+        "SELECT g3.a FROM g3 WHERE {bool} ORDER BY g3.a FETCH FIRST 2 ROWS WITH TIES",
+    ),
+    (
+        "DISTINCT ON",
+        &["g3"],
+        "SELECT DISTINCT ON (g3.a) g3.a, g3.id, {int4} FROM g3 ORDER BY g3.a, g3.id",
+    ),
+    (
+        "groups in order",
+        &["g3"],
+        "SELECT g3.a, count(*), count({int4}) FROM g3 GROUP BY g3.a ORDER BY g3.a",
+    ),
     ("count(*)", &["g3"], "SELECT count(*) FROM g3 WHERE {bool}"),
+    (
+        "count of a value",
+        &["g3"],
+        "SELECT count({int4}), count({text}) FROM g3",
+    ),
+    ("sum", &["g3"], "SELECT sum({int4}) FROM g3 WHERE {bool}"),
     (
         "GROUP BY",
         &["g3"],
@@ -444,6 +498,80 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         "SELECT (SELECT g2.a FROM g2 WHERE g2.id = {int4} LIMIT 1) FROM g1",
     ),
 ];
+
+/// Statements that are asked as they stand, in the first world and in each with a long table. The
+/// long ones are of more rows than a batch (1,024) has, and show those where one batch ends.
+pub const FIXED: &[(&str, &str)] = &[
+    (
+        "a NULL condition ends the row",
+        "SELECT id FROM g1 WHERE a > NULL AND b / 0 > 1",
+    ),
+    ("a literal of a bigint", "SELECT id FROM g1 OFFSET '1'"),
+    ("a long table", "SELECT id FROM g3 WHERE id > 0"),
+    (
+        "a long table",
+        "SELECT id, a FROM g3 WHERE id > 0 OFFSET 1015",
+    ),
+    (
+        "a long table",
+        "SELECT id, id + 1 FROM g3 WHERE id > 2 AND id <> 1027 OFFSET 1015",
+    ),
+    (
+        "a long table",
+        "SELECT v.x FROM (SELECT id AS x FROM g3 LIMIT 1030) v WHERE v.x > 1 OFFSET 1015",
+    ),
+];
+
+/// The clauses of the tree of `case.rs`, each with a statement that says whether the engine has it.
+pub const CLAUSES: &[(&str, &str)] = &[
+    ("no FROM", "SELECT 1"),
+    ("FROM table", "SELECT a FROM g1"),
+    ("FROM subquery", "SELECT a FROM (SELECT a FROM g1) v"),
+    ("WHERE", "SELECT a FROM g1 WHERE true"),
+    ("VALUES", "VALUES (1)"),
+    ("LIMIT", "SELECT a FROM g1 LIMIT 1"),
+    ("FETCH FIRST", "SELECT a FROM g1 FETCH FIRST 1 ROWS ONLY"),
+    ("OFFSET", "SELECT a FROM g1 OFFSET 1"),
+    ("ORDER BY", "SELECT a FROM g1 ORDER BY 1"),
+    ("DISTINCT", "SELECT DISTINCT a FROM g1"),
+    ("UNION", "SELECT 1 UNION SELECT 1"),
+    ("UNION ALL", "SELECT 1 UNION ALL SELECT 1"),
+    ("INTERSECT", "SELECT 1 INTERSECT SELECT 1"),
+    ("EXCEPT", "SELECT 1 EXCEPT SELECT 1"),
+    ("INSERT", "INSERT INTO g1 SELECT * FROM g1"),
+    ("UPDATE", "UPDATE g1 SET a = 1"),
+    ("DELETE", "DELETE FROM g1"),
+];
+
+/// In how many recorded statements that show a row a form, a shape or a clause must be.
+const LEAST: usize = 20;
+
+/// What the engine runs, and what the recordings have of it.
+#[derive(Debug, Clone, Default)]
+pub struct Had {
+    /// What runs, and the least number of statements that show a row: see [`Grammar::wanted`].
+    pub wanted: BTreeMap<String, usize>,
+    /// In how many it is that do.
+    pub shown: BTreeMap<String, usize>,
+    /// All that is written, run or not.
+    pub written: BTreeSet<String>,
+}
+
+impl Had {
+    /// Whether the recordings have too little of it: of what does not run, a statement will do.
+    pub fn lacks(&self, tag: &str) -> bool {
+        match self.wanted.get(tag) {
+            Some(least) => self.shown.get(tag).unwrap_or(&0) < least,
+            None => !self.written.contains(tag),
+        }
+    }
+
+    fn show(&mut self, case: &Case) {
+        for tag in &case.tags {
+            *self.shown.entry(tag.clone()).or_default() += 1;
+        }
+    }
+}
 
 /// What must fail while it is bound: the name, where it stands (`item`, `where`, or `all` for the
 /// whole statement) and the text. `{t}` is a table and `{c}` a column of it.
@@ -710,10 +838,39 @@ impl Grammar {
                 if self.swept.insert(id) {
                     self.sweep.push(Arc::clone(&rule));
                 }
-                self.probed(engine, rule, tag);
+                // One that is refused although its kernel is there is written like the others, for
+                // the comparison to say so.
+                match engine.probe(&with_nulls(&rule)) {
+                    Probe::Fails => self.odd.push(rule),
+                    Probe::Runs | Probe::Waits => self.add(1, rule),
+                }
             }
             None => _ = self.without_kernel.insert(tag),
         }
+    }
+
+    /// What the engine runs today, so that the recordings must have it: each function, operator
+    /// and cast, and in [`LEAST`] statements each form, shape and clause. Whether a form or a
+    /// shape runs is asked with a few arguments, for a list of constants may wait where one of
+    /// columns does not.
+    pub fn wanted(&self) -> BTreeMap<String, usize> {
+        let mut generator = Generator::new(self, 0);
+        let world = generator.world(false);
+        let engine = Engine::new(&world);
+        let mut all: BTreeMap<_, _> = self.tags().into_iter().map(|tag| (tag, 1)).collect();
+        let forms = FORMS.iter().map(|(_, text, _)| *text);
+        for tag in forms.chain(SHAPES.iter().map(|(tag, ..)| *tag)) {
+            if (0..40).any(|_| engine.runs(&generator.with(tag, &world).case().plain)) {
+                all.insert(tag.to_owned(), LEAST);
+            }
+        }
+        for (tag, sql) in CLAUSES {
+            let (sql, params) = ((*sql).to_owned(), Vec::new());
+            if engine.runs(&Asked { sql, params }) {
+                all.insert((*tag).to_owned(), LEAST);
+            }
+        }
+        all
     }
 }
 
@@ -1031,7 +1188,12 @@ impl<'a> Generator<'a> {
         }
     }
 
-    fn shape(&mut self, (tag, tables, text): &(&str, &[&str], &str), world: &World) -> Statement {
+    /// A shape with new expressions.
+    pub fn shape(
+        &mut self,
+        (tag, tables, text): &(&str, &[&str], &str),
+        world: &World,
+    ) -> Statement {
         let mut scope: Scope = Vec::new();
         for table in world
             .0
@@ -1093,14 +1255,86 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// One statement for each form, function, operator, cast and wrong statement there is.
-    /// None of whose forms are all `known`: those that a recording has already.
-    pub fn tour(
-        &mut self,
-        engine: &Engine,
-        world: &World,
-        known: &BTreeSet<String>,
-    ) -> Vec<(Statement, Case)> {
+    /// A statement with this form, shape or clause.
+    fn with(&mut self, tag: &str, world: &World) -> Statement {
+        if let Some(shape) = SHAPES.iter().find(|shape| shape.0 == tag) {
+            return self.shape(shape, world);
+        }
+        let grammar = self.grammar;
+        let refused = grammar.refused.values().flatten();
+        let rules = grammar.rules.values().flatten().flatten().chain(refused);
+        let rules: Vec<_> = rules.filter(|rule| rule.tag == tag).collect();
+        if rules.is_empty() {
+            loop {
+                let statement = self.statement(world);
+                if statement.case().tags.iter().any(|of| of == tag) {
+                    return statement;
+                }
+            }
+        }
+        let table = &world.0[1];
+        let columns = table.columns.iter();
+        let scope: Scope = columns.map(|(name, ty)| (quoted(name), *ty)).collect();
+        let deep = 1 + self.rng.below(2);
+        let rule = *self.rng.pick(&rules);
+        let form = self.form(rule, deep, &scope);
+        let from = From::Table(table.name.clone(), None);
+        if rule.ty == BOOL && self.rng.percent(40) {
+            let id = Expr::Column("id".to_owned(), INT4);
+            return select(vec![(id, None)], from, Some(form));
+        }
+        select(vec![(form, None)], from, None)
+    }
+
+    /// Statements that run and show a row, until there are enough of each that is wanted.
+    fn fill(&mut self, engine: &Engine, world: &World, had: &mut Had) -> Vec<(Statement, Case)> {
+        let mut all = Vec::new();
+        let mut seen = BTreeSet::new();
+        let wanted: Vec<String> = had.wanted.keys().cloned().collect();
+        for tag in &wanted {
+            // Some never come to enough: the test says of which there are too few.
+            for _ in 0..2000 {
+                if !had.lacks(tag) {
+                    break;
+                }
+                let statement = self.with(tag, world);
+                let case = statement.case();
+                let short = case.plain.sql.len() < 700;
+                if short && seen.insert(case.plain.sql.clone()) && engine.shows(&case) {
+                    had.show(&case);
+                    all.push((statement, case));
+                }
+            }
+        }
+        all
+    }
+
+    /// What a world with a long table is asked for first: the fixed statements, and a few of each
+    /// shape that the recordings lack.
+    pub fn long(&mut self, world: &World, had: &Had) -> Vec<(Statement, Case)> {
+        let mut all: Vec<Statement> = Self::fixed(had);
+        for (tag, ..) in SHAPES {
+            if had.wanted.contains_key(*tag) && had.lacks(tag) {
+                all.extend((0..3).map(|_| self.with(tag, world)));
+            }
+        }
+        let with = |statement: Statement| (statement.clone(), statement.case());
+        all.into_iter().map(with).collect()
+    }
+
+    fn fixed(had: &Had) -> Vec<Statement> {
+        let lacking = FIXED.iter().filter(|(tag, _)| had.lacks(tag));
+        let raw = |(tag, text): &(&str, &str)| {
+            let rule = rule((*tag).to_owned(), 0, text, 0, (0, 0));
+            Statement::Raw(Expr::Form(rule, Vec::new()))
+        };
+        lacking.map(raw).collect()
+    }
+
+    /// What the first world is asked for first: a statement for each form, function, operator,
+    /// cast and wrong statement there is, and enough of each that runs; of those that the
+    /// recordings lack.
+    pub fn tour(&mut self, engine: &Engine, world: &World, had: &Had) -> Vec<(Statement, Case)> {
         let grammar = self.grammar;
         let table = &world.0[1];
         let scope: Scope = table
@@ -1123,6 +1357,8 @@ impl<'a> Generator<'a> {
             all.push(select(items, from, None));
         }
         all.extend(SHAPES.iter().map(|shape| self.shape(shape, world)));
+        all.extend(CLAUSES.iter().map(|(tag, _)| self.with(tag, world)));
+        all.extend(Self::fixed(had));
         let one = |n: &str| Expr::Literal(Some(n.to_owned()), INT4, Style::Plain);
         let values = |n: &str| {
             let row = vec![
@@ -1155,10 +1391,15 @@ impl<'a> Generator<'a> {
             let bad = Expr::Literal(Some((*text).to_owned()), *ty, Style::Plain);
             all.push(select(vec![(bad, None)], From::Nothing, None));
         }
-        all.into_iter()
-            .map(|statement| (statement.clone(), statement.case()))
-            .filter(|(_, case)| !case.tags.iter().all(|tag| known.contains(tag)))
-            .collect()
+        let with = |statement: Statement| (statement.clone(), statement.case());
+        let mut all: Vec<_> = all.into_iter().map(with).collect();
+        all.retain(|(_, case)| case.tags.iter().any(|tag| had.lacks(tag)));
+        let mut had = had.clone();
+        for (_, case) in all.iter().filter(|(_, case)| engine.shows(case)) {
+            had.show(case);
+        }
+        all.extend(self.fill(engine, world, &mut had));
+        all
     }
 
     /// A function with every pair of its arguments' values, or about 400 of them: one statement for all
@@ -1219,13 +1460,14 @@ impl<'a> Generator<'a> {
         all
     }
 
-    /// The next statement for a comparison: of those that the engine refuses by name, few.
+    /// The next statement for a comparison: few of those that the engine refuses by a line of
+    /// `intended.rs`, and each that it refuses without one.
     pub fn next(&mut self, engine: &Engine, world: &World) -> (Statement, Case) {
         loop {
             let statement = self.statement(world);
             let case = statement.case();
             let long = case.plain.sql.len() > 700;
-            let waits = !long && engine.waits(&case.plain);
+            let waits = !long && engine.waits(&case);
             if !long && (!waits || self.rng.percent(8)) {
                 return (statement, case);
             }

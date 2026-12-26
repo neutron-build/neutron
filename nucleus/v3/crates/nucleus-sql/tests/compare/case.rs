@@ -528,7 +528,14 @@ impl Statement {
         Case {
             plain: asked(false),
             fenced: asked(true),
-            ordered: matches!(self, Statement::Query(query) if query.ordered()),
+            ordered: match self {
+                Statement::Query(query) => query.ordered(),
+                // The shapes of `grammar.rs`: an ORDER BY there settles the order of all rows.
+                Statement::Raw(Expr::Form(rule, _)) => {
+                    rule.pieces.iter().any(|piece| piece.contains(" ORDER BY "))
+                }
+                _ => false,
+            },
             after: table.cloned(),
             tags,
         }
