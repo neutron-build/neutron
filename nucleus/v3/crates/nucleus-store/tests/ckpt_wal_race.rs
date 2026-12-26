@@ -28,6 +28,7 @@ use nucleus_store::ckpt::{CkptPoint, WalCut};
 use nucleus_store::poison::{Context, Poison};
 use nucleus_store::sync::{Condvar, Mutex};
 use nucleus_store::wal::append::{Appended, Resume};
+use nucleus_store::wal::segment::WalDir;
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, PREV_NONE, Record, TxnId};
 use wal_common::{S, Seen, collect, commit, ddl_payload, start};
@@ -79,7 +80,7 @@ fn writer<H: Harness>(env: &LogEnv, w_buf: u64) -> Result<W<H>, String> {
         prev_crc: PREV_NONE.1,
         durable_end: 0,
     };
-    let w = Writer::new(Arc::new(env.clone()), S, 1, at, 0, w_buf).map_err(said)?;
+    let w = Writer::new(Arc::new(env.clone()), WalDir::PLAIN, S, 1, at, 0, w_buf).map_err(said)?;
     Ok(Arc::new(w))
 }
 
@@ -530,7 +531,8 @@ fn turn_after_a_failure<H: Harness>(making: bool) -> Result<(), String> {
         prev_crc: PREV_NONE.1,
         durable_end: 0,
     };
-    let w = Writer::<_, H>::new(Arc::new(env.clone()), S, 1, at, 0, 4096).map_err(said)?;
+    let w = Writer::<_, H>::new(Arc::new(env.clone()), WalDir::PLAIN, S, 1, at, 0, 4096)
+        .map_err(said)?;
     let w = Arc::new(w.in_store(Arc::clone(&mark)));
     let ts = Ts::default();
     // Four records fill segment 0 exactly, so a fifth begins segment 1.

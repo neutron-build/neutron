@@ -145,7 +145,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
 use crate::wal::append::{Appended, Resume};
 use crate::wal::record::SEGMENT_END_LEN;
 use crate::wal::segment::{
-    check_seg_size, ensure_segment, recycle_lowest, segment_first, segment_path,
+    WalDir, check_seg_size, ensure_segment, recycle_lowest, segment_first, segment_path,
 };
 use crate::wal::{Body, Chain, Record, TxnId, Unsealed, encode, max_record_len, place};
 use nucleus_env::{Env, EnvError, File, OpenMode};
@@ -367,6 +367,8 @@ where
 {
     /// The environment every call goes through (§2).
     env: D,
+    /// The store's WAL directory.
+    dir: WalDir,
     /// `wal_seg_size`.
     seg_size: u64,
     /// The boot id every record carries (§12.2).
@@ -411,6 +413,7 @@ where
     /// record could never be admitted.
     pub fn new(
         env: D,
+        dir: WalDir,
         seg_size: u64,
         boot: u32,
         at: Resume,
@@ -444,6 +447,7 @@ where
         })?;
         Ok(Self {
             env,
+            dir,
             seg_size,
             boot,
             w_buf,
@@ -1043,7 +1047,9 @@ where
             let mut h = self.handles.lock()?;
             h.check()?;
             let pos = self.position()?;
-            let one = recycle_lowest(&*self.env, self.seg_size, bound, pos, || self.marked());
+            let one = recycle_lowest(&*self.env, self.dir, self.seg_size, bound, pos, || {
+                self.marked()
+            });
             if let Err(StoreError::Env(e)) = &one {
                 h.failed = Some(e.clone());
             }
@@ -1105,7 +1111,7 @@ where
         // failure elsewhere in the store.
         self.marked()?;
         if !h.ensured.contains(&seg) {
-            let made = ensure_segment(&*self.env, self.seg_size, seg);
+            let made = ensure_segment(&*self.env, self.dir, self.seg_size, seg);
             if let Err(StoreError::Env(e)) = &made {
                 h.failed = Some(e.clone());
             }
@@ -1126,7 +1132,10 @@ where
         if let Some(f) = h.files.get(&seg) {
             return Ok(Arc::clone(f));
         }
-        let file = Arc::new(self.env.open(&segment_path(seg), OpenMode::ReadWrite)?);
+        let file = Arc::new(
+            self.env
+                .open(&segment_path(self.dir, seg), OpenMode::ReadWrite)?,
+        );
         h.files.insert(seg, Arc::clone(&file));
         Ok(file)
     }

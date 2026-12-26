@@ -42,6 +42,8 @@ struct Disk {
     unreadable: Mutex<BTreeSet<u64>>,
     /// How many calls it had.
     calls: Mutex<u64>,
+    /// How many of them asked for its length, and the one of these that fails.
+    lens: Mutex<(u64, Option<u64>)>,
 }
 
 impl std::fmt::Debug for Disk {
@@ -59,6 +61,7 @@ impl Disk {
             file,
             unreadable: Mutex::default(),
             calls: Mutex::default(),
+            lens: Mutex::default(),
         })
     }
 
@@ -96,6 +99,16 @@ impl File for Disk {
     }
     fn len(&self) -> Result<u64, EnvError> {
         *lock(&self.calls) += 1;
+        let mut lens = lock(&self.lens);
+        lens.0 += 1;
+        if lens.1 == Some(lens.0) {
+            return Err(EnvError::Io {
+                op: "len",
+                path: PAGE_FILE.into(),
+                kind: std::io::ErrorKind::Other,
+                detail: "no length".into(),
+            });
+        }
         self.file.len()
     }
     fn lock_exclusive(&self) -> Result<(), EnvError> {
@@ -947,4 +960,61 @@ fn refusals() {
     is_invalid(ckpt.checkpoint().unwrap_err());
     let few = PoolConfig { frames: 8, ..CFG };
     refused(few, &newest, Some(&previous));
+}
+
+/// Ordinary growth: the image before the opened one ends lower, and what neither
+/// of them names past its end is free (card A-7d-A-F1; mutant
+/// FREE-NOT-MASKED).
+#[test]
+fn a_shorter_image_before() {
+    let files = grown(0);
+    let (first, before) = judge::select(&files).unwrap();
+    let disk = Disk::new(&files);
+    let pool = Arc::new(open(&disk, &first, before.as_ref()).unwrap().pool);
+    let tree = BTree::at(&pool, first.dir_root);
+    let value = encode_value(Tag::Live, &[1; 500]).unwrap();
+    let mut i = 5000u64;
+    while pool.slot_stats().unwrap().slot_count <= first.slot_count {
+        let key = entry_key(&i.to_be_bytes(), 900);
+        tree.insert(&key, &value, 0).unwrap();
+        i += 1;
+    }
+    let ckpt = Checkpointer::new(Arc::clone(&pool), Rest(first.clone()), &first, BOOT);
+    let k = ckpt.checkpoint().unwrap();
+    let files = disk.now();
+    let newest = judge::both_copies(&files, k).unwrap();
+    assert!(newest.slot_count > first.slot_count);
+    let image = |m: &Meta| judge::image(&files, m, FANOUT).unwrap();
+    let opened = open(&Disk::new(&files), &newest, Some(&first)).unwrap();
+    took(&opened.pool, &newest, &image(&newest), Some(&image(&first))).unwrap();
+}
+
+/// The free set of the image before is damaged, and one of the length reads fails:
+/// the open fails with 58030, or, where that read belongs to the free set alone,
+/// it opens and says that it could not read it. No open protects nothing for want
+/// of a length (card A-7d-A-F1; mutant LEN-ERROR-DROPPED).
+#[test]
+fn a_length_read_that_fails() {
+    let files = last(4);
+    let (newest, before) = judge::select(&files).unwrap();
+    let before = before.unwrap();
+    let files = damaged(&files, before.free_root.slot);
+    let disk = Disk::new(&files);
+    open(&disk, &newest, Some(&before)).unwrap();
+    let lens = lock(&disk.lens).0;
+    let opens: Vec<bool> = (1..=lens)
+        .map(|n| {
+            let disk = Disk::new(&files);
+            lock(&disk.lens).1 = Some(n);
+            match open(&disk, &newest, Some(&before)) {
+                Err(e) => assert!(matches!(e.error, StoreError::Env(_)), "{n}: {:?}", e.error),
+                Ok(o) => {
+                    assert!(matches!(o.previous, Previous::Unread(StoreError::Env(_))));
+                    return true;
+                }
+            }
+            false
+        })
+        .collect();
+    assert_eq!(opens, [false, true, false]);
 }

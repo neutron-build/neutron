@@ -48,7 +48,8 @@ type Run = (LogEnv, Arc<Mutex<Made>>, Result<(), StoreError>);
 fn run(fail: Option<usize>, first: usize, ckpts: u64) -> Run {
     let env = LogEnv::new(fail);
     let made = Arc::new(Mutex::new(Made::default()));
-    lock(&made).at_flip.insert(0, 0);
+    // Images 0 and 1 are the creation's.
+    lock(&made).at_flip.extend([(0, 0), (1, 0)]);
     let out = life(&env, &made, first, ckpts);
     (env, made, out)
 }
@@ -122,8 +123,8 @@ fn life(env: &LogEnv, made: &Arc<Mutex<Made>>, first: usize, ckpts: u64) -> Resu
         if let Some(e) = lock(&failed).take() {
             return Err(e);
         }
-        assert_eq!(got?, k);
-        env.note(Note::Returned(k));
+        assert_eq!(got?, k + 1);
+        env.note(Note::Returned(k + 1));
     }
     Ok(())
 }
@@ -131,7 +132,7 @@ fn life(env: &LogEnv, made: &Arc<Mutex<Made>>, first: usize, ckpts: u64) -> Resu
 /// What the log says about a cut: the metas an open may give.
 #[derive(Clone, Default)]
 struct Known {
-    metas: Vec<Meta>,
+    metas: BTreeMap<u64, Meta>,
     /// The newest meta an open must find, if the store exists.
     sure: Option<u64>,
     /// Whether a byte of the meta after it was written.
@@ -146,10 +147,12 @@ impl Known {
                 self.begun = true;
             }
             Op::Note(Note::Created(m)) => {
-                self.metas.push(m.clone());
-                (self.sure, self.begun) = (Some(0), false);
+                self.metas.insert(m.ckpt_id, m.clone());
+                (self.sure, self.begun) = (Some(m.ckpt_id), false);
             }
-            Op::Note(Note::Point(CkptPoint::ImageSynced, m)) => self.metas.push(m.clone()),
+            Op::Note(Note::Point(CkptPoint::ImageSynced, m)) => {
+                self.metas.insert(m.ckpt_id, m.clone());
+            }
             Op::Note(Note::Point(CkptPoint::MetaSynced, m)) => {
                 (self.sure, self.begun) = (Some(m.ckpt_id), false);
             }
@@ -163,13 +166,15 @@ impl Known {
         let Some(sure) = self.sure else {
             return Ok(());
         };
-        let (m, _) = judge::select(files).map_err(|e| format!("no open: {e}"))?;
+        let (m, previous) = judge::select(files).map_err(|e| format!("no open: {e}"))?;
         if m.ckpt_id != sure && !(self.begun && m.ckpt_id == sure + 1) {
             return Err(format!("meta {} opens, {sure} was sure", m.ckpt_id));
         }
         whole(files, &m, made)?;
+        // The creation's meta 0 is in no note.
         let before = m.ckpt_id.checked_sub(1);
-        if let Some(m) = before.and_then(|k| self.metas.get(k as usize)) {
+        let known = before.and_then(|k| self.metas.get(&k));
+        if let Some(m) = known.or(previous.as_ref()) {
             whole(files, m, made).map_err(|e| format!("the image before: {e}"))?;
         }
         Ok(())
@@ -198,8 +203,8 @@ fn whole(files: &Files, m: &Meta, made: &Made) -> Result<usize, String> {
     Ok(got.tree_pages)
 }
 
-/// Every cut between two calls of three checkpoints. From the first meta's sync
-/// to the second's, with the leaf's split between the two images, each cut is
+/// Every cut between two calls of three checkpoints. From the sync of the first
+/// one's meta to the second's, with the leaf's split between the two images, each cut is
 /// taken with every loss of `Crash::choices`; at the others all or none of the
 /// unsynced calls are lost, which keeps the test short.
 #[test]
@@ -217,7 +222,7 @@ fn every_cut() {
         }
         if let Op::Note(Note::Returned(_)) = op {
             let files = crash.files(Keep::None);
-            let m = known.metas.last().unwrap();
+            let m = known.metas.values().last().unwrap();
             pages.push(whole(&files, m, made).unwrap());
         }
     }
@@ -226,7 +231,7 @@ fn every_cut() {
     assert!(pages.last() >= Some(&3), "{pages:?}");
     let out = in_parallel(cuts.len(), |i| {
         let (crash, known) = &cuts[i];
-        let choices = if known.sure == Some(1) {
+        let choices = if known.sure == Some(2) {
             crash.choices(true)
         } else {
             vec![Keep::None, Keep::All]

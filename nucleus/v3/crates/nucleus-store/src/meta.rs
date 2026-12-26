@@ -21,7 +21,7 @@
 //!   writer checks with [`decode_page0`] and [`decode_meta`], which ask for
 //!   both, so that no build writes a record that it refuses to open. Mutants
 //!   SEG-SIZE-FLOOR-SKIP, NULL-MAP-ROOT-OPENS, NULL-FREE-ROOT-OPENS,
-//!   NULL-DIR-ROOT-OPENS, META-RANGE-SKIP.
+//!   NULL-DIR-ROOT-OPENS, META-RANGE-SKIP, GCW-DOMAIN-SKIP, LAST-ID-UNBOUNDED.
 //! - **No bytes make a decoder panic** (§2.2): each returns
 //!   `StoreError::Corrupt` (XX001) for every sequence it refuses. Every field
 //!   is decoded at its own width, so a record that decodes encodes back to
@@ -382,8 +382,12 @@ pub fn check_identity(id: &Identity) -> Result<(), BadField> {
     )
 }
 
+/// The last image a checkpoint can write (§2.2, §13 step 0): the epoch after it
+/// is the last that a page header holds.
+pub const LAST_CKPT_ID: u64 = 0xFFFF_FFFE;
+
 /// The domains of a meta copy's own fields, those that page 0 has not (§2.2
-/// "Intact and well-formed"; §14 step 1 for the two ranges). `copy` is the
+/// "Intact and well-formed"; §10.5 and §14 step 1 for the ranges). `copy` is the
 /// copy's `copy` byte.
 ///
 /// # Errors
@@ -396,12 +400,15 @@ pub fn check_meta(meta: &Meta, copy: u8) -> Result<(), BadField> {
     BadField::unless(!meta.map_root.is_null(), "map_root", meta.map_root.slot)?;
     BadField::unless(!meta.free_root.is_null(), "free_root", meta.free_root.slot)?;
     BadField::unless(meta.dir_root != 0, "dir_root", meta.dir_root)?;
+    BadField::unless(meta.ckpt_id <= LAST_CKPT_ID, "ckpt_id", meta.ckpt_id)?;
     // "epoch u32 k (low 32 bits)".
     BadField::unless(
         u64::from(meta.epoch) == meta.ckpt_id & u64::from(u32::MAX),
         "epoch",
         meta.epoch,
     )?;
+    // §10.5: the floor of an image's reads lies at or below its `T`.
+    BadField::unless(meta.gc_w <= meta.t, "gc_w", meta.gc_w)?;
     BadField::unless(meta.t <= meta.ts_ckpt_hi, "T", meta.t)?;
     BadField::unless(
         meta.wal_start_lsn <= meta.wal_ckpt_end,

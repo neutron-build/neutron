@@ -13,6 +13,7 @@ use nucleus_store::meta::{
 };
 use nucleus_store::open::{Block, HeaderBlocks, OpenDecision, locate_page_size, select_meta};
 use nucleus_store::page;
+use nucleus_store::wal::segment::WalDir;
 use nucleus_store::wal::walk::{WalkStart, walk};
 
 use super::disk::Files;
@@ -238,14 +239,17 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image
 /// 3: the start segment is there, and the walk reaches `wal_ckpt_end`.
 pub fn commits(files: &Files, m: &Meta) -> Result<Vec<u64>, String> {
     let env = MemEnv::new(1);
-    env.create_dir("wal").map_err(said)?;
-    for (name, bytes) in files.iter().filter(|(n, _)| n.starts_with("wal/")) {
+    // The directory that the file's own identity names, and no other.
+    let dir = WalDir::of(&m.identity);
+    env.create_dir(&dir.path()).map_err(said)?;
+    let of = format!("{}/", dir.path());
+    for (name, bytes) in files.iter().filter(|(n, _)| n.starts_with(&of)) {
         let f = env.open(name, OpenMode::CreateNew).map_err(said)?;
         f.write_at(0, bytes).map_err(said)?;
     }
     let mut seen = Vec::new();
     let size = u64::from(m.identity.wal_seg_size);
-    let w = walk(&env, size, &WalkStart::from_meta(m), &mut |a| {
+    let w = walk(&env, dir, size, &WalkStart::from_meta(m), &mut |a| {
         if a.frame.commit_ts != 0 {
             seen.push(a.frame.commit_ts);
         }

@@ -34,6 +34,7 @@ use crate::store::StoreError;
 use crate::sync::{Primitives, StdPrimitives};
 use crate::wal::Record;
 use crate::wal::append::{Appended, Resume};
+use crate::wal::segment::WalDir;
 use crate::wal::writer::{CommitMode, Writer};
 
 /// The commit path's apply frontier, C-T0's `M`: every commit at or below it is
@@ -44,6 +45,8 @@ pub type Frontier = Arc<dyn Fn() -> Result<u64, StoreError> + Send + Sync>;
 /// How a store's WAL is opened: [`Writer::new`]'s arguments.
 #[derive(Debug, Clone, Copy)]
 pub struct WalOptions {
+    /// The store's WAL directory.
+    pub dir: WalDir,
     /// `wal_seg_size`.
     pub seg_size: u64,
     /// The boot id of this session's records.
@@ -93,6 +96,7 @@ where
     ) -> Result<Self, StoreError> {
         let writer = Writer::new(
             env,
+            opts.dir,
             opts.seg_size,
             opts.boot,
             opts.at,

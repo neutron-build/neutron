@@ -171,7 +171,7 @@ fn sqlstate_table() {
         };
         assert!(listed);
     }
-    let classes: [(Sqlstate, &'static str, bool, bool); 8] = [
+    let classes: [(Sqlstate, &'static str, bool, bool); 9] = [
         (S::InternalError, "XX000", true, true),
         (S::DataCorrupted, "XX001", false, true),
         (S::IoError, "58030", false, true),
@@ -179,6 +179,7 @@ fn sqlstate_table() {
         (S::OutOfMemory, "53200", false, true),
         (S::ProgramLimitExceeded, "54000", false, false),
         (S::ObjectNotInPrerequisiteState, "55000", false, false),
+        (S::ObjectInUse, "55006", false, false),
         (S::InvalidParameterValue, "22023", false, false),
     ];
     for (class, code, anywhere, in_operation) in classes {

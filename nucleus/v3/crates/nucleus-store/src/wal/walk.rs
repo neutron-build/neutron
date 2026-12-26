@@ -58,7 +58,7 @@ use crate::codec::Reader;
 use crate::meta::{Meta, boot_id_older};
 use crate::store::StoreError;
 use crate::wal::record::{Body, CRC_AT, LEN_AT, RECORD_HEADER_LEN, RECORD_MAGIC};
-use crate::wal::segment::{check_seg_size, segment_first, segment_path};
+use crate::wal::segment::{WalDir, check_seg_size, segment_first, segment_path};
 use crate::wal::{Frame, FrameError, Record, decode_body, read_frame};
 use nucleus_env::{Env, EnvError, File, OpenMode};
 
@@ -320,6 +320,7 @@ fn file_len(at: u64, got: usize) -> u64 {
 /// It writes nothing and takes no lock: see the module doc.
 pub fn walk<E: Env>(
     env: &E,
+    dir: WalDir,
     seg_size: u64,
     start: &WalkStart,
     visit: &mut dyn FnMut(&Accepted<'_>) -> Result<(), StoreError>,
@@ -363,7 +364,7 @@ pub fn walk<E: Env>(
     let mut seg_end = s
         .checked_add(seg_size)
         .ok_or_else(|| past_u64("the end of the start segment", s))?;
-    let mut file: E::File = match env.open(&segment_path(s), OpenMode::Read) {
+    let mut file: E::File = match env.open(&segment_path(dir, s), OpenMode::Read) {
         Ok(file) => file,
         Err(EnvError::NotFound { .. }) => {
             return Ok(finished(
@@ -536,7 +537,7 @@ pub fn walk<E: Env>(
             drop(file);
             s = seg_end;
             p = seg_end;
-            file = match env.open(&segment_path(s), OpenMode::Read) {
+            file = match env.open(&segment_path(dir, s), OpenMode::Read) {
                 Ok(file) => file,
                 Err(EnvError::NotFound { .. }) => {
                     return Ok(stop(

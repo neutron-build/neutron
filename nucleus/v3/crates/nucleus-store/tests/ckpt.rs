@@ -88,7 +88,8 @@ fn matrix() {
     );
     // No step is without a cut, and the run did what the steps are for.
     assert_eq!(table.len(), 12, "a step without a cut");
-    let renames = ops.iter().filter(|o| matches!(o, Op::Rename(..))).count();
+    let segment = |o: &&Op| matches!(o, Op::Rename(_, to) if to.starts_with("wal-"));
+    let renames = ops.iter().filter(segment).count();
     assert!(renames >= CKPTS as usize, "{renames} recycled");
     let homes: BTreeSet<u64> = ops
         .iter()
@@ -171,12 +172,12 @@ fn sim_crash_at_every_yield() {
         }
         let files = Mutex::new(Files::new());
         let read = sim.run_life(1, None, |env, _| {
-            for dir in ["", "wal"] {
-                for name in env.list_dir(dir).unwrap_or_default() {
+            for dir in env.list_dir("")?.into_iter().chain([String::new()]) {
+                for name in env.list_dir(&dir).unwrap_or_default() {
                     let path = if dir.is_empty() {
                         name
                     } else {
-                        format!("wal/{name}")
+                        format!("{dir}/{name}")
                     };
                     if let Ok(f) = env.open(&path, OpenMode::Read) {
                         let mut bytes = vec![0; f.len()? as usize];

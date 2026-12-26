@@ -1,6 +1,6 @@
 //! The checkpoint (card A-7c; S-STORE §13): steps 0 to 6 in their binding
-//! order, both copies of the meta (§2.2), and the creation of a file, whose
-//! image 0 and meta 0 come from the same steps (§2.3).
+//! order, both copies of the meta (§2.2), and the creation of a store (§2.3),
+//! whose images 0 and 1 come from the same steps.
 //!
 //! # Invariants this module owns
 //!
@@ -35,16 +35,28 @@
 //!   checkpoint's life. A caller that finds it held waits, holding nothing; the
 //!   holder's own waits have the mark in their predicates, so it ends.
 //!
+//! - **I-CREATE-WHOLE, the creation's side** (§2.3; card A-7d-B). [`create`]
+//!   works on files that carry its own `creation_uuid` and that it made new; the
+//!   page file gets its name once image 0 and meta 0 are synced; the creation
+//!   lock is held from the look at that name to the sync that makes it durable;
+//!   and the store it returns has meta 1. It removes nothing (mutants
+//!   CREATE-IN-PLACE, CREATE-NAME-EARLY, CREATE-TAKES-OVER, CREATE-DIR-UNSYNCED,
+//!   CREATE-NO-LOCK, CREATE-NO-BOOT).
+//! - **I-ONE-OWNER, the creation's side** (§14.1; card A-7d-B). The page file's
+//!   exclusive lock is taken on the handle that the pool keeps, before a byte is
+//!   written.
+//!
 //! # What it does not own
 //!
 //! What the WAL and the commit path do at a checkpoint: [`CommitSide`], whose
 //! implementation over the group-commit writer is
 //! [`StoreWal`](crate::wal::store::StoreWal); when a
 //! checkpoint runs, since nothing here starts one by itself; the open, which
-//! makes a [`Checkpointer`] from the meta it opened and calls
-//! [`Checkpointer::boot_checkpoint`] (A-7d).
+//! makes a [`Checkpointer`] from the meta it opened and whose first checkpoint
+//! is the boot's (§14 step 8; A-7d-E), and which makes a file's name again
+//! (§14 step 1; A-7d-B2).
 
-use nucleus_env::{Env, File, OpenMode};
+use nucleus_env::{Env, EnvError, File, OpenMode};
 
 use crate::btree::Directory;
 use crate::buf::{
@@ -63,10 +75,18 @@ use crate::sync::{Mutex, Primitives, StdPrimitives};
 use crate::wal::PREV_NONE;
 #[cfg(feature = "test-hooks")]
 use crate::wal::segment::MIN_WAL_SEG_SIZE;
-use crate::wal::segment::create_wal;
+use crate::wal::segment::{WalDir, create_wal, hex_id};
 
-/// The page file's name in the store's `Env` (§2: one page file and `wal/`).
+/// The page file's name in the store's `Env` (§2: a directory holds one store).
 pub const PAGE_FILE: &str = "pages";
+
+/// The creation lock's file (§2.3). It holds nothing, and nobody removes it.
+pub const CREATION_LOCK: &str = "creation.lock";
+
+/// The page file's name until it is whole and durable (§2.3).
+pub fn unfinished_name(identity: &Identity) -> String {
+    format!("{PAGE_FILE}.{}.new", hex_id(&identity.creation_uuid))
+}
 
 /// The least `wal_seg_size` a file is created with (§2.3): 8 MiB, so that
 /// every row-layer op fits one record.
@@ -164,15 +184,6 @@ struct Newest {
     wal_start: u64,
 }
 
-/// Who asks for a checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// The running store.
-    Running,
-    /// The open, before it admits a transaction (§14 step 8).
-    Boot,
-}
-
 /// What does not change from one checkpoint of a boot to the next.
 #[derive(Debug, Clone, Copy)]
 struct Fixed {
@@ -193,7 +204,7 @@ pub struct Checkpointer<H: File, L: CommitSide, P: Primitives = StdPrimitives> {
 
 impl<H: File, L: CommitSide, P: Primitives> Checkpointer<H, L, P> {
     /// The checkpointer of a store whose durable meta is `newest` and whose
-    /// pool is at the epoch after it: a file just created ([`create`]) or an
+    /// pool is at the epoch after it: a store just created ([`create`]) or an
     /// open. `boot_id` goes into every meta it writes.
     pub fn new(pool: Arc<Pool<H, P>>, side: L, newest: &Meta, boot_id: u32) -> Self {
         Checkpointer {
@@ -228,25 +239,12 @@ impl<H: File, L: CommitSide, P: Primitives> Checkpointer<H, L, P> {
     /// [`StoreError::Stopped`] if an earlier one had, that of a checkpoint this
     /// one waited for included, since the gate looks at the mark.
     pub fn checkpoint(&self) -> Result<u64, StoreError> {
-        self.run(Kind::Running)
-    }
-
-    /// The boot checkpoint (§14 step 8): [`Checkpointer::checkpoint`], but a
-    /// `gc_w` above `T` is damage, XX001 (§10.5).
-    ///
-    /// # Errors
-    /// As [`Checkpointer::checkpoint`].
-    pub fn boot_checkpoint(&self) -> Result<u64, StoreError> {
-        self.run(Kind::Boot)
-    }
-
-    fn run(&self, kind: Kind) -> Result<u64, StoreError> {
-        let out = self.under_lock(kind);
+        let out = self.under_lock();
         // Every guard is dropped, so a failure's broadcast is made here.
         self.pool.after_nothing(&Hold::nothing(), out)
     }
 
-    fn under_lock(&self, kind: Kind) -> Result<u64, StoreError> {
+    fn under_lock(&self) -> Result<u64, StoreError> {
         self.pool.poison().check()?;
         let held = self
             .newest
@@ -264,14 +262,7 @@ impl<H: File, L: CommitSide, P: Primitives> Checkpointer<H, L, P> {
                 }
             }
         };
-        let meta = steps(
-            &self.pool,
-            &self.side,
-            &self.fixed,
-            Some(*newest),
-            kind,
-            &hook,
-        )?;
+        let meta = steps(&self.pool, &self.side, &self.fixed, Some(*newest), &hook)?;
         *newest = Newest {
             ckpt_id: meta.ckpt_id,
             wal_start: meta.wal_start_lsn,
@@ -365,7 +356,6 @@ fn steps<H: File, P: Primitives>(
     side: &impl CommitSide,
     fixed: &Fixed,
     newest: Option<Newest>,
-    kind: Kind,
     hook: &dyn Fn(Point, &mut Meta),
 ) -> Result<Meta, StoreError> {
     let file = pool.file();
@@ -436,7 +426,7 @@ fn steps<H: File, P: Primitives>(
     hook(Point::ImageSynced, &mut meta);
 
     // Step 4: both copies are checked before the first is written.
-    let copies = step(pool, meta_blocks(&meta, durable_end, kind))?;
+    let copies = step(pool, meta_blocks(&meta, durable_end))?;
     let primary = meta::meta_slot(k).checked_mul(u64::from(pool.page_size()));
     let replica = REPLICA_OFFSETS.get(meta::meta_parity(k)).copied();
     let places = [primary, replica];
@@ -472,20 +462,11 @@ fn sync_all<H: File, P: Primitives>(pool: &Pool<H, P>) -> Result<(), StoreError>
 /// The two copies of `meta`, the primary first, checked as step 4 orders: the
 /// ranges, and that each block decodes to the meta it was made from (§2.2's
 /// domains).
-fn meta_blocks(
-    meta: &Meta,
-    durable_end: u64,
-    kind: Kind,
-) -> Result<[[u8; REPLICA_BLOCK_LEN]; 2], StoreError> {
-    if meta.gc_w > meta.t {
-        let what = format!("gc_w: gc_w_used {} is above T {}", meta.gc_w, meta.t);
-        // §10.5: at boot it is still what the open read from the device.
-        return Err(match kind {
-            Kind::Running => broken(what),
-            Kind::Boot => StoreError::Corrupt(what),
-        });
-    }
-    let ranges = meta.t <= meta.ts_ckpt_hi
+fn meta_blocks(meta: &Meta, durable_end: u64) -> Result<[[u8; REPLICA_BLOCK_LEN]; 2], StoreError> {
+    // §10.5: a `gc_w` above `T` is an engine bug at a boot checkpoint too, since
+    // the open refused every such meta.
+    let ranges = meta.gc_w <= meta.t
+        && meta.t <= meta.ts_ckpt_hi
         && meta.wal_start_lsn <= meta.wal_ckpt_end
         && meta.wal_ckpt_end <= durable_end;
     if !ranges {
@@ -517,8 +498,6 @@ pub struct CreateOptions {
     pub page_size: u32,
     /// Bytes per WAL segment: at least [`MIN_CREATED_WAL_SEG_SIZE`].
     pub wal_seg_size: u32,
-    /// The file's identity, new for every file.
-    pub creation_uuid: [u8; 16],
     /// The pool's frames.
     pub frames: u32,
     /// The pool's callers.
@@ -537,24 +516,35 @@ struct Lowered {
     forged_page_size: Option<u32>,
 }
 
-/// A file just created: its pool, at epoch 1, and meta 0, which names image 0.
+/// A store just created: its pool, at epoch 2, over the page file's locked
+/// handle, and meta 1.
 pub struct Created<H: File, P: Primitives = StdPrimitives> {
     /// The pool.
     pub pool: Arc<Pool<H, P>>,
-    /// Meta 0.
+    /// Meta 1, of boot id [`CREATING_BOOT`]. Its identity names the WAL's
+    /// directory ([`WalDir::of`]).
     pub meta: Meta,
 }
 
-/// Create a store in `env` (§2.3): page 0; segment 0; image 0, an empty tree
-/// directory under a map of one MapInner, by the checkpoint's own steps; and
-/// meta 0. When it returns, all of it is durable, and epoch 1 has begun. After
-/// a failure there is no store: the caller removes what is there.
+/// The boot id of the session that creates a store (§2.3 step 6), from its boot
+/// checkpoint on: its records carry it, and its [`Checkpointer`] writes it.
+pub const CREATING_BOOT: u32 = 1;
+
+/// Create a store in `env` (§2.3), under the creation lock and on files that
+/// nobody else uses: page 0; segment 0; image 0, an empty tree directory under a
+/// map of one MapInner, by the checkpoint's own steps; and meta 0. Then the page
+/// file gets its name, and the boot checkpoint writes meta 1. When it returns,
+/// all of it is durable. The page file is locked for as long as the pool lives.
+///
+/// After a failure there may be a store or none: a page file under its name is
+/// whole. What else is left blocks no later creation, and nothing uses it.
 ///
 /// # Errors
 /// [`StoreError::Parameter`] (22023) for a page size or a segment size that a
 /// file cannot have, and [`StoreError::BelowMinimum`] for a pool below its
 /// minimum, each before anything is written; [`StoreError::Env`], among them
-/// `AlreadyExists` if the page file or `wal/` exists.
+/// `AlreadyExists` if there is a page file, and `Locked` (55006) if another
+/// creation, or a first open, runs.
 pub fn create<E: Env, P: Primitives>(
     env: &E,
     opts: &CreateOptions,
@@ -619,13 +609,22 @@ fn create_with<E: Env, P: Primitives>(
         STEP2_RESERVE_FRAMES,
         H_MIN,
     )?;
-    let identity = Identity {
+    // 0. The creation lock, the look at the name, and files of our own.
+    let creation = creation_lock(env)?;
+    if env.exists(PAGE_FILE)? {
+        return Err(StoreError::Env(EnvError::AlreadyExists {
+            path: PAGE_FILE.into(),
+        }));
+    }
+    let (file, identity) = own_page_file(env, |creation_uuid| Identity {
         format_version: FORMAT_VERSION,
         page_size: lowered.forged_page_size.unwrap_or(opts.page_size),
         checksum_alg: CHECKSUM_CRC32C,
         wal_seg_size: opts.wal_seg_size,
-        creation_uuid: opts.creation_uuid,
-    };
+        creation_uuid,
+    })?;
+    file.lock_exclusive()?;
+    let file = Arc::new(file);
     // 1. Page 0, the bytes checked before they are written.
     let page0 = meta::encode_page0(&identity);
     match meta::decode_page0(&page0) {
@@ -637,13 +636,11 @@ fn create_with<E: Env, P: Primitives>(
     let len = slots
         .checked_mul(u64::from(opts.page_size))
         .ok_or_else(|| broken("the new file's length is past u64".into()))?;
-    let file = Arc::new(env.open(PAGE_FILE, OpenMode::CreateNew)?);
     file.write_at(0, &page0)?;
     file.set_len(len)?;
     file.sync_all()?;
-    // 2. Segment 0. It syncs the root directory after making `wal/`, which
-    // makes the page file's name durable too.
-    create_wal(env, u64::from(opts.wal_seg_size))?;
+    // 2. The WAL directory, its entry synced, and segment 0.
+    create_wal(env, WalDir::of(&identity), u64::from(opts.wal_seg_size))?;
     // 3 and 4. Image 0 and meta 0, by the checkpoint's steps, in a pool at
     // epoch 0.
     let pool = Arc::new(Pool::<E::File, P>::for_creation(
@@ -658,9 +655,67 @@ fn create_with<E: Env, P: Primitives>(
         dir_root,
         boot_id: 0,
     };
-    let out = steps(&pool, &NoCommits, &fixed, None, Kind::Running, &|_, _| {});
-    let meta = pool.after_nothing(&Hold::nothing(), out)?;
+    let run = |fixed: &Fixed, newest: Option<Newest>| {
+        let out = steps(&pool, &NoCommits, fixed, newest, &|_, _| {});
+        pool.after_nothing(&Hold::nothing(), out)
+    };
+    let meta = run(&fixed, None)?;
+    // 5. The name, once everything under it is durable.
+    env.rename(&unfinished_name(&identity), PAGE_FILE)?;
+    env.sync_dir("")?;
+    drop(creation);
+    // 6. The boot checkpoint. Its meta 1 says that the name is durable.
+    let newest = Newest {
+        ckpt_id: meta.ckpt_id,
+        wal_start: meta.wal_start_lsn,
+    };
+    let boot_id = CREATING_BOOT;
+    let meta = run(&Fixed { boot_id, ..fixed }, Some(newest))?;
     Ok(Created { pool, meta })
+}
+
+/// The creation lock (§2.3), held until the answer is dropped: an exclusive lock
+/// on [`CREATION_LOCK`], which is made if it is missing.
+fn creation_lock<E: Env>(env: &E) -> Result<E::File, StoreError> {
+    let open = |mode| env.open(CREATION_LOCK, mode);
+    let file = match open(OpenMode::ReadWrite) {
+        Err(EnvError::NotFound { .. }) => match open(OpenMode::CreateNew) {
+            // Another one made it in between.
+            Err(EnvError::AlreadyExists { .. }) => open(OpenMode::ReadWrite),
+            made => made,
+        },
+        found => found,
+    }?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+/// How many names a creation tries. Only an `Env` whose random values repeat
+/// comes near it.
+const DRAWS: usize = 1000;
+
+/// The page file, made new under its unfinished name, and its identity: that of
+/// a `creation_uuid` whose two names nobody has (§2.3 step 0). What an earlier
+/// creation left is not touched.
+fn own_page_file<E: Env>(
+    env: &E,
+    identity: impl Fn([u8; 16]) -> Identity,
+) -> Result<(E::File, Identity), StoreError> {
+    for _ in 0..DRAWS {
+        let drawn = u128::from(env.rand()) << 64 | u128::from(env.rand());
+        let identity = identity(drawn.to_be_bytes());
+        if env.exists(&WalDir::of(&identity).path())? {
+            continue;
+        }
+        match env.open(&unfinished_name(&identity), OpenMode::CreateNew) {
+            Ok(file) => return Ok((file, identity)),
+            Err(EnvError::AlreadyExists { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(broken(format!(
+        "{DRAWS} creation_uuids drawn, and each has a file"
+    )))
 }
 
 /// The commit side of a file being created: no commit, an empty WAL.

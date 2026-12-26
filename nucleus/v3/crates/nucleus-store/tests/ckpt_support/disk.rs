@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nucleus_env::{Env, EnvError, File, MemEnv, MemFile, OpenMode};
-use nucleus_store::ckpt::CkptPoint;
+use nucleus_store::ckpt::{CREATION_LOCK, CkptPoint};
 use nucleus_store::meta::Meta;
 
 use super::lock;
@@ -25,7 +25,7 @@ use super::lock;
 /// What the workload says between two calls.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Note {
-    /// `create` returned: meta 0.
+    /// `create` returned: meta 1.
     Created(Meta),
     /// The checkpoint reached a point, with the meta as it stands.
     Point(CkptPoint, Meta),
@@ -37,7 +37,8 @@ pub enum Note {
     Acked(u64),
 }
 
-/// One logged call. Files are named by a number, their identity.
+/// One logged call. Files are named by a number, their identity: the creation
+/// lock's is 0, so a store's page file is 1.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     CreateDir(String),
@@ -51,6 +52,8 @@ pub enum Op {
     SyncAll(usize, usize),
     /// The sync that failed: what it covered is lost.
     Lost(Box<Op>),
+    /// The exclusive lock of a file was taken, or given back with its handle.
+    Lock(usize, bool),
     /// A call that changes nothing, by name: a read, a length, an open, a listing.
     Quiet(&'static str),
     /// The call that was made to fail, and whether it could change anything.
@@ -63,7 +66,7 @@ impl Op {
     pub fn acts(&self) -> bool {
         !matches!(
             self,
-            Op::Quiet(_) | Op::Note(_) | Op::Lost(_) | Op::Failed(_, false)
+            Op::Quiet(_) | Op::Note(_) | Op::Lost(_) | Op::Failed(_, false) | Op::Lock(..)
         )
     }
 }
@@ -202,6 +205,11 @@ impl LogEnv {
         When::Of(op, at)
     }
 
+    /// Forget the calls that [`LogEnv::fail_next`] would still fail.
+    pub fn fail_no_more(&self) {
+        lock(&self.log).fail_of.clear();
+    }
+
     /// The `n`-th call of `op` from now on, counted from 0.
     pub fn next(&self, op: &'static str, n: usize) -> When {
         When::Of(op, lock(&self.log).of.get(op).copied().unwrap_or(0) + n)
@@ -226,8 +234,12 @@ impl Env for LogEnv {
         let inner = self.inner.open(path, mode)?;
         let mut l = lock(&self.log);
         let id = if new {
-            l.files += 1;
-            let id = l.files;
+            let id = if path == CREATION_LOCK {
+                0
+            } else {
+                l.files += 1;
+                l.files
+            };
             l.names.insert(path.into(), id);
             l.ops.push(Op::Create(path.into(), id));
             id
@@ -331,7 +343,9 @@ impl File for LogFile {
     }
 
     fn lock_exclusive(&self) -> Result<(), EnvError> {
-        self.inner.lock_exclusive()
+        enter(&self.log, "lock_exclusive", false)?;
+        self.inner.lock_exclusive()?;
+        self.did(Op::Lock(self.id, true))
     }
 
     fn lock_shared(&self) -> Result<(), EnvError> {
@@ -340,6 +354,12 @@ impl File for LogFile {
 
     fn unlock(&self) -> Result<(), EnvError> {
         self.inner.unlock()
+    }
+}
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        lock(&self.log).ops.push(Op::Lock(self.id, false));
     }
 }
 
@@ -447,7 +467,7 @@ impl Crash {
                     }
                 }
             }
-            Op::Quiet(_) | Op::Failed(..) | Op::Note(_) => {}
+            Op::Quiet(_) | Op::Failed(..) | Op::Note(_) | Op::Lock(..) => {}
         }
     }
 

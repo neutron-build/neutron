@@ -474,16 +474,31 @@ fn meta_malformed_fields() {
             assert_eq!(intact_meta(&b).unwrap(), (m.clone(), copy as u8), "{what}");
         }
     }
-    // The epoch is the low 32 bits of ckpt_id: the high bits are not
-    // compared.
-    let wide = Meta {
-        ckpt_id: (7 << 32) + 10,
+    // Mutant LAST-ID-UNBOUNDED. `2^32 − 2` is the last image (§2.2, §13 step 0),
+    // and an id above it is malformed whatever its low 32 bits, the epoch, say.
+    let at = |ckpt_id: u64| Meta {
+        ckpt_id,
+        epoch: ckpt_id as u32,
         ..v(10)
     };
+    let last = at((1 << 32) - 2);
     assert_eq!(
-        decode_meta(&encode_meta(&wide, MetaCopy::Primary)).unwrap(),
-        (wide, MetaCopy::Primary)
+        decode_meta(&encode_meta(&last, MetaCopy::Primary)).unwrap(),
+        (last, MetaCopy::Primary)
     );
+    for value in [(1 << 32) - 1, 1 << 32, (7 << 32) + 10, u64::MAX] {
+        let wide = at(value);
+        let bytes = encode_meta(&wide, MetaCopy::Primary);
+        assert!(is_corrupt(&decode_meta(&bytes)), "ckpt_id {value} decodes");
+        let field = "ckpt_id";
+        assert_eq!(check_meta(&wide, 0), Err(BadField { field, value }));
+    }
+    // Mutant GCW-DOMAIN-SKIP: `gc_w ≤ T` (§10.5).
+    let floor = |gc_w: u64| Meta { gc_w, ..v(10) };
+    let t = v(10).t;
+    assert_eq!(check_meta(&floor(t), 0), Ok(()));
+    let (field, value) = ("gc_w", t + 1);
+    assert_eq!(check_meta(&floor(t + 1), 0), Err(BadField { field, value }));
 }
 
 /// Card A-2-0-F1: both sides of every domain edge of §2.2's list, but for
@@ -1472,11 +1487,11 @@ fn t_meta_copies() {
         open(v(10), Some(b6p.clone())),
         "boot_id alone, parity 1"
     );
-    // (d) The top of u64: the newest is 2^64−1, whose `k + 1` no ckpt_id
-    // exceeds and no addition overflows, and the last place's copy is
-    // misplaced: G-MISPLACED-WRAPPING-ADD wraps `k + 1` to 0 and fails the
-    // open, G-MISPLACED-PLAIN-ADD overflows. The fixture's `base`
-    // overflows there, so `top` bends `v(9)` instead.
+    // (d) The top of the ids, `2^32 − 2` (§2.2; card A-7d-B): the last image
+    // opens, beside a misplaced copy of the one before it, which fails nothing;
+    // and a copy above it, in any place, fails the open, up to the top of u64.
+    // The fixture's `base` overflows there, so `top` bends `v(9)` instead.
+    let last = (1u64 << 32) - 2;
     let top = |c: u64| Meta {
         ckpt_id: c,
         epoch: c as u32,
@@ -1484,22 +1499,38 @@ fn t_meta_copies() {
     };
     assert_eq!(
         outcome_of(&run4(
-            &top(u64::MAX - 1),
-            &top(u64::MAX - 1),
-            &top(u64::MAX),
-            &top(u64::MAX - 1),
+            &top(last),
+            &top(last),
+            &top(last - 1),
+            &top(last),
             Block::Read(&page0)
         )),
-        open(top(u64::MAX), Some(top(u64::MAX - 1))),
-        "part 4 (d): a misplaced copy at the top of u64 fails nothing"
+        open(top(last), Some(top(last - 1))),
+        "part 4 (d): a misplaced copy at the last id fails nothing"
     );
+    for past in [last + 1, last + 2, u64::MAX - 1, u64::MAX] {
+        let got = run4(
+            &top(last),
+            &top(last),
+            &top(past),
+            &top(last - 1),
+            Block::Read(&page0),
+        );
+        let bad = BadField {
+            field: "ckpt_id",
+            value: past,
+        };
+        let place = Place::Slot(2);
+        let refused = OpenDecision::Corrupt(OpenCorrupt::Refused { place, bad });
+        assert_eq!(got, refused, "part 4 (d): ckpt_id {past}");
+    }
 
     // (e) Card A-2-0-F1: what refuses is named, for every field of §2.2's
     // list, in every place, beside three sound copies; with page 0 torn too,
     // where the copies give the identity, and there a static field differs
     // from the others' instead. IDENTITY-NO-FV-ALG compares neither
     // `format_version` nor `checksum_alg`.
-    let bads: [(&str, u64, Bump); 13] = [
+    let bads: [(&str, u64, Bump); 15] = [
         ("format_version", 0, |m| m.identity.format_version = 0),
         ("page_size", 8192, |m| m.identity.page_size = 8192),
         ("page_size", 12_288, |m| m.identity.page_size = 12_288),
@@ -1511,6 +1542,10 @@ fn t_meta_copies() {
         ("free_root", 0, |m| m.free_root = Ref::NULL),
         ("dir_root", 0, |m| m.dir_root = 0),
         ("epoch", 77, |m| m.epoch = 77),
+        ("ckpt_id", (1 << 32) + 77, |m| {
+            (m.ckpt_id, m.epoch) = ((1 << 32) + 77, 77)
+        }),
+        ("gc_w", 5000, |m| m.gc_w = 5000),
         ("T", 5000, |m| m.t = 5000),
         ("wal_start_lsn", 9_000_000, |m| m.wal_start_lsn = 9_000_000),
     ];

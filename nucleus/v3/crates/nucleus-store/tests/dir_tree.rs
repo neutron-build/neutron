@@ -136,7 +136,6 @@ fn a_created_file_names_its_directory() {
     let opts = CreateOptions {
         page_size: 4096,
         wal_seg_size: MIN_CREATED_WAL_SEG_SIZE,
-        creation_uuid: [7; 16],
         frames: 200.max(f_min(2, nucleus_store::buf::H_MIN)),
         callers: 2,
     };

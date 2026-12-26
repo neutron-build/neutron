@@ -71,7 +71,7 @@ fn malformed_meta_is_not_written() {
         let (env, work, ckpt) = store();
         work.commit(false).unwrap();
         assert!(work.apply().unwrap());
-        assert_eq!(ckpt.checkpoint().unwrap(), 1);
+        assert_eq!(ckpt.checkpoint().unwrap(), 2);
         ckpt.set_hook(Some(Arc::new(move |at, m| {
             if at == CkptPoint::ImageSynced {
                 forge(m);
@@ -161,7 +161,7 @@ fn creation_refuses() {
         .err()
         .unwrap();
     assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
-    assert_eq!(env.calls(), 0);
+    assert!(!env.ops().iter().any(|o| matches!(o, Op::Write(..))));
     // A file that is there is left as it is.
     let env = LogEnv::new(None);
     create_for_tests::<_, StdPrimitives>(&env, &OPTIONS, FANOUT, None).unwrap();
@@ -221,12 +221,13 @@ fn gc_w_is_recorded() {
     assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
     assert!(e.to_string().contains("gc_w"), "{e}");
     assert_eq!(meta_writes(&env, from), 0);
-    // At boot the same is damage.
+    // A new store's first checkpoint, a boot's or not: an engine bug too, since
+    // an open refuses every meta that could bring such a floor (§10.5).
     let (env, work, ckpt) = store();
     work.pool.gate_shared().unwrap().raise_gc_w(1).unwrap();
     let from = env.ops().len();
-    let e = ckpt.boot_checkpoint().unwrap_err();
-    assert_eq!(e.sqlstate(), Sqlstate::DataCorrupted, "{e:?}");
+    let e = ckpt.checkpoint().unwrap_err();
+    assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
     assert!(e.to_string().contains("gc_w"), "{e}");
     assert_eq!(meta_writes(&env, from), 0);
 }
@@ -275,8 +276,8 @@ fn asked_for_at_once() {
     });
     let mut ids = ids.into_inner().unwrap();
     ids.sort_unstable();
-    assert_eq!(ids, (1..=12).collect::<Vec<_>>());
-    for k in 13..16 {
+    assert_eq!(ids, (2..=13).collect::<Vec<_>>());
+    for k in 14..17 {
         assert_eq!(ckpt.checkpoint().unwrap(), k);
         let mut crash = Crash::default();
         env.ops().iter().for_each(|o| crash.step(o));
