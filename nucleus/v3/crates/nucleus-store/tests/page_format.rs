@@ -1380,6 +1380,54 @@ fn split_keeps_identity() {
     }
 }
 
+/// A split of the other kind of page is refused by its own name, both pages
+/// left as they were (SCALE-1-F1 (a)): `leaf_split` and `leaf_split_at` on an
+/// Inner page, `inner_split` on a Leaf, each empty and with four cells.
+/// Mutants LEAF-SPLIT-ANY-KIND, INNER-SPLIT-ANY-KIND.
+#[test]
+fn splits_refuse_the_other_kind() {
+    for ps in SIZES {
+        for n in [0u32, 4] {
+            let mut leaf = named_page(ps, Kind::Leaf, 7, 3, 0xC1).unwrap();
+            leaf[24..44].copy_from_slice(&init_bytes(ps, 3)[24..44]);
+            let mut inner = named_page(ps, Kind::Inner, 7, 3, 0xC1).unwrap();
+            inner[24..44].copy_from_slice(&init_bytes(ps, 4)[24..44]);
+            for i in 0..n {
+                let (at, k) = (i as usize, ckey(i, 20));
+                assert!(page::leaf_insert(&mut leaf, at, &k, &[0xEE; 30]).unwrap());
+                assert!(page::inner_insert(&mut inner, at, PageId(9), &k).unwrap());
+            }
+            page::set_right_child(&mut inner, PageId(10)).unwrap();
+            let right = named_page(ps, Kind::Leaf, 8, 3, 0xC2).unwrap();
+            let k = ckey(9, 20);
+            type Split<'a> = &'a dyn Fn(&mut [u8], &mut [u8]) -> Result<Vec<u8>, StoreError>;
+            let splits: [(&str, &str, &[u8], Split<'_>); 3] = [
+                (
+                    "leaf_split",
+                    "leaf_split on an inner page",
+                    &inner,
+                    &|l, r| page::leaf_split(l, r, (&k, b"v")),
+                ),
+                (
+                    "leaf_split_at",
+                    "leaf_split on an inner page",
+                    &inner,
+                    &|l, r| page::leaf_split_at(l, r, (&k, b"v"), 1),
+                ),
+                ("inner_split", "inner_split on a leaf", &leaf, &|l, r| {
+                    page::inner_split(l, r, (PageId(9), &k))
+                }),
+            ];
+            for (what, text, before, split) in splits {
+                let ctx = format!("{ps} bytes, {n} cells: {what}");
+                let (mut l, mut r) = (before.to_vec(), right.clone());
+                expect_corrupt(split(&mut l, &mut r), text, &ctx);
+                assert!(l == before && r == right, "{ctx}: a refusal wrote");
+            }
+        }
+    }
+}
+
 /// The inner page's helpers over a cell list (card A-4a): `inner_rebuild`
 /// and `inner_split_list` at every page size. `inner_rebuild` of a list that
 /// fits gives a page whose cells and right child read back as the list, with
