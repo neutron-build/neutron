@@ -1792,9 +1792,14 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     /// mark instead of hanging the test"): the controller's hook, then,
     /// when that firing recorded a violation and the store is not marked,
     /// `StoreError::Internal(mark)` through `Pool::fail_stop` (§9.2's S3).
+    ///
+    /// It holds the pool weakly: the pool holds its hook, so a strong
+    /// reference would keep the pool and its file for the process's life, once
+    /// for each execution of a harness test (card BTREE-HARNESS-MEM-1). While
+    /// the hook runs the pool is alive, since the pool calls it.
     pub fn marking_hook(&self, pool: &Arc<Pool<WbFile, P>>, mark: &'static str) -> Hook {
         let shared = Arc::clone(&self.shared);
-        let pool = Arc::clone(pool);
+        let pool = Arc::downgrade(pool);
         let tag = self.tag;
         Arc::new(move |point, key, frame| {
             let violated = shared
@@ -1805,7 +1810,10 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
                     frame,
                 })
                 .unwrap_or(false);
-            if violated && pool.poison().class().is_none() {
+            if violated
+                && let Some(pool) = pool.upgrade()
+                && pool.poison().class().is_none()
+            {
                 let _ = pool.fail_stop(StoreError::Internal(mark.to_string()), ());
             }
         })

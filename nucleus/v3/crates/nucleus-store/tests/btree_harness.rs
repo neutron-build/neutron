@@ -36,7 +36,7 @@ use btree_wb_support::{
 use harness::{Bounds, Explore, Harness, Shuttle, check};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent};
-use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome};
+use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
 use wb_support::WbFile;
 use wb_support::drive::s1_flip;
 use wb_support::wb_pool;
@@ -112,6 +112,22 @@ fn is_stop(seen: &Seen<usize>) -> bool {
     matches!(seen, Seen::Arrived(..) | Seen::Disconnected | Seen::Note(_))
 }
 
+/// Drop the pool, and answer whether it went (card BTREE-HARNESS-MEM-1): the
+/// pool shares its file, so the scenario's own reference to the file is the
+/// last one once the pool is freed. A pool that outlives its execution, by a
+/// cycle through its hook or by a reference the store keeps, is kept once for
+/// each of a test's 1,000 executions. No scheduling point: `Arc` is
+/// `std`'s.
+fn pool_ends<H: Harness>(pool: Arc<Pool<WbFile, H>>, file: &Arc<WbFile>) -> Result<(), String> {
+    drop(pool);
+    match Arc::strong_count(file) {
+        1 => Ok(()),
+        n => Err(format!(
+            "the pool outlives its execution: {n} hold its file"
+        )),
+    }
+}
+
 // --------------------------------------------------------------- case (l)
 
 /// `t_pin_load_race_l` (card A-4a-E-B, Work 6; §15 I-PIN-CURRENT case (l);
@@ -141,7 +157,7 @@ fn t_pin_load_race_l() {
 fn pin_load_race_l<H: Harness>() -> Result<(), String> {
     let fanout = 4;
     let (frames, floor) = (f_min(3, 5), 5);
-    let (_file, pool) = wb_pool::<H>(frames, fanout, 600, 1, floor).map_err(said)?;
+    let (file, pool) = wb_pool::<H>(frames, fanout, 600, 1, floor).map_err(said)?;
     let pool = Arc::new(pool);
     if pool.sizing().minimum != u64::from(frames) {
         return Err(format!("the pool's minimum is {}", pool.sizing().minimum));
@@ -282,7 +298,7 @@ fn pin_load_race_l<H: Harness>() -> Result<(), String> {
             "the tree is {stats:?}, not three pages of height 2"
         ));
     }
-    Ok(())
+    pool_ends(pool, &file)
 }
 
 // ------------------------------------------------------------- run (3)
@@ -499,7 +515,7 @@ fn race_loading<H: Harness>() -> Result<(), String> {
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
-    Ok(())
+    pool_ends(pool, &file)
 }
 
 // ------------------------------------------- t_root_latch_fair's cold variant
@@ -546,7 +562,7 @@ fn t_root_latch_fair_cold_loading() {
 /// Rd's `LoadWaiting` for `C`.
 fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
     let (frames, floor, fanout) = (f_min(4, 5), 5, 4u64);
-    let (_file, pool) = wb_pool::<H>(frames, fanout, 600, 1, floor).map_err(said)?;
+    let (file, pool) = wb_pool::<H>(frames, fanout, 600, 1, floor).map_err(said)?;
     let pool = Arc::new(pool);
     if pool.sizing().minimum != u64::from(frames) {
         return Err(format!("the pool's minimum is {}", pool.sizing().minimum));
@@ -785,7 +801,7 @@ fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
     if let Some(l) = ld_out {
         l.map_err(said)?.map_err(said)?;
     }
-    Ok(())
+    pool_ends(pool, &file)
 }
 
 /// The tracker's mark for the reader's rule.
