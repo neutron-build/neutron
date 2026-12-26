@@ -374,10 +374,27 @@ fn every_act_of_an_open() {
                 w.life(30)?;
             }
         }
-        cut_everywhere(&mut w).map_err(|e| format!("seed {seed}: {e}"))
+        first_open(&w).map(|n| (w, n))
     });
-    let mut sum = [0u64; 5];
+    let mut bases = Vec::new();
     let mut wrong = Vec::new();
+    for (seed, base) in got.into_iter().enumerate() {
+        match base {
+            Ok((w, n)) => bases.push((seed, w, n)),
+            Err(e) => wrong.push(format!("seed {seed}: {e}")),
+        }
+    }
+    let mut sum = [0u64; 5];
+    let mut cuts = Vec::new();
+    for (seed, w, n) in &bases {
+        (0..5).for_each(|i| sum[i] += n[i]);
+        cuts.extend((0..n[0]).map(|act| (seed, w, act, n[0])));
+    }
+    // Side by side by act, since the bases differ in size.
+    let got = in_parallel(cuts.len(), |i| {
+        let (seed, w, act, acts) = &cuts[i];
+        cut_at(w, *act, *acts).map_err(|e| format!("seed {seed}: {e}"))
+    });
     for g in got {
         match g {
             Ok(n) => (0..5).for_each(|i| sum[i] += n[i]),
@@ -409,10 +426,11 @@ fn replays(w: &World) -> u64 {
         .commits
 }
 
-fn cut_everywhere(w: &mut World) -> Result<[u64; 5], String> {
-    let (shape, past) = (w.shape, w.past.clone());
+/// The acts of the next open of `w`'s disk, the commits it replays and the pages
+/// that its pass 2 evicts, in their places of the sum.
+fn first_open(w: &World) -> Result<[u64; 5], String> {
     let whole = w.disk.restart();
-    let s = open(&whole, shape, &past)?;
+    let s = open(&whole, w.shape, &w.past)?;
     let acts = whole.acts().len();
     let mut n = [acts as u64, 0, 0, s.store.report.replayed.commits, 0];
     // Pass 2 evicted pages: they were written before the WAL was cut.
@@ -422,7 +440,14 @@ fn cut_everywhere(w: &mut World) -> Result<[u64; 5], String> {
         .position(|a| a.contains(".log"))
         .unwrap();
     n[4] = whole.acts()[..cut].len().saturating_sub(5) as u64;
-    drop(s);
+    Ok(n)
+}
+
+/// Act `i` of the `acts` of that open dies or fails, and what comes after it.
+fn cut_at(w: &World, i: u64, acts: u64) -> Result<[u64; 5], String> {
+    let (shape, past) = (w.shape, w.past.clone());
+    let mut rng = Rng(w.rng.0 ^ (i << 32));
+    let mut n = [0; 5];
     let judged = |d: &Disk, cached: bool, past: &Past, log: bool| -> Result<Past, String> {
         both_whole(&d.snapshot())?;
         let s = open(d, shape, past)?;
@@ -431,48 +456,46 @@ fn cut_everywhere(w: &mut World) -> Result<[u64; 5], String> {
         s.judge_bytes(&bytes, past, log)?;
         Ok(s.past())
     };
-    for i in 0..acts {
-        for fails in [false, true] {
-            let d = w.disk.restart();
-            if fails {
-                d.fail_in(i);
-            } else {
-                d.die_in(i);
+    for fails in [false, true] {
+        let d = w.disk.restart();
+        if fails {
+            d.fail_in(i as usize);
+        } else {
+            d.die_in(i as usize);
+        }
+        if open(&d, shape, &past).is_ok() {
+            return Err(format!("act {i} failed ({fails}), and the open did not"));
+        }
+        for how in 0..5 {
+            let next = match how {
+                0 => d.restart(),
+                1 => d.cut(|_, _| Kept::No),
+                2 => d.cut(|_, _| Kept::Yes),
+                _ => after(&d, &mut rng, true),
+            };
+            let cached = w.cached && how == 0;
+            let at = || format!("act {i} of {acts}, fails {fails}, kept {how}");
+            let d = next.restart();
+            let log = !w.lied && !(fails && how == 0);
+            let now = judged(&d, cached, &past, log).map_err(|e| format!("{}: {e}", at()))?;
+            n[1] += 1;
+            if how == 0 {
+                // What an open gave back stays, whatever it read from a page
+                // cache that the device never got.
+                judged(&d.cut(|_, _| Kept::No), false, &now, true)
+                    .map_err(|e| format!("{}, then a power cut: {e}", at()))?;
             }
-            if open(&d, shape, &past).is_ok() {
-                return Err(format!("act {i} failed ({fails}), and the open did not"));
+            if fails || how == 2 {
+                continue;
             }
-            for how in 0..5 {
-                let next = match how {
-                    0 => d.restart(),
-                    1 => d.cut(|_, _| Kept::No),
-                    2 => d.cut(|_, _| Kept::Yes),
-                    _ => after(&d, &mut w.rng, true),
-                };
-                let cached = w.cached && how == 0;
-                let at = || format!("act {i} of {acts}, fails {fails}, kept {how}");
-                let d = next.restart();
-                let log = !w.lied && !(fails && how == 0);
-                let now = judged(&d, cached, &past, log).map_err(|e| format!("{}: {e}", at()))?;
-                n[1] += 1;
-                if how == 0 {
-                    // What an open gave back stays, whatever it read from a page
-                    // cache that the device never got.
-                    judged(&d.cut(|_, _| Kept::No), false, &now, true)
-                        .map_err(|e| format!("{}, then a power cut: {e}", at()))?;
-                }
-                if fails || how == 2 {
-                    continue;
-                }
-                let j = w.rng.below(acts as u64) as usize;
-                next.die_in(j);
-                if open(&next, shape, &past).is_err() {
-                    let power = w.rng.one_in(2);
-                    let third = after(&next, &mut w.rng, power);
-                    judged(&third, cached && !power, &past, !w.lied)
-                        .map_err(|e| format!("{}, then act {j}: {e}", at()))?;
-                    n[2] += 1;
-                }
+            let j = rng.below(acts) as usize;
+            next.die_in(j);
+            if open(&next, shape, &past).is_err() {
+                let power = rng.one_in(2);
+                let third = after(&next, &mut rng, power);
+                judged(&third, cached && !power, &past, !w.lied)
+                    .map_err(|e| format!("{}, then act {j}: {e}", at()))?;
+                n[2] += 1;
             }
         }
     }
