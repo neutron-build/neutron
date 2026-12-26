@@ -766,11 +766,10 @@ fn read_broadcasts_after_releasing() {
         });
         let arrived = pauser.next_event();
         // At the pause T1 holds the root's pin, no latch and no mutex: the
-        // controller marks the store, as a gated operation failing would.
-        let _ = pool.fail_stop(
-            StoreError::Corrupt("S3: a stand-in gated operation".into()),
-            (),
-        );
+        // controller marks the store, as a gated operation failing would, and
+        // is not yet at its broadcast, so the read's refusal owes one (card
+        // A-4c-F1).
+        pool.poison().mark(Sqlstate::DataCorrupted);
         let poisoned = pool.broadcast_count();
         pauser.release_all();
         let got = t1.join();

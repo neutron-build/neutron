@@ -527,11 +527,15 @@ impl<P: Primitives> FrameLatch<P> {
     /// marked store when the read would have to wait (card A-4c: the mark is
     /// in every wait), answers `fallback`, the length the pool built its
     /// buffers with: the store is then failed (§9.2), and the report is no
-    /// longer R-1's.
+    /// longer R-1's. The error goes no further, so it is raised and followed
+    /// by its broadcast here (card A-4c-F1).
     pub(crate) fn page_len<H: File>(&self, pool: &Pool<H, P>, fallback: usize) -> usize {
         match self.shared_checked(pool, (NO_KEY, NO_FRAME), || {}, false) {
             Ok(held) => held.bytes.len(),
-            Err(_) => fallback,
+            Err(e) => {
+                pool.wake_after(&pool.raise_own(e));
+                fallback
+            }
         }
     }
 }
@@ -772,19 +776,22 @@ impl<H: File, P: Primitives> Drop for Pin<'_, H, P> {
     /// poison's error is raised, XX000, the mark made if none was, and the
     /// broadcast is made before this returns leaving the count where it is:
     /// the store is failed (S-STORE §9.2), and every later call says so.
+    ///
+    /// Card A-4c-F1: a `Drop` answers no error, so nobody else can broadcast
+    /// for a mark it makes. It does so itself, once the table mutex is free.
     fn drop(&mut self) {
         // Work 7, step (1).
         let panicking = poison::thread_panicking();
         if panicking {
             self.pool.poison.mark(ENGINE_INVARIANT);
         }
+        let mut uncounted = false;
         {
             let mut t = match self.pool.lock_table_or_stop() {
                 Ok(t) => t,
                 Err(_) => return,
             };
             let mut last = false;
-            let mut uncounted = false;
             if let Ok(m) = t.meta_mut(self.frame) {
                 if m.state == FrameState::Resident && m.pins == 1 {
                     m.pins = 0;
@@ -806,8 +813,8 @@ impl<H: File, P: Primitives> Drop for Pin<'_, H, P> {
                 self.pool.became_unheld(&mut t);
             }
         }
-        // Work 7, step (3).
-        if panicking {
+        // Work 7, step (3), and the count's own mark.
+        if panicking || uncounted {
             self.pool.broadcast();
         }
         if self.hooks {
@@ -1306,13 +1313,15 @@ impl<H: File, P: Primitives> Drop for FrameReservation<'_, H, P> {
     /// poison's error is raised (XX000) and broadcast (Work 3.8), and the
     /// frame stays `Reserved`, as when the release below fails; a failed
     /// release is raised too, as an engine invariant violation (XX000), with
-    /// the mark made before the mutex is released.
+    /// the mark made before the mutex is released and the broadcast after it
+    /// (card A-4c-F1).
     fn drop(&mut self) {
         // Work 7, step (1).
         let panicking = poison::thread_panicking();
         if panicking {
             self.pool.poison.mark(ENGINE_INVARIANT);
         }
+        let mut failed = false;
         {
             let mut t = match self.pool.lock_table_or_stop() {
                 Ok(t) => t,
@@ -1324,12 +1333,13 @@ impl<H: File, P: Primitives> Drop for FrameReservation<'_, H, P> {
                 let _ = self.pool.raise_own(StoreError::Internal(format!(
                     "a frame reservation's release failed: {e}"
                 )));
+                failed = true;
             } else {
                 self.pool.became_unheld(&mut t);
             }
         }
-        // Work 7, step (3).
-        if panicking {
+        // Work 7, step (3), and the failed release's own mark.
+        if panicking || failed {
             self.pool.broadcast();
         }
     }

@@ -652,6 +652,9 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     pub(crate) poison: Arc<Poison<P>>,
     /// How many broadcasts were made (`Pool::broadcast_count`, Work 3.6).
     broadcasts: AtomicU64<P>,
+    /// 1 once a broadcast that began after the mark was made has ended (card
+    /// A-4c-F1; [`Pool::wake_after`]).
+    told: AtomicU64<P>,
     /// The one-shot fault (card A-3c-B, Work 10, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     pub(crate) fault: Mutex<P, Option<super::fault::Fault>>,
@@ -1191,6 +1194,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             probe: std::sync::OnceLock::new(),
             poison,
             broadcasts: AtomicU64::new(0),
+            told: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             fault: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
@@ -1462,7 +1466,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // F2: everything the operation holds, in the caller's order.
         drop(held);
         // F3.
-        self.broadcast();
+        self.wake_after(&err);
         // F4.
         err
     }
@@ -1491,7 +1495,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// mutexes at once, and returns nothing. Every waiter it wakes re-tests
     /// the mark (Work 6), so a broadcast made after the mark wakes nobody
     /// wrongly.
+    ///
+    /// One walk after the mark reaches everybody (card A-4c-F1): a waiter
+    /// tests the mark and falls asleep under one hold of its queue's mutex, so
+    /// it either tested before the mark, and is asleep when the walk takes
+    /// that mutex, or sees the mark and never sleeps. So the end of a walk
+    /// that found the mark made before it began is remembered in `told`.
     pub fn broadcast(&self) {
+        // Read before the first queue: a mark made during the walk came too
+        // late for the queues behind it.
+        let marked = self.poison.class().is_some();
         self.fire_wb(HookPoint::PoisonBroadcast, NO_KEY, NO_FRAME);
         self.broadcasts.fetch_add(1);
         self.settled.notify_all_under(&self.table);
@@ -1503,6 +1516,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
         if let Some(wb) = self.wb.as_ref() {
             wb.cmap.broadcast_cells();
         }
+        if marked {
+            self.told.store(1);
+        }
+    }
+
+    /// The broadcast of a call that ends with `err`, once it holds nothing
+    /// more (card A-4c-F1; S-STORE §9.2 item 4). An error the call may have
+    /// marked the store with is followed by a broadcast, always. A refusal,
+    /// [`StoreError::Stopped`], was marked by another, whose own broadcast
+    /// comes: it is followed by one only while none has ended, for a mark whose
+    /// maker made none (a caller outside the store that drops the error).
+    pub(crate) fn wake_after(&self, err: &StoreError) {
+        if matches!(err, StoreError::Stopped(_)) && self.told.load() != 0 {
+            return;
+        }
+        self.broadcast();
     }
 
     /// How many broadcasts the pool made (card A-3c-B, Work 3.6): a
@@ -1649,13 +1678,6 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let _ = (point, key, frame);
     }
 
-    /// The probe, if one is set (card A-4c): for a guard that outlives its
-    /// call and holds no pool, `LeafParent`.
-    #[cfg(feature = "test-hooks")]
-    pub(crate) fn probe_installed(&self) -> Option<Hook> {
-        self.probe.get().cloned()
-    }
-
     /// A map latch's seam (card A-4c): its park report goes to the hook, as
     /// card A-3c-B has it, and the rest to the probe.
     pub(crate) fn map_seam(&self, point: HookPoint, at: PageKey) {
@@ -1740,18 +1762,21 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// The `Hold::nothing()` rule (card A-3c-B, Work 3.5): the second half
     /// of a thin wrapper over an inner function. When the hold is
     /// [`Hold::nothing`], the inner function's result is an `Err` and the
-    /// store is marked, the broadcast is made before the error returns: the
-    /// inner function's guards are all dropped by then, and a thread whose
-    /// hold is `nothing` holds no latch, no gate and no page being loaded
-    /// (card A-3c, Work 8.1). A call under any other hold leaves the
-    /// broadcast to its caller's [`Pool::fail_stop`].
+    /// store is marked, the broadcast is made before the error returns, as
+    /// [`Pool::wake_after`] says: the inner function's guards are all dropped
+    /// by then, and a thread whose hold is `nothing` holds no latch, no gate
+    /// and no page being loaded (card A-3c, Work 8.1). A call under any other
+    /// hold leaves the broadcast to its caller's [`Pool::fail_stop`].
     pub(crate) fn after_nothing<T>(
         &self,
         hold: &Hold<'_, '_, H, P>,
         out: Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        if hold.is_nothing() && out.is_err() && self.poison.class().is_some() {
-            self.broadcast();
+        if let Err(e) = &out
+            && hold.is_nothing()
+            && self.poison.class().is_some()
+        {
+            self.wake_after(e);
         }
         out
     }
@@ -3158,18 +3183,23 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
     }
 
-    /// Set a `Resident` frame's pin count to `n`: fault injection for a count
-    /// no caller can reach (§5.3's counts; test `pin_count_overflow`;
+    /// Set a `Resident` or `Reserved` frame's pin count to `n`: fault injection
+    /// for a count no caller can reach (§5.3's counts; tests
+    /// `pin_count_overflow` and, card A-4c-F1, `drop_marks_reach`;
     /// `test-hooks` only).
     ///
     /// # Errors
-    /// [`StoreError::Invalid`] if `f` is out of range or not `Resident`.
+    /// [`StoreError::Invalid`] if `f` is out of range or in another state.
     #[cfg(feature = "test-hooks")]
     pub fn force_pins(&self, f: FrameId, n: u64) -> Result<(), StoreError> {
         let mut t = self.own(self.lock_table())?;
         let m = self.own(t.meta_mut(f))?;
-        if m.state != FrameState::Resident {
-            let e = self.raise_own(bad_state(f, m.state, "where force_pins needs Resident"));
+        if !matches!(m.state, FrameState::Resident | FrameState::Reserved) {
+            let e = self.raise_own(bad_state(
+                f,
+                m.state,
+                "where force_pins needs Resident or Reserved",
+            ));
             drop(t);
             return Err(e);
         }

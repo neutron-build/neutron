@@ -1748,8 +1748,8 @@ enum Guard {
     GateHold,
     /// A `FlipGuard` from `gate_exclusive()`.
     Flip,
-    /// A `LeafParent` from `latch_leaf_parent(0)`, whose drop marks and
-    /// leaves the broadcast to the operation that holds it.
+    /// A `LeafParent` from `latch_leaf_parent(0)`; that its drop broadcasts is
+    /// `tests/poison_reach.rs`'s (card A-4c-F1).
     MapLatch,
 }
 
@@ -1884,11 +1884,9 @@ fn panic_load_guard<H: Harness>(guard: Guard) -> Result<(), String> {
 }
 
 /// The scenario of [`panic_guard_map_latch`] (card A-3c-C-E, Work 7): a
-/// `LeafParent`'s drop marks and leaves the broadcast to the operation that
-/// holds it (`cmap.rs`: "which took the gate before its first latch, so its
-/// `GateHold` drops after this"), so here W is a map-latch waiter on the same
-/// cell, as in `poison_wait_map_latch`, woken by the give-back and turned
-/// away by the mark in its wait's predicate; no L.
+/// `LeafParent`'s drop marks before it gives the body back, so here W is a
+/// map-latch waiter on the same cell, as in `poison_wait_map_latch`, woken by
+/// the give-back and turned away by the mark in its wait's predicate; no L.
 fn panic_map_latch<H: Harness>() -> Result<(), String> {
     let pool = open_pool::<H>(18)?;
     // The controller holds the body of MapLeaf 0's parent.
