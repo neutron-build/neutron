@@ -91,10 +91,10 @@ A relation tree holds two disjoint regions:
 
 | Region | User key | Entry value (S-STORE §7.3 tag, via C-T0 v8 §2.3) |
 |---|---|---|
-| rows | `encode_key(pk)`, the C-Q3s §3 composite key; or, for a table with no primary key, the 20 bytes of the hidden rowid as they are (§3.4) | the row bytes of §3.1: tags 0, 2, 4, 5 (live), 1, 3 (tombstones), 6–8 (provisional) |
+| rows | `encode_key(pk)`, the C-Q3s §3 composite key; or, for a table with no primary key, the hidden row key (§3.4) | the row bytes of §3.1: tags 0, 2, 4, 5 (live), 1, 3 (tombstones), 6–8 (provisional) |
 | toast | `0xFF ‖ toast_id ‖ be32(i)` (§4.2) | the chunk's bytes: tag 0, or 4 when over `V_INLINE`; tombstone tag 1; provisional tags 6–8 |
 
-- **Why the regions cannot collide.** Every C-Q3s encoded key begins with a marker byte `0x00`–`0x02`, which DESC does not invert (C-Q3s §2). A hidden rowid begins with its boot id, whose first byte is at most `0xFE` (§3.4). No row key therefore starts with `0xFF`, and the escape of S-STORE §7.2 maps both regions monotonically, so every toast entry sorts after every row entry.
+- **Why the regions cannot collide.** Every C-Q3s encoded key begins with a marker byte `0x00`–`0x02`, which DESC does not invert (C-Q3s §2). A hidden row key begins with a byte from `0x01` to `0x05` (§3.4). No row key therefore starts with `0xFF`, and the escape of S-STORE §7.2 maps both regions monotonically, so every toast entry sorts after every row entry.
 - **Row scans** are bounded to the user range `[∅, 0xFF)`. In encoded form the upper bound is `prefix(0xFF)`, excluded (S-STORE §8.3 bounds table). Mutant **SCAN-INTO-TOAST** (I-TOAST-REGION).
 - **Why one tree.** It keeps S-STORE §6.1's one tree per relation. TRUNCATE and DROP retire rows and chunks together (§7). GC, the DropTree walk and the lock table each see one tree. A toast tree per relation would add a tree id to every relation row, and a second CreateTree and DropTree to every TRUNCATE, for no gain in 2.0.
 
@@ -284,10 +284,18 @@ The rule is **one shared helper**, used by every decode path (reads, EPQ base de
 ### 3.4 Key limits (replaces v2's 2704 bytes)
 **The limit.** A row's user key and an index entry's user key are bounded by S-STORE I-KEY-SIZE: the entry key `|k| + zeros(k) + 10 ≤ K_MAX(page_size)`.
 
-**The hidden row key** (card S-ROW-1; replaces v2 §3's `encode_key([bytea ASC], rowid)`). A row of a table with no primary key has the user key `rowid = be32(boot) be64(n) be32(seq0) be32(ord)`, 20 bytes and nothing else (§4.2 says what they are).
-- **Order and uniqueness.** The bytes compare as the four numbers do, one after the other, so a transaction's rows lie in the order it wrote them. Two rows have the same bytes only if all four numbers are the same, which the ordinal counter and the boot id exclude (§4.2). All keys are 20 long, so none begins another, and in a general-form index entry the row key is the last 20 bytes.
-- **Apart from the toast region.** A row with a `boot` of `0xFF000000` or more is not written: 54000. Its key would begin with `0xFF`. At one checkpoint a second, a file gets there after 135 years. Mutant **ROWID-IN-TOAST-REGION**: the check is not made.
-- **Size.** With boot 1,000, n 1,000,000, statement 1 and row 500, the key has 12 zero bytes and an entry key of 42 bytes. The escaped form took 58.
+**The hidden row key** (card S-ROW-1; replaces v2 §3's `encode_key([bytea ASC], rowid)`). A row of a table with no primary key has this user key:
+```
+rowid_key = num(boot) num(n) num(seq0) num(ord)        the four numbers of §4.2, in their order
+num(x)    = (1 + c) then the c bytes of x, big-endian, the first not 0x00; x = 0 has c = 0
+            c ≤ 4 for boot, seq0 and ord; c ≤ 8 for n
+```
+- **Length.** 4 bytes at least and **24 at most** (5 + 9 + 5 + 5). The first byte of a `num` is never `0x00`, so S-STORE §7.2's escape adds a byte only for a zero inside a number, 16 at most, and the longest entry key is 50 bytes. That is far below `K_MAX` at every page size.
+- **Order.** Of two numbers the one with more bytes is the larger, and its first byte is the larger; with as many bytes the bytes decide. So the keys compare as the four numbers do, one after the other, and a transaction's rows lie in the order it wrote them. A `num` says where it ends, so no key begins another, and where the keys of a general-form index entry end, its row key begins (§2.2).
+- **Uniqueness.** Two rows have the same key only if all four numbers are the same, which the ordinal counter and the boot id exclude (§4.2).
+- **One form.** A decoder answers XX001 for a first byte of `0x00` or above `0x05` (above `0x09` for `n`), for a number whose first byte is `0x00`, for a key that ends inside a number, and for bytes behind the fourth. Mutant **ROWID-TWO-FORMS**: it accepts a number with a zero byte in front, or a first byte out of its range.
+- **Apart from the toast region.** The key's first byte is `0x01` to `0x05` for every boot id, so no rule is needed.
+- **Size.** With boot 1,000, n 1,000,000, statement 1 and row 500 the key is 12 bytes and its entry key 22. The 20 bytes as they are would make 42, and v2's form 58.
 
 **Where it is checked:**
 - **Writes.** It is checked when the write enters the write set, with 54000. That covers an insert, a primary-key change and an index-maintenance insert.
@@ -739,7 +747,7 @@ At a registered snapshot `S`, with the catalog at `S`:
   - **AMCHECK-TAG-STRICT:** tags 0 and 2 are compared, so a delete and re-insert in one txn is reported (`clean_after_a_mixed_history`, v2's N14);
   - **AMCHECK-AT-LATEST:** the catalog, rows, entries or index states are read at the latest state instead of `S` (`catalog_is_read_at_at_not_the_latest`, `rows_and_entries_are_read_at_at_not_the_latest`, `both_data_sides_are_read_at_at_not_the_latest_together`, `index_state_is_read_at_at_not_the_latest`; v2's N23).
 - **I-TOAST** (§4.6).
-- **I-TOAST-REGION:** every user key `≥ 0xFF` in a relation tree decodes as `0xFF ‖ 20 bytes ‖ be32`. Every key below `0xFF` decodes as a row key, a hidden one being 20 bytes long. Anything else is XX001.
+- **I-TOAST-REGION:** every user key `≥ 0xFF` in a relation tree decodes as `0xFF ‖ 20 bytes ‖ be32`. Every key below `0xFF` decodes as a row key, a hidden one in §3.4's one form. Anything else is XX001.
 - **I-CAT-TREES** (§5.3), on a quiescent file.
 
 ---
@@ -755,7 +763,7 @@ Each invariant needs a test and a named mutant that the test catches (PLAN-v3 §
 | I-LAZY | §3.3: every write encodes at the current version with `natts = ncols`; no DDL rewrites | B-4b | ENCODE-AT-ROW-ERA |
 | I-KEY-LIMIT | §3.4: row and entry keys over `K_MAX` → 54000 at write-set entry; a build meeting one fails with 54000 | B-4b (rows), B-4d (builds) | SIZE-CHECK-OFF (S-STORE's), BUILD-SKIPS-LONG-KEY |
 | I-TOAST | §4.4–§4.6: pointers name exactly their visible chunks; carried pointers keep their chunks; dropped ones lose them | B-4c (port `t6d_toast.rs` and the amcheck half `t6d2_amcheck.rs`) | TOAST-OLD-KEPT, TOAST-CARRIED-DELETED, TOAST-DECODED-NOT-RAW |
-| I-TOAST-REGION | §2.1, §3.4, §11: row scans stay in `[∅, 0xFF)`; toast keys have the chunk shape; no hidden row key begins with `0xFF` | B-4c, SQL-1 (the hidden row key) | SCAN-INTO-TOAST, ROWID-IN-TOAST-REGION |
+| I-TOAST-REGION | §2.1, §3.4, §11: row scans stay in `[∅, 0xFF)`; toast keys have the chunk shape; a hidden row key has one form | B-4c, SQL-1 (the hidden row key) | SCAN-INTO-TOAST, ROWID-TWO-FORMS |
 | I-OP-BOUND | §4.1, §4.3, §5.1, §5.5, §7.1: every row-layer op (rows, chunks, catalog rows, `Ddl` ops) is ≤ `ROW_LIMIT` plus framing, so it fits one WAL record | B-4c (rows, chunks), B-4a (catalog rows, RetiredRow), B-4e (`Ddl`) | ROW-LIMIT-OFF, CHUNK-UNBOUNDED, CAT-ROW-UNBOUNDED, RETIRED-ROW-UNBOUNDED, DDL-OP-UNBOUNDED |
 | I-CAT-TREES | §5.3: live kind-2/3 trees = trees named by committed catalog rows; named trees exist; the orphan job reads the catalog before it lists the directory | B-4a (+ the B-6 orphan job) | ABORT-KEEPS-TREE, BOOT-NO-ORPHAN-SWEEP, CREATE-NOT-LOGGED, ORPHAN-LIST-FIRST |
 | I-DDL-WAL | §5.5–§5.6: create before use, drop after use, in and across records; a catalog-writing txn lists each oid it changes exactly once, across one or more `Ddl` ops split at `DDL_OIDS` | B-4e | CREATE-AFTER-PUT, DDL-OP-MISSING |
@@ -847,7 +855,12 @@ N5 of draft 1 (the scan yields each version's ts) is retired: the load at `f` sk
 - **O1.** Build throughput: sorted inserts against a bottom-up build (§9.8 trigger).
 - **O2.** The build pin holds `W` for the whole build (§9.8). Trigger: a G9 soak or NBench operational row in which an index build's retention exhausts disk.
 - **O3.** A sequence costs one synchronous commit per 32 `nextval` (§6, "Cost"). D-10b measures it. Trigger: an NBench row or C-12's ORM matrix is bound by sequence reservations.
-- **O4.** §4.1's threshold of 2048 bytes is v2's and does not look at the page. A row longer than `V_INLINE` (S-STORE §3.2: 669, 1352, 2717, 5448 and 10,909 bytes at 4 to 64 KiB pages) lies in a chain as a whole. So at 4 and 8 KiB a text of 1,500 bytes takes the row's short columns out of the leaf, and a scan that wants only those reads a chain page for every row. B-4c measures this rule against one that moves the largest datum out while the row is longer than `V_INLINE`, as PostgreSQL does for its page, and proposes the better one. No byte of §3.1 depends on the choice.
+- **O4.** §4.1's threshold of 2048 bytes is v2's and does not look at the page. A row longer than `V_INLINE` (S-STORE §3.2: 669, 1352, 2717, 5448 and 10,909 bytes at 4 to 64 KiB pages) lies in a chain as a whole. So at 4 and 8 KiB a text of 1,500 bytes takes the row's short columns out of the leaf, and a scan that wants only those reads a chain page for every row. B-4c measures this rule against one that moves the largest datum out while the row is longer than `V_INLINE`, as PostgreSQL does for its page, and proposes the better one:
+  - *Pages:* 4, 8, 16, 32 and 64 KiB.
+  - *Rows:* a primary key, four integers and one text of 500, 1,000, 1,500, 2,000, 3,000, 6,000 or 12,000 bytes; and a row of eight texts of 400 bytes, which is long though no datum is.
+  - *Work:* a scan that reads the integers only; a scan and a point read that read the text too; an UPDATE of one integer; the load.
+  - *Numbers:* pages read a row and time a row, warm and cold; WAL bytes an UPDATE; the file's size after the load.
+  - No byte of §3.1 depends on the choice.
 
 **Follow-on cards** (P spec, each S–M, queued by the orchestrator):
 - **S-3a**: table-rewriting ALTER on v3. New trees as in TRUNCATE (§7.3), then a large-txn copy under AccessExclusive, with the old trees retired. It closes D3. It must land before the 2.0 parity rows (D-10).
@@ -867,12 +880,12 @@ N5 of draft 1 (the scan yields each version's ts) is retired: the load at `f` sk
 - **Draft 3** (2026-12-26, card S-ROW-1; the orchestrator's ruling on card SQL-1's formats F-1 to F-8). The bytes on disk change; no code but card SQL-1's writes them.
   - **F-1, F-2, F-5, F-7** (§3.1): types of fixed width without a length, a short length for the others, a header of 3 bytes for 8; numerics with two digits a byte and one form for each value; arrays without what their type or their dimensions say; jsonb with sorted keys, each once, and a form byte.
   - **F-3** (§3.2): a definition keeps type OID, typmod and collation OID; which types may change in place.
-  - **F-4** (§2.1, §3.4): the hidden row key is its 20 bytes, and a boot id that would bring it into the toast region is refused.
+  - **F-4** (§2.1, §3.4): the hidden row key is its four numbers without their leading zeros, each behind a byte for its length: 4 to 24 bytes.
   - **F-6** (§3.1, §4.2, §4.5): the toast pointer loses its chunk count and gains a form byte; why it is not the store's reference.
   - **F-8** (§3.3): a row with too few columns is XX001.
   - **Forms** (§3.1, §3.2): a byte each for the row, the pointer, the definition and the row keys.
   - **C-T6e4fix2** (§3.2): a since equal to the version is not written and not read; the other rejections are listed in full.
-  - New: D12 and O4 (§14); mutants LEN-NOT-SHORTEST, NUMERIC-TWO-FORMS, JSON-UNSORTED, ARRAY-TWO-FORMS, ROW-SHORT-AT-V, TYPMOD-DROPPED and ROWID-IN-TOAST-REGION, all judged by card SQL-1.
+  - New: D12 and O4 (§14); mutants LEN-NOT-SHORTEST, NUMERIC-TWO-FORMS, JSON-UNSORTED, ARRAY-TWO-FORMS, ROW-SHORT-AT-V, TYPMOD-DROPPED and ROWID-TWO-FORMS, all judged by card SQL-1.
 - **Draft 2.1** (2026-10-24, card S-3-F1, the follow-ups of `verdicts/S-3.md` at c0e7fe20):
   - **F1-1.** §9.4 and §12.1: `t_load_at_fence` makes both writes in one txn, so a single run kills both LOAD-AT-VISIBLE and SKIP-AT-S;
   - **F1-2.** §9.5 and §12.1: the scene that catches RESUME-OLD-S's admission-bypass form (a non-indexed UPDATE of a pre-index row with no image leftover, before `W` advances);
