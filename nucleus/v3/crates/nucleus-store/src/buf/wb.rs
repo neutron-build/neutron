@@ -710,22 +710,39 @@ impl<H: File, P: Primitives> Pool<H, P> {
     fn entry_of_inner(&self, lpid: u64) -> Result<Ref, StoreError> {
         // Work 5: before.
         self.poison.check()?;
-        let cmap = self.cmap()?;
-        let (i, j) = cmap.geom.lpid_entry(lpid);
+        let (i, _) = self.cmap()?.geom.lpid_entry(lpid);
         match self.pin_page_inner(PageKey::MapLeaf(i), &Hold::nothing())? {
             PinOutcome::Unmapped => Ok(Ref::NULL),
             PinOutcome::Pinned(p) => {
-                let g = p.latch_shared()?;
-                let entry = u64::try_from(j).map_err(|_| {
-                    self.raise_own(StoreError::Invalid("a map entry past u64".into()))
-                })?;
-                // Raised while the MapLeaf's latch is held.
-                let r = crate::map::map_ref(&g, &cmap.geom, entry);
-                drop(g);
+                let r = self.entry_in(&p, lpid);
                 drop(p);
                 self.own(r)
             }
         }
+    }
+
+    /// LPID `lpid`'s current entry, read in its MapLeaf, which the caller has
+    /// pinned: no load, and no latch but the MapLeaf's, shared, for the read
+    /// (S-STORE §5.3's order: a tree's pages first; card A-7b-N-COLD).
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] if `leaf` is not the MapLeaf of `lpid`, and what
+    /// the latch gives, unmarked: the caller's context decides.
+    pub(crate) fn entry_in(
+        &self,
+        leaf: &super::Pin<'_, H, P>,
+        lpid: u64,
+    ) -> Result<Ref, StoreError> {
+        let geom = &self.cmap()?.geom;
+        let (i, j) = geom.lpid_entry(lpid);
+        if leaf.key() != PageKey::MapLeaf(i) {
+            return Err(StoreError::Invalid(
+                "a map entry sought in another MapLeaf".into(),
+            ));
+        }
+        let entry =
+            u64::try_from(j).map_err(|_| StoreError::Invalid("a map entry past u64".into()))?;
+        crate::map::map_ref(&leaf.latch_shared()?, geom, entry)
     }
 
     /// How many page writes dirty evictions made (the diagnostics of Work 9).

@@ -90,42 +90,33 @@ pub(crate) fn read_error<H: File, P: Primitives>(pool: &Pool<H, P>, e: StoreErro
 }
 
 /// Pin `key` holding nothing (§5.3: "A reader's hold includes no page read"):
-/// the pin may load and wait. `Unmapped` is damage, XX001: `named` says what
-/// the page is to the tree (§5.4 "What a pin finds"; §9.2).
+/// the pin may load and wait. `Unmapped` is damage, XX001, for a caller in a
+/// quiet store (`check.rs`): no operation has freed the page since it was named
+/// (§5.4 "What a pin finds"; §9.2).
 pub(super) fn pin<'p, H: File, P: Primitives>(
     pool: &'p Pool<H, P>,
     key: PageKey,
-    named: &str,
 ) -> Result<Pin<'p, H, P>, StoreError> {
     match pool.pin_page(key, &Hold::nothing())? {
         PinOutcome::Pinned(p) => Ok(p),
-        PinOutcome::Unmapped => Err(unmapped(key, named)),
+        PinOutcome::Unmapped => Err(lpid::unmapped(key)),
     }
 }
 
-/// [`pin`] of a page of the tree whose root's name `root` gave the LPID `x`:
-/// a drop may have freed the page meanwhile, so one that is unmapped is damage
-/// only if the name still holds (§6.8 "Root names"; card A-7b-N). `None` if it
-/// does not: the next descent finds the tree gone.
-fn pin_named<'p, H: File, P: Primitives>(
+/// Pin the root `key`, whose LPID `x` the name `root` gave, holding nothing: a
+/// drop may have freed it meanwhile, so one that is unmapped is damage only if
+/// the name still holds (§6.8 "Root names"; card A-7b-N). `None` if it does not:
+/// the next descent finds the tree gone.
+fn pin_root<'p, H: File, P: Primitives>(
     pool: &'p Pool<H, P>,
     key: PageKey,
-    named: &str,
     (root, x): (Root<'_, P>, u64),
 ) -> Result<Option<Pin<'p, H, P>>, StoreError> {
     match pool.pin_page(key, &Hold::nothing())? {
         PinOutcome::Pinned(p) => Ok(Some(p)),
         PinOutcome::Unmapped if !root.still(x) => Ok(None),
-        PinOutcome::Unmapped => Err(unmapped(key, named)),
+        PinOutcome::Unmapped => Err(lpid::unmapped(key)),
     }
-}
-
-/// The damage a pin found: `key`, which the tree references, is unmapped.
-fn unmapped(key: PageKey, named: &str) -> StoreError {
-    StoreError::Corrupt(format!(
-        "the tree's {named} {key:?} is unmapped: a pin that finds a referenced LPID unmapped has \
-         found damage (S-STORE §5.4, §9.2)"
-    ))
 }
 
 /// A page-parsing error, named by the page it was found in (PLAN-v3 §6.1:
@@ -223,9 +214,9 @@ fn once<H: File, P: Primitives>(
     events: Events<'_>,
     mut bound: Option<&mut Bound>,
 ) -> Result<Rooted<Option<EntryPair>>, StoreError> {
-    // The page a restart pinned cold, kept until the next descent has pinned
-    // that page again or passed it (§5.4's path term).
-    let mut cold: Option<Pin<H, P>> = None;
+    // What a restart keeps of the page it found cold, until the next descent
+    // has pinned that page again or passed it (§5.4's path term).
+    let mut cold: Option<lpid::Cold<H, P>> = None;
     loop {
         // R2: the bound, then the root, pinned holding nothing and latched.
         // The block ends the root's pin with the descent.
@@ -239,7 +230,7 @@ fn once<H: File, P: Primitives>(
         };
         let found = {
             let root_key = lpid::key(pool, x, iter::empty(), || "the tree's root".into())?;
-            let Some(root_pin) = pin_named(pool, root_key, "root", (root, x))? else {
+            let Some(root_pin) = pin_root(pool, root_key, (root, x))? else {
                 continue;
             };
             let root_latch = root_pin.latch_shared()?;
@@ -248,7 +239,14 @@ fn once<H: File, P: Primitives>(
                 continue;
             }
             roots::sound(&root_latch, root_latch.is_freed(), root_key)?;
-            level(root_latch, pool, key, 1, h_max, bound.as_deref_mut())
+            level(
+                root_latch,
+                pool,
+                key,
+                (1, h_max),
+                bound.as_deref_mut(),
+                cold.as_ref(),
+            )
         };
         // The descent has ended, and with it every latch and pin of it but the
         // cold page's: that pin goes before any other is taken.
@@ -259,7 +257,9 @@ fn once<H: File, P: Primitives>(
                 // R3: every latch and pin of the descent is released, and
                 // nothing is held when the page is read: the event says so.
                 fire!(events, ReaderRestart { cold: cold_page });
-                cold = pin_named(pool, cold_page, "child", (root, x))?;
+                // One that is unmapped by now may have been merged away: the
+                // next descent judges it (`lpid.rs`, N5).
+                cold = Some(lpid::Cold::pin(pool, cold_page)?);
             }
         }
     }
@@ -271,14 +271,16 @@ fn once<H: File, P: Primitives>(
 /// page's header is parsed once, here, under the latch; the [`Body`] borrows
 /// `g`, so it ends before `g` is released. The caller owns the page's pin and keeps
 /// it until this call returns, so every ancestor's pin lives while the pages
-/// below it are read: at most the tree's height (§5.4's path term).
+/// below it are read: at most the tree's height (§5.4's path term). `cold` is
+/// what the last restart keeps: a child that is not resident and that it found
+/// unmapped is judged here, under `g` (`lpid.rs`, N5).
 fn level<H: File, P: Primitives>(
     g: SharedGuard<'_, H, P>,
     pool: &Pool<H, P>,
     key: &[u8],
-    depth: u32,
-    h_max: u32,
+    (depth, h_max): (u32, u32),
     mut bound: Option<&mut Bound>,
+    cold: Option<&lpid::Cold<'_, H, P>>,
 ) -> Result<Descent, StoreError> {
     let named = g.key();
     let body = Body::parse(&g).map_err(|e| damaged(named, e))?;
@@ -332,12 +334,18 @@ fn level<H: File, P: Primitives>(
                         format!("page {named:?}: cell {cell_index}")
                     })?;
                     drop(g);
-                    level(child_latch, pool, key, next_depth, h_max, bound)
+                    level(child_latch, pool, key, (next_depth, h_max), bound, cold)
                 }
                 // Not resident, a page being loaded included (§5.4 "The
                 // load"): return up the recursion, which releases every latch
                 // and pin, before anything is pinned.
-                None => Ok(Descent::Cold(child_key)),
+                None => {
+                    // While this page, which names the child, is latched.
+                    if let Some(cold) = cold {
+                        cold.judge(pool, child_key)?;
+                    }
+                    Ok(Descent::Cold(child_key))
+                }
             }
         }
     }

@@ -69,7 +69,8 @@
 //!   referenced LPID unmapped has found damage (XX001, §9.2)"): the restart
 //!   releases the path's latches and the gate, then `pin_page`s the page with
 //!   [`Hold::nothing`], which may load or wait for a pending flip itself; an
-//!   unmapped LPID is `Corrupt`. Tests `reader_restarts_on_cold_child` (the
+//!   LPID that is unmapped is judged by the retry, under the parent's latch
+//!   (`lpid.rs`, N5; card A-7b-N-COLD). Tests `reader_restarts_on_cold_child` (the
 //!   reader's), `writer_restarts_on_cold_child` (card A-4a-C's rework: the
 //!   root is free at the load the restart publishes, and the kept pin holds
 //!   the page at `RestartPinned`), `insert_refuses_an_unmapped_cold_child`
@@ -158,21 +159,21 @@ pub(crate) struct Held<'o, H: File, P: Primitives> {
     pub(super) depth: u32,
 }
 
-/// The page a restart pinned cold (card A-4a-C, Work 2; §5.4's path term):
-/// its pin, which names the page ([`Pin::key`]), and the depth the descent
-/// found it at; the pin lasts until the retry's descent has latched a page at
-/// that depth.
+/// The page a restart found cold (card A-4a-C, Work 2; §5.4's path term): its
+/// pin, or its MapLeaf's if it was unmapped then ([`lpid::Cold`]; card
+/// A-7b-N-COLD), and the depth the descent found it at; the pin lasts until the
+/// retry's descent has latched a page at that depth.
 pub(crate) struct Cold<'o, H: File, P: Primitives> {
     /// The depth the descent found the page at.
     pub(super) depth: u32,
-    /// The cold page's pin.
-    pub(super) pin: Pin<'o, H, P>,
+    /// The cold page.
+    pub(super) page: lpid::Cold<'o, H, P>,
 }
 
 impl<H: File, P: Primitives> Cold<'_, H, P> {
     /// The cold page's key.
     pub(super) fn key(&self) -> PageKey {
-        self.pin.key()
+        self.page.key()
     }
 }
 
@@ -492,9 +493,12 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     ///   7.28: one restart pins every MapLeaf its retry needs);
     /// - `ColdPage`: the page is pinned with [`Pool::pin_page`] made holding
     ///   nothing, which may load it or wait for a pending flip itself, and
-    ///   the pin is kept as the cold pin, replacing any it kept; an unmapped
-    ///   LPID is damage (XX001) if the root's name still holds, and otherwise
-    ///   the retry finds the tree gone (§6.8 "Root names"; card A-7b-N);
+    ///   the pin is kept as the cold pin, replacing any it kept. An unmapped
+    ///   root is damage (XX001) if its name still holds, and otherwise the
+    ///   retry finds the tree gone (§6.8 "Root names"; card A-7b-N). Another
+    ///   unmapped page may have been merged away: the retry judges it, here,
+    ///   before the path is let go, if its parent still names it and it is not
+    ///   resident (`lpid.rs`, N5; card A-7b-N-COLD);
     /// - `ColdMapLeaf(i)`: the same for `MapLeaf(i)`, its pin kept with the
     ///   dirty-MapLeaf pins; a MapLeaf of an existing page that was never
     ///   made is an engine invariant violation.
@@ -514,6 +518,11 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
                 self.restarts.saturating_add(1)
             )));
         }
+        let cause = cause.into();
+        // Before the parent that names the page is let go (`lpid.rs`, N5).
+        if let (Cause::ColdPage { key, .. }, Some(cold)) = (&cause, self.cold.as_ref()) {
+            cold.page.judge(self.pool, *key)?;
+        }
         self.restarts = self.restarts.saturating_add(1);
         // The path first, so the gate goes after the last latch (§5.6
         // "Acquisition") and `GateReleased` finds the thread holding the
@@ -526,7 +535,6 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             }
         );
         self.gate = None;
-        let cause = cause.into();
         #[cfg(feature = "test-hooks")]
         let reported = reported(&cause);
         fire!(
@@ -565,23 +573,21 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             Cause::ColdPage { key, depth } => {
                 // Holding nothing: the pin may load the page, and waits for a
                 // pending flip itself (§5.4 "The load").
-                let pin = match self.pool.pin_page(key, &Hold::nothing())? {
-                    PinOutcome::Pinned(p) => p,
-                    // A drop may have freed the page since the path was let
-                    // go, the root or a child: the name first (§6.8).
-                    PinOutcome::Unmapped if self.root.is_some_and(|(r, x)| !r.still(x)) => {
-                        return Ok(Progress::Retry);
+                // The one cold pin a thread keeps (§5.4's path term): the
+                // last one goes before the next is taken.
+                self.cold = None;
+                let page = lpid::Cold::pin(self.pool, key)?;
+                // A root has no parent to ask again: its name says whether a
+                // drop has freed it (§6.8 "Root names").
+                if let (lpid::Cold::Unmapped { .. }, Some((root, x))) = (&page, self.root)
+                    && key == PageKey::Lpid(x)
+                {
+                    if root.still(x) {
+                        return Err(lpid::unmapped(key));
                     }
-                    PinOutcome::Unmapped => {
-                        return Err(StoreError::Corrupt(format!(
-                            "the tree's page {key:?}, which its parent names, is unmapped: a \
-                             pin that finds a referenced LPID unmapped has found damage \
-                             (S-STORE §5.4, §9.2)"
-                        )));
-                    }
-                };
-                // The one cold pin a thread keeps (§5.4's path term).
-                self.cold = Some(Cold { depth, pin });
+                    return Ok(Progress::Retry);
+                }
+                self.cold = Some(Cold { depth, page });
             }
             Cause::ColdMapLeaf(index) => {
                 let key = PageKey::MapLeaf(index);

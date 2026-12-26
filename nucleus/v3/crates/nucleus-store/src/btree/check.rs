@@ -159,7 +159,7 @@ pub(super) fn walk<H: File, P: Primitives>(
         let mut chains: Vec<ChainRef> = Vec::new();
         // One page at a time: pinned holding nothing (the load is checked,
         // §3.3), latched shared, read, and both released before the next.
-        let pin = pin(pool, named, "page")?;
+        let pin = pin(pool, named)?;
         // What names the root is not an inner page (§6.8).
         let by = || "the page that led here".to_string();
         if depth > 1 {
