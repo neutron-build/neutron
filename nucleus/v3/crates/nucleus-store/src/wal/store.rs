@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use nucleus_env::{Env, File};
 
-use crate::buf::{BroadcastOnDrop, Hold, MarkOnDrop, Pool, Waiters};
+use crate::buf::{BroadcastOnDrop, Hold, Joiner, MarkOnDrop, Pool, Waiters};
 use crate::ckpt::{CommitSide, WalCut};
 use crate::poison::Context;
 use crate::store::StoreError;
@@ -104,7 +104,7 @@ where
             opts.w_buf,
         )?;
         let writer = Arc::new(writer.in_store(Arc::clone(pool.poison())));
-        pool.join_broadcast(Arc::clone(&writer) as Arc<dyn Waiters>)?;
+        pool.join_broadcast(Joiner::Wal, Arc::clone(&writer) as Arc<dyn Waiters>)?;
         Ok(StoreWal {
             pool,
             writer,

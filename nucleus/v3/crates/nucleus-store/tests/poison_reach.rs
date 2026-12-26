@@ -28,6 +28,8 @@
 //! - `broadcast_reaches_map_phase`: step 2's map phase asleep on the
 //!   MapInner's latch that it takes for the last image's ref (card A-7b).
 //!   Mutants IMAGE-REF-UNCHECKED, WALK-MISSES-CELLS.
+//! - `broadcast_reaches_each_joiner`: a waiter of each of the two joiners outside
+//!   the pool (card T-0). Mutant JOINER-SKIPPED, for each of the two.
 
 use nucleus_store_testkit as harness;
 mod wb_support;
@@ -39,11 +41,12 @@ use harness::{Bounds, EXHAUSTIVE, Explore, FLOOR_EXECUTIONS, Harness, Shuttle, c
 use nucleus_store::StoreError;
 use nucleus_store::btree::BTree;
 use nucleus_store::buf::{
-    CreateOutcome, FrameId, FrameState, HeldPage, Hold, HookPoint, PageKey, PinOutcome, Pool,
-    PoolConfig,
+    CreateOutcome, FrameId, FrameState, HeldPage, Hold, HookPoint, Joiner, PageKey, PinOutcome,
+    Pool, PoolConfig, Waiters,
 };
 use nucleus_store::page::Kind;
-use nucleus_store::poison::Sqlstate;
+use nucleus_store::poison::{Poison, Sqlstate};
+use nucleus_store::sync::{Condvar, Mutex};
 use wb_support::ckpt::ckpt_fixture;
 use wb_support::drive::{s3_make_mapleaf, s3_new_page};
 use wb_support::file::WbFile;
@@ -638,6 +641,71 @@ fn broadcast_reaches_map_phase() {
         "broadcast_reaches_map_phase",
         0xA4F2_0004,
         map_phase::<Shuttle>,
+    )
+    .unwrap();
+}
+
+// -------------------------------------------------- the joiners of the broadcast
+
+/// A wait queue outside the pool. Nothing but the broadcast ever ends a wait there.
+struct Queue<H: Harness> {
+    mark: Arc<Poison<H>>,
+    asleep: Mutex<H, u32>,
+    woken: Condvar<H>,
+}
+
+impl<H: Harness> Queue<H> {
+    fn wait(&self) -> Result<(), StoreError> {
+        let mut asleep = self.asleep.lock()?;
+        *asleep += 1;
+        loop {
+            self.mark.check()?;
+            asleep = self.woken.wait(asleep)?;
+        }
+    }
+}
+
+impl<H: Harness> Waiters for Queue<H> {
+    fn wake(&self) {
+        self.woken.notify_all_under(&self.asleep);
+    }
+}
+
+/// A waiter of each joiner, which sleeps before the poison or races it.
+fn joiners<H: Harness>() -> Result<(), String> {
+    let pool = Arc::new(plain_pool::<H>()?);
+    let queue = || {
+        Arc::new(Queue::<H> {
+            mark: Arc::clone(pool.poison()),
+            asleep: Mutex::new(0),
+            woken: Condvar::new(),
+        })
+    };
+    let mut waiters = Vec::new();
+    for who in [Joiner::Txn, Joiner::Wal] {
+        let q = queue();
+        pool.join_broadcast(who, Arc::clone(&q) as Arc<dyn Waiters>)
+            .map_err(said)?;
+        let again = pool.join_broadcast(who, queue());
+        require(
+            matches!(again, Err(StoreError::Invalid(_))),
+            format!("{who:?} joined twice"),
+        )?;
+        waiters.push((who, H::spawn(move || q.wait())));
+    }
+    let _ = pool.fail_stop(StoreError::Internal("the test's own".into()), ());
+    for (who, w) in waiters {
+        refused(&format!("{who:?}'s waiter"), H::join(w)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn broadcast_reaches_each_joiner() {
+    run(
+        "broadcast_reaches_each_joiner",
+        0xA4F2_0005,
+        joiners::<Shuttle>,
     )
     .unwrap();
 }
