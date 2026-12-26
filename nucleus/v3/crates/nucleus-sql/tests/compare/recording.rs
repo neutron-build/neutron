@@ -105,9 +105,9 @@ pub fn judge(recorded: &Recorded, ours: &Result<Answer, String>) -> Verdict {
             When::AsWritten => ours == recorded.fenced,
             When::Refuses(..) | When::NoKernel(..) => refused == Some(n),
             When::Another(part) => {
-                [&our, &code(&recorded.fenced)]
+                [&ours.error, &recorded.fenced.error]
                     .iter()
-                    .all(|code| code.starts_with("22"))
+                    .all(|error| error.as_ref().is_some_and(intended::of_a_value))
                     && intended::holds(case, part)
             }
             When::Overflow => {

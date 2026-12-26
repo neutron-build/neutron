@@ -386,6 +386,33 @@ pub const FORMS: &[(&str, &str, usize)] = &[
     ("numeric", "abs(floor({numeric}) - ceil({numeric}))", 1),
     ("numeric", "(sign({numeric}) * {float8}::numeric)", 1),
     ("int4", "(scale({numeric}) - min_scale({numeric}))", 1),
+    ("numeric", "sqrt(abs({numeric}))", 2),
+    ("numeric", "exp(mod({numeric}, 50))", 2),
+    ("numeric", "ln(abs({numeric}) + 0.5)", 2),
+    ("numeric", "log(abs({numeric}))", 1),
+    ("numeric", "log(3.0, abs({numeric}) + {bool}::int4)", 1),
+    ("numeric", "(abs({numeric}) ^ mod({numeric}, 7))", 2),
+    ("numeric", "({numeric}::numeric ^ mod({int4}, 12))", 2),
+    ("numeric", "power(1.0000001, {int4})", 1),
+    ("numeric", "log10({int8} * {int8} + 1.5)", 2),
+    ("numeric", "pow({numeric}, 3)", 2),
+    (
+        "numeric",
+        "(numeric_ln(1.5 + abs({int4})) - numeric_sqrt(abs({numeric})))",
+        1,
+    ),
+    (
+        "numeric",
+        "(numeric_log(7, 2 + abs({int4})) * numeric_exp(mod({int4}, 9)))",
+        1,
+    ),
+    ("numeric", "numeric_power(0.5, mod({int4}, 40))", 1),
+    ("numeric", "factorial(mod({int8}, 60))", 1),
+    ("numeric", "gcd({numeric}, {int8} * 0.25)", 1),
+    ("numeric", "lcm(round({numeric}, 3), 7.5)", 1),
+    ("int4", "width_bucket({numeric}, -2.5, {int4} + 0.5, 7)", 1),
+    ("int4", "hash_numeric({numeric} * 10)", 1),
+    ("int8", "hash_numeric_extended({numeric}, {int8})", 1),
 ];
 
 /// Whole statements that the tree of `case.rs` has no part for: the name, the tables whose columns
@@ -2181,7 +2208,7 @@ impl<'a> Generator<'a> {
     fn settled(engine: &Engine, statement: &Statement) -> bool {
         let raises = |side: &Statement| {
             let ours = engine.ask(&side.case());
-            ours.is_ok_and(|ours| ours.error.is_some_and(|(code, _)| code.starts_with("22")))
+            ours.is_ok_and(|ours| ours.error.as_ref().is_some_and(crate::intended::of_a_value))
         };
         !statement.sides().iter().any(raises)
     }

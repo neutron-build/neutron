@@ -32,7 +32,7 @@ pub enum When {
     /// The engine refuses with this SQLSTATE and a message that begins so, and the statement
     /// [`holds`] one of these. A refusal of any other statement is a difference.
     Refuses(&'static str, &'static str, &'static [&'static str]),
-    /// The engine and 17.11 for the fenced statement both raise an error of a value (class 22),
+    /// The engine and 17.11 for the fenced statement both raise an error [`of_a_value`],
     /// and the statement holds this.
     Another(&'static str),
     /// The engine raises an error of a value (class 22), and 17.11 for the fenced statement the
@@ -53,10 +53,11 @@ pub fn holds(case: &Case, part: &str) -> bool {
 }
 
 /// Whether the types of literals are open: an operator stands between two of them, a call is given
-/// one, or a query's output is one. 17.11's rules then pick the function, mostly a text's, whatever
-/// the statement was written for. The one operator before a literal is a float8's, which all have
-/// their kernels but `||/`.
+/// one, or a query's output is one; a CASE that ends with one counts as one. 17.11's rules then
+/// pick the function, mostly a text's, whatever the statement was written for. The one operator
+/// before a literal is a float8's, which all have their kernels but `||/`.
 fn untyped(sql: &str) -> bool {
+    let sql = &sql.replace("' END", "'").replace("NULL END", "NULL");
     let words: Vec<&str> = sql.split(' ').collect();
     let begins = |word: &str| word.starts_with('\'') || word.starts_with("NULL");
     let ends = |word: &str| word.ends_with('\'') || word.ends_with("NULL");
@@ -95,6 +96,13 @@ pub fn sums_before(sql: &str) -> bool {
         let names = ["sum(", "avg(", "count(", "max(", "min(", "bool_", "every("];
         names.iter().any(|name| rest.contains(name))
     })
+}
+
+/// Whether an error is of a value: of class 22, or that of a cast of NaN or an infinity, for which
+/// 17.11 has 0A000.
+pub fn of_a_value((code, message): &(String, String)) -> bool {
+    let casts = ["cannot convert NaN to ", "cannot convert infinity to "];
+    code.starts_with("22") || code == "0A000" && casts.iter().any(|of| message.starts_with(of))
 }
 
 /// The line by which the engine may refuse this statement with this SQLSTATE and message.
