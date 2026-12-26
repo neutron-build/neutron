@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ckpt_support::disk::{LogEnv, Note, Op as Did, When};
-use ckpt_support::known::check_log;
+use ckpt_support::known::{Known, check_log};
 use ckpt_support::work::{BOOT, Ckpt, SEG, W_BUF, Work, oracle};
 use ckpt_support::{in_parallel, lock, said};
 use nucleus_env::{EnvError, MemEnv};
 use nucleus_store::StoreError;
 use nucleus_store::btree::BTree;
-use nucleus_store::buf::Hold;
+use nucleus_store::buf::{Hold, Restart};
 use nucleus_store::ckpt::{CkptPoint, CommitSide, WalCut};
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
@@ -251,6 +251,41 @@ fn a_forgotten_commit_is_an_error() {
     work.side.wal.applied(2).unwrap();
     let e = work.side.wal.cut(1).unwrap_err();
     assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
+}
+
+/// The flip ends its announcement: a commit appended after it, once the
+/// frontier has passed it, is forgotten again, as a flip below it shows. Else
+/// each commit would stay, about 40 bytes, until the next flip (card
+/// A-7c-B-F2; mutant FLIPPING-STAYS).
+#[test]
+fn applied_forgets_again_after_a_flip() {
+    let (_, work, _) = store(1);
+    let wal = &work.side.wal;
+    for _ in 0..3 {
+        work.commit(false).unwrap();
+    }
+    wal.writer().flip_begins().unwrap();
+    // Announced: nothing is forgotten, so the flip can name commit 3.
+    wal.applied(3).unwrap();
+    wal.cut(2).unwrap();
+    for _ in 0..2 {
+        work.commit(false).unwrap();
+    }
+    wal.applied(5).unwrap();
+    let e = wal.cut(3).unwrap_err();
+    assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
+}
+
+/// With two committers an ack may be reported after a later one's: what was
+/// acknowledged is the highest, not the last (card A-7c-B-F2; mutant
+/// KNOWN-LAST-ACK).
+#[test]
+fn the_judge_keeps_the_highest_ack() {
+    let mut known = Known::default();
+    for ts in [1, 3, 2] {
+        known.step(&Did::Note(Note::Acked(ts)));
+    }
+    assert_eq!(known.acked, 3);
 }
 
 // ---------------------------------------------------------------------
@@ -799,5 +834,45 @@ fn a_panic_leaves_the_mark() {
         ckpt.checkpoint().unwrap_err();
         let more = env.ops()[from..].iter().filter(|o| o.acts()).count();
         assert!(more <= 1, "{op}: {more} calls after a panic");
+    }
+}
+
+/// §9.2 "No logical failures": whatever the ts source fails with, the store has
+/// failed once `append_commit` returns, as its text says. A class that marks
+/// nothing (22023, 54000, 55000) and a restart become XX000; the others keep
+/// their class (card A-7c-B-F1). Mutants TS-ERROR-UNMARKED, TS-STOP-UNMARKED,
+/// TS-RESTART-UNMARKED.
+#[test]
+fn any_error_of_the_ts_source_stops_the_store() {
+    use Sqlstate::{DiskFull, InternalError, OutOfMemory};
+    use StoreError::Stopped;
+    type Error = fn() -> StoreError;
+    let errors: [(Error, Sqlstate); 9] = [
+        (|| StoreError::Parameter("x".into()), InternalError),
+        (|| StoreError::KeyTooLarge(1), InternalError),
+        (|| Stopped(Sqlstate::InvalidParameterValue), InternalError),
+        (|| Stopped(Sqlstate::ProgramLimitExceeded), InternalError),
+        (
+            || Stopped(Sqlstate::ObjectNotInPrerequisiteState),
+            InternalError,
+        ),
+        (|| StoreError::Restart(Restart::FlipPending), InternalError),
+        (|| StoreError::Internal("x".into()), InternalError),
+        (|| StoreError::OutOfMemory("x".into()), OutOfMemory),
+        (|| Stopped(DiskFull), DiskFull),
+    ];
+    for (error, class) in errors {
+        let (env, work, ckpt) = store(1);
+        work.commit(true).unwrap();
+        let (from, before) = (env.ops().len(), work.pool.broadcast_count());
+        let rec = commit(99, &[1; 9]);
+        let e = work.side.wal.append_commit(&rec, || Err(error()));
+        let e = e.expect_err("the ts source failed");
+        assert_eq!(e.sqlstate(), class, "{e:?}");
+        assert_eq!(work.pool.poison().class(), Some(class), "{e:?}");
+        assert!(work.pool.broadcast_count() > before, "{e:?}: no broadcast");
+        all_refused(&work, &ckpt, class, &format!("{e:?}"));
+        let acts = env.ops()[from..].iter().filter(|o| o.acts()).count();
+        assert_eq!(acts, 0, "{e:?}: calls after the failure");
     }
 }

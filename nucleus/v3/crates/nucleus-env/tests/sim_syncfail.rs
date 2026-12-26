@@ -329,6 +329,7 @@ fn sync_fail_loses_names() {
     let mut s = sim(4, NONE);
     life(&mut s, |env| {
         env.create_dir("wal")?;
+        env.sync_dir("")?;
         for n in ["wal/a", "wal/b"] {
             env.open(n, OpenMode::CreateNew)?;
         }
@@ -728,7 +729,10 @@ fn sync_fail_model() {
     for seed in 0..100u64 {
         let keep = seed % 4 == 3;
         let mut s = sim(seed, if keep { KEEP } else { NONE });
-        life(&mut s, |env| env.create_dir("wal"));
+        life(&mut s, |env| {
+            env.create_dir("wal")?;
+            env.sync_dir("")
+        });
         let mut r = Rng::new(seed ^ 0x5F);
         let mut state = Mutex::new((Model::default(), Rng::new(seed ^ 0xF5)));
         for l in 0..10 {

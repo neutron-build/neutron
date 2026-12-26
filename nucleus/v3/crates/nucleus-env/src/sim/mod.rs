@@ -41,8 +41,9 @@
 //!   `Drop` is a yield point and then one atomic step on the `SimDisk`
 //!   (a crashed operation never executes); `Read` refusals and E-PATH
 //!   errors come before the yield; disk failures map to the A-1a error
-//!   variants, never to `Crashed`; the namespace is S-STORE §2's layout
-//!   (root files, `wal`, files in `wal/`); a handle names its file by
+//!   variants, never to `Crashed`; the namespace is the root and one
+//!   level of directories in it, by any name (S-STORE §2, §2.3), each of
+//!   which is an entry that can be lost (card A-1-SIMDIR); a handle names its file by
 //!   `FileId`, never its path (E-HANDLE); locks live on a per-life table
 //!   keyed by `FileId`, so a crash releases every lock; the clock is
 //!   virtual and `rand` draws from a per-life stream; every stream is
