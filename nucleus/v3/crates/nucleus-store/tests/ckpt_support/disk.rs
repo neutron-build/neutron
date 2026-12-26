@@ -44,6 +44,7 @@ pub enum Op {
     CreateDir(String),
     Create(String, usize),
     Rename(String, String),
+    Remove(String),
     /// The syncs, each with the length of the log when it began.
     SyncDir(String, usize),
     Write(usize, u64, Vec<u8>),
@@ -338,8 +339,15 @@ impl Env for LogEnv {
         Ok(())
     }
 
-    fn remove(&self, _path: &str) -> Result<(), EnvError> {
-        panic!("a store removes no file")
+    fn remove(&self, path: &str) -> Result<(), EnvError> {
+        // S-STORE §14 step 5: an open takes segments away; no store removes else.
+        assert!(parent(path).starts_with("wal-"), "{path} is removed");
+        enter(&self.log, "remove", true)?;
+        self.inner.remove(path)?;
+        let mut l = lock(&self.log);
+        l.names.remove(path).unwrap();
+        l.ops.push(Op::Remove(path.into()));
+        Ok(())
     }
 
     fn exists(&self, path: &str) -> Result<bool, EnvError> {
@@ -463,7 +471,21 @@ enum Loose {
     SetLen(usize, u64),
     /// The entry `to` for a file, and the entry it leaves, if it was renamed.
     Entry(usize, Option<String>, String),
+    /// The entry of a file that was removed.
+    Gone(String),
     Dir(String),
+}
+
+impl Loose {
+    /// The directory entries it changes.
+    fn entries(&self) -> impl Iterator<Item = &String> {
+        let (one, other) = match self {
+            Loose::Entry(_, from, to) => (Some(to), from.as_ref()),
+            Loose::Gone(name) => (Some(name), None),
+            _ => (None, None),
+        };
+        one.into_iter().chain(other)
+    }
 }
 
 /// What of the unsynced operations a crash state keeps.
@@ -521,7 +543,7 @@ fn covers(sync: &Op, l: &Loose, when: usize) -> bool {
         (Op::SyncData(id, from), Loose::Write(i, ..)) => (i == id, from),
         (Op::SyncAll(id, from), Loose::Write(i, ..) | Loose::SetLen(i, _)) => (i == id, from),
         (Op::SyncDir(d, from), Loose::Entry(_, _, to)) => (parent(to) == d, from),
-        (Op::SyncDir(d, from), Loose::Dir(name)) => (parent(name) == d, from),
+        (Op::SyncDir(d, from), Loose::Dir(name) | Loose::Gone(name)) => (parent(name) == d, from),
         _ => return false,
     };
     of && when < *from
@@ -548,6 +570,10 @@ impl Crash {
                 self.names.insert(to.clone(), id);
                 self.loose
                     .push(Loose::Entry(id, Some(from.clone()), to.clone()));
+            }
+            Op::Remove(name) => {
+                self.names.remove(name).unwrap();
+                self.loose.push(Loose::Gone(name.clone()));
             }
             Op::Write(id, off, bytes) => self.loose.push(Loose::Write(*id, *off, bytes.clone())),
             Op::SetLen(id, len) => self.loose.push(Loose::SetLen(*id, *len)),
@@ -605,11 +631,12 @@ impl Crash {
                     }
                 }
                 (Loose::SetLen(id, _), Loose::SetLen(new, _)) if id == new => {}
-                (Loose::Entry(_, from, to), Loose::Entry(_, a, b))
-                    if [Some(to), from.as_ref()]
-                        .into_iter()
-                        .flatten()
-                        .all(|n| n == b || Some(n) == a.as_ref()) => {}
+                (Loose::Entry(..) | Loose::Gone(_), Loose::Entry(..) | Loose::Gone(_))
+                    if l.entries().all(|n| newer.entries().any(|m| m == n)) => {}
+                // Of a rename onto a name that is gone, the old name's end is left.
+                (Loose::Entry(_, Some(from), to), Loose::Gone(gone)) if to == gone => {
+                    keep(Loose::Gone(from.clone()));
+                }
                 _ => keep(l),
             }
         }
@@ -627,8 +654,17 @@ impl Crash {
                 }
                 self.entries.insert(to.clone(), *id);
             }
+            Loose::Gone(name) => {
+                self.entries.remove(name);
+            }
             Loose::Dir(d) => self.dirs.push(d.clone()),
         }
+    }
+
+    /// How many removals are not synced.
+    pub fn removals(&self) -> usize {
+        let gone = |l: &&Loose| matches!(l, Loose::Gone(_));
+        self.loose.iter().filter(gone).count()
     }
 
     /// How many operations are not synced.

@@ -232,13 +232,13 @@ where
 
     // From here on the open writes.
     let unread = header.unread();
-    let _fenced = header.begin_writes(&**env, &meta)?;
+    let fenced = header.begin_writes(&**env, &meta)?;
 
     // Step 4.
-    let replayed = wal.replay(&**env, &pool, &directory)?;
+    let replayed = wal.replay(&**env, &pool, &directory, &fenced)?;
 
     // Step 5.
-    let start = wal.truncate(&**env)?;
+    let start = wal.truncate(&**env, &fenced)?;
 
     // Step 8. Step 6 has nothing to resume; step 7 is card A-8's.
     let pool = Arc::new(pool);

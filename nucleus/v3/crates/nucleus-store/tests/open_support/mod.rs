@@ -693,6 +693,11 @@ where
         }
     }
 
+    /// Where the record of commit `ts` ends.
+    pub fn end_of(&self, ts: u64) -> u64 {
+        lock(&self.book).ends[&ts]
+    }
+
     pub fn frontier(&self) -> u64 {
         lock(&self.book).frontier
     }

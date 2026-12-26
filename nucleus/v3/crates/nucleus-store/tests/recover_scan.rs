@@ -789,7 +789,7 @@ fn what_a_truncation_leaves() {
             let before = s.disk.restart();
             let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
             judge(&p, &s.puts, valid);
-            let got = p.whole().unwrap().truncate(&s.disk).unwrap();
+            let got = p.whole().unwrap().truncate_for_tests(&s.disk).unwrap();
             assert_eq!(got, start_of(&s, &m, valid), "{end:?} {n} {later}");
             assert_eq!(s.disk.loose(), 0, "{end:?}: not synced");
             truncated(&before, &s.disk, 0, valid);
@@ -841,7 +841,7 @@ fn a_valid_end_at_a_segments_start() {
         let before = disk.restart();
         let p = pass1(&disk, &m, NO_LIMIT).unwrap();
         judge(&p, &s.puts, S);
-        let got = p.whole().unwrap().truncate(&disk).unwrap();
+        let got = p.whole().unwrap().truncate_for_tests(&disk).unwrap();
         assert_eq!(got, start_of(&s, &m, S));
         assert_eq!(disk.loose(), 0);
         truncated(&before, &disk, m.wal_start_lsn, S);
@@ -863,7 +863,7 @@ fn a_truncation_cut_and_cut_again() {
                 let disk = s.disk.restart();
                 disk.die_in(cut);
                 let p = pass1(&disk, &m, NO_LIMIT).unwrap();
-                let done = p.whole().unwrap().truncate(&disk);
+                let done = p.whole().unwrap().truncate_for_tests(&disk);
                 assert_eq!(done.is_err(), disk.is_dead());
                 for turn in 0..60 {
                     let left = disk.cut(|_, _| keep(&mut rng, turn));
@@ -871,14 +871,14 @@ fn a_truncation_cut_and_cut_again() {
                     let p = pass1(&left, &m, NO_LIMIT).unwrap();
                     moved += u64::from(p.end != valid);
                     left.die_in(rng.below(9) as usize);
-                    let _ = p.whole().unwrap().truncate(&left);
+                    let _ = p.whole().unwrap().truncate_for_tests(&left);
                     let last = left.cut(|_, _| keep(&mut rng, turn));
                     let p = pass1(&last, &m, NO_LIMIT).unwrap();
                     moved += u64::from(p.end != valid);
                     if p.end == valid {
                         let before = last.restart();
                         judge(&p, &s.puts, valid);
-                        let got = p.whole().unwrap().truncate(&last).unwrap();
+                        let got = p.whole().unwrap().truncate_for_tests(&last).unwrap();
                         assert_eq!(got, start_of(&s, &m, valid));
                         truncated(&before, &last, 0, valid);
                     }
@@ -921,7 +921,7 @@ fn zeros_complete_no_torn_record() {
 
         s.disk.die_in(cut);
         let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
-        let done = p.whole().unwrap().truncate(&s.disk);
+        let done = p.whole().unwrap().truncate_for_tests(&s.disk);
         let left = s.disk.cut(|_, _| Kept::Pieces(pieces));
         let p = pass1(&left, &meta0(), NO_LIMIT).unwrap();
         judge(&p, &s.puts, valid);
@@ -938,7 +938,7 @@ fn a_failed_act_gives_no_start() {
             let (s, valid) = cut_wal(2, end, 2);
             s.disk.fail_in(n);
             let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
-            let done = p.whole().unwrap().truncate(&s.disk);
+            let done = p.whole().unwrap().truncate_for_tests(&s.disk);
             let acts = s.disk.acts();
             if acts.len() <= n {
                 assert!(done.is_ok());
@@ -955,7 +955,7 @@ fn a_failed_act_gives_no_start() {
     let (s, _) = cut_wal(2, End::Crc, 2);
     s.disk.spoil("list_dir", &dir().path(), 0);
     let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
-    assert!(p.whole().unwrap().truncate(&s.disk).is_err());
+    assert!(p.whole().unwrap().truncate_for_tests(&s.disk).is_err());
     assert_eq!(s.disk.acts(), Vec::<String>::new());
 }
 
@@ -966,7 +966,7 @@ fn a_short_file_keeps_its_length() {
     s.disk.forge(&seg(0), |b| b.truncate(valid as usize + 300));
     let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
     let before = s.disk.restart();
-    p.whole().unwrap().truncate(&s.disk).unwrap();
+    p.whole().unwrap().truncate_for_tests(&s.disk).unwrap();
     truncated(&before, &s.disk, 0, valid);
 }
 
@@ -1026,7 +1026,7 @@ fn the_boot_id() {
         m.epoch = ckpt_id as u32;
         m.boot_id = meta_boot;
         let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
-        let start = p.whole().unwrap().truncate(&s.disk).unwrap();
+        let start = p.whole().unwrap().truncate_for_tests(&s.disk).unwrap();
         assert_eq!(start.boot, want, "{ckpt_id} {meta_boot} {record:?}");
     }
 }

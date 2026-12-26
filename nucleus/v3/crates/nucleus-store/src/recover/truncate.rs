@@ -20,11 +20,13 @@
 //!   with a sync of its own, unless the walk stopped at the magic: no mix of
 //!   zeros and a wrong magic is a right one (mutant TRUNC-MAGIC-LATE).
 //!
-//! The caller has made the fence (§14 step 1), and the retire write after a
-//! fall-back (step 4a), before it calls.
+//! The fence (§14 step 1) comes first: [`Whole::truncate`] asks for the
+//! [`Fenced`] that only it gives out (A-7d-B2R-F1). The retire write after a
+//! fall-back (step 4a) is the caller's to make before it calls.
 
 use nucleus_env::{Env, File, OpenMode};
 
+use super::header::Fenced;
 use super::scan::Whole;
 use crate::meta::boot_id_older;
 use crate::store::StoreError;
@@ -69,14 +71,32 @@ impl Whole<'_> {
         Ok(())
     }
 
-    /// Truncates the WAL at the valid end, durably.
+    /// Truncates the WAL at the valid end, durably. `_fence` is the proof that
+    /// this open may write.
     ///
     /// # Errors
     /// [`StoreError::Env`], with the truncation in part done: the open fails
     /// and writes nothing more, and the next one ends its walk at the same
     /// place. [`StoreError::Corrupt`], before anything is written, for a tail in
     /// which no record fits.
-    pub fn truncate<E: Env>(self, env: &E) -> Result<WriterStart, StoreError> {
+    pub fn truncate<E: Env>(
+        self,
+        env: &E,
+        _fence: &Fenced<E::File>,
+    ) -> Result<WriterStart, StoreError> {
+        self.cut(env)
+    }
+
+    /// [`Whole::truncate`] of a WAL that has no page file (`test-hooks` only).
+    ///
+    /// # Errors
+    /// As [`Whole::truncate`].
+    #[cfg(feature = "test-hooks")]
+    pub fn truncate_for_tests<E: Env>(self, env: &E) -> Result<WriterStart, StoreError> {
+        self.cut(env)
+    }
+
+    fn cut<E: Env>(self, env: &E) -> Result<WriterStart, StoreError> {
         let meta = &self.facts.meta;
         let end = self.facts.end;
         let seg_size = u64::from(meta.identity.wal_seg_size);

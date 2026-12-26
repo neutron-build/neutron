@@ -25,12 +25,13 @@
 //!
 //! # What it does not own
 //!
-//! The fence before it, since a page that pass 2 changes may be evicted, which
-//! writes; the memory of a new tree's root-table entry, which the open charges.
-//! Both are [`super::open`]'s.
+//! The memory of a new tree's root-table entry, which [`super::open`] charges. The
+//! fence is [`super::header`]'s: a page that pass 2 changes may be evicted, which
+//! writes, so [`Whole::replay`] asks for the [`Fenced`].
 
 use nucleus_env::{Env, File};
 
+use super::header::Fenced;
 use super::scan::Whole;
 use crate::btree::{BTree, Directory, TreeKind};
 use crate::buf::Pool;
@@ -74,7 +75,8 @@ impl Whole<'_> {
         Ok(())
     }
 
-    /// Pass 2 into `pool` and its directory. The caller has made the fence.
+    /// Pass 2 into `pool` and its directory. `_fence` is the proof that this open
+    /// may write.
     ///
     /// # Errors
     /// 58030 for a read that fails and for a walk that ends elsewhere than pass 1;
@@ -86,6 +88,7 @@ impl Whole<'_> {
         env: &E,
         pool: &Pool<E::File, P>,
         directory: &Directory<P>,
+        _fence: &Fenced<E::File>,
     ) -> Result<Replayed, StoreError> {
         let facts = self.facts;
         let meta = &facts.meta;
