@@ -118,7 +118,9 @@
 //!   job (§10.2) are not: B-3; no
 //!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
 //!   truncation: A-4d; the prune's `w` is its caller's argument (§10.1): B-1c;
-//! - no tree directory or root table (§6.8): A-7b;
+//! - the tree directory and the root table (§6.8, card A-7b-B) hold no page's
+//!   root against a drop: ordinary operations take their root from a caller:
+//!   A-7b-N; no DropTree: A-7b-C; no open builds the table: A-7d;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   serial appender and the walk (§12.1, §12.5), card A-6b's;
 //!   the group-commit writer (§12.4), card A-6c's; chunked transactions
