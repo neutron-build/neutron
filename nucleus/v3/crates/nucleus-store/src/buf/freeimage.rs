@@ -45,7 +45,7 @@ use super::pool::Pool;
 use super::step2::MapBuffers;
 use super::sync::Primitives;
 use super::wb::Hold;
-use crate::freeset::{self, FIRST_SLOT};
+use crate::freeset::{self, FIRST_SLOT, FreeSetImage};
 use crate::map::{self, MapGeometry};
 use crate::meta::Ref;
 use crate::poison::Context;
@@ -119,6 +119,27 @@ impl FreeImage {
             superseded: Bitmap::with_len(slot_count)?,
             mapped,
             pages: Vec::new(),
+            built: None,
+        })
+    }
+
+    /// The bits of the image whose free set is `set`, in a file of `slot_count`
+    /// slots (card A-7d-A; S-STORE §14 step 2): the slots and the LPIDs that are
+    /// not free in it, and its FreeSet pages, which the next image supersedes.
+    ///
+    /// # Errors
+    /// [`StoreError::OutOfMemory`] if a bitmap or the list cannot be allocated.
+    pub(crate) fn of(set: &FreeSetImage, slot_count: u64) -> Result<FreeImage, StoreError> {
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(set.pages().len())
+            .map_err(|e| StoreError::OutOfMemory(format!("the FreeSet pages' slots: {e}")))?;
+        pages.extend_from_slice(set.pages());
+        Ok(FreeImage {
+            used: set.slot_bits().inverted(slot_count)?,
+            superseded: Bitmap::with_len(slot_count)?,
+            mapped: set.lpid_bits().inverted(set.next_lpid())?,
+            pages,
             built: None,
         })
     }

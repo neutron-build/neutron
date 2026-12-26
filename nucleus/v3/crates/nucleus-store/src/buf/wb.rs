@@ -220,9 +220,8 @@ impl<H: File, P: Primitives> core::fmt::Debug for Hold<'_, '_, H, P> {
     }
 }
 
-/// What a write-back pool is built with (card A-3c, Work 9). A later card's
-/// open (A-7d) builds one from an image and adds the map's image as an
-/// input; this one has no such field.
+/// What a write-back pool is built with (card A-3c, Work 9). The pool of a file
+/// that is opened is built from its image instead ([`Pool::open_image`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteBackConfig {
     /// The map's fanout `f` (§4.1): `2 ≤ f ≤ max_fanout(page_size)`.
@@ -294,16 +293,32 @@ pub(crate) struct WriteBack<P: Primitives> {
     pub(crate) map_buf: Mutex<P, MapBuffers>,
 }
 
+/// What a pool starts with that a file's image gives (card A-7d-A).
+pub(super) struct Parts<P: Primitives> {
+    /// The file's length in slots.
+    pub(super) slot_count: u64,
+    /// The free slots and the pending ones.
+    pub(super) slots: (Bitmap, Bitmap),
+    /// One past the highest LPID ever allocated.
+    pub(super) next_lpid: u64,
+    /// The free LPIDs.
+    pub(super) free_lpids: Bitmap,
+    /// The bits of the image.
+    pub(super) image: FreeImage,
+    /// The map.
+    pub(super) cmap: CurrentMap<P>,
+}
+
 /// The pool's sums of a configuration, as [`Pool::new_with`] takes them and
 /// in its order: the validated sizes, the reserved slots and the sizing
 /// (card A-3c-C, Work 1 and Work 4.2). Each is a sum that allocates nothing
 /// (card A-3b-0, Work 2), so the write-back constructors take them before
 /// the state is built, whose image-record list and reserve they size.
-type Sums = (Sizes, Range<u64>, PoolSizing);
+pub(super) type Sums = (Sizes, Range<u64>, PoolSizing);
 
 /// The sums of `cfg`, with `size` as the pool's sizing:
 /// [`PoolSizing::compute`], or its twin for a pool below the minimum.
-fn sums(
+pub(super) fn sums(
     cfg: &PoolConfig,
     size: fn(u32, u32, u32, u32, u32) -> Result<PoolSizing, StoreError>,
 ) -> Result<Sums, StoreError> {
@@ -483,6 +498,47 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let mut wb = WriteBackConfig::fresh(cfg.page_size, fanout, slot_count);
         wb.epoch = 0;
         Self::with_writeback_from(file, cfg, wb)
+    }
+
+    /// The pool of an opened file at `epoch`, with `poison` the mark that
+    /// `parts` were made with (card A-7d-A; S-STORE §14 step 2).
+    ///
+    /// # Errors
+    /// As [`Pool::with_writeback`].
+    pub(super) fn from_parts(
+        file: Arc<H>,
+        (s, reserved, sizing): Sums,
+        epoch: u32,
+        parts: Parts<P>,
+        poison: Arc<Poison<P>>,
+    ) -> Result<Pool<H, P>, StoreError> {
+        let geom = parts.cmap.geom;
+        let page_len = usize::try_from(s.page_size)
+            .map_err(|_| StoreError::Invalid("a page size past usize".into()))?;
+        let slots = SlotAlloc::with_bits(
+            s.page_size,
+            parts.slot_count,
+            reserved.clone(),
+            parts.slots,
+            Arc::clone(&poison),
+        )?
+        // The epoch after image `k`'s is `k + 1` (§1).
+        .opened_from(epoch.saturating_sub(1));
+        let buffers = MapBuffers::new(page_len, geom.fanout(), &sizing, parts.image)?;
+        let state = WriteBack {
+            list: ImageList::new(&sizing, geom.fanout())?,
+            reserve: Reserve::new(&sizing)?,
+            cmap: parts.cmap,
+            slots,
+            lpids: Mutex::new(LpidState {
+                next_lpid: parts.next_lpid,
+                free: parts.free_lpids,
+                poison: Arc::clone(&poison),
+            }),
+            writes: Mutex::new(0),
+            map_buf: Mutex::new(buffers),
+        };
+        Self::build(file, s, reserved, sizing, epoch, Some(state), poison)
     }
 
     /// [`Pool::with_writeback`]'s body, at any epoch.

@@ -31,7 +31,7 @@
 
 use nucleus_env::File;
 
-use crate::buf::bitmap::Bitmap;
+use crate::buf::bitmap::{Bitmap, below};
 use crate::map::{self, MapGeometry, Radix, position_id};
 use crate::meta::{self, Ref};
 use crate::page::{self, Kind, PAGE_HEADER};
@@ -173,15 +173,6 @@ pub(crate) fn fill_leaf(
     Ok(())
 }
 
-/// The mask of word `w`'s bits below `len`.
-fn below(w: u64, len: u64) -> u64 {
-    match len.checked_sub(w.saturating_mul(WORD)) {
-        None | Some(0) => 0,
-        Some(n) if n >= WORD => u64::MAX,
-        Some(n) => (1u64 << n) - 1,
-    }
-}
-
 /// A persisted free set, read back (§4.3; §14 step 2's input, and amcheck's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreeSetImage {
@@ -217,6 +208,21 @@ impl FreeSetImage {
     /// The slots of the FreeSet pages.
     pub fn pages(&self) -> &[u64] {
         &self.pages
+    }
+
+    /// The slot bitmap, set = free.
+    pub(crate) fn slot_bits(&self) -> &Bitmap {
+        &self.slots
+    }
+
+    /// The LPID bitmap, set = unmapped.
+    pub(crate) fn lpid_bits(&self) -> &Bitmap {
+        &self.lpids
+    }
+
+    /// [`FreeSetImage::lpid_bits`], kept.
+    pub(crate) fn into_lpid_bits(self) -> Bitmap {
+        self.lpids
     }
 }
 

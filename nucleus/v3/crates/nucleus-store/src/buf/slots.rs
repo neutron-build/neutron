@@ -185,7 +185,7 @@ fn poisoned() -> StoreError {
 
 /// Whether `slot` can be a page's home at all (§4.4: "Slots 0–2 and the
 /// reserved slots (§2.4) are never page homes").
-fn is_page_slot(slot: u64, reserved: &Range<u64>) -> bool {
+pub(super) fn is_page_slot(slot: u64, reserved: &Range<u64>) -> bool {
     slot >= FIRST_PAGE_SLOT && !reserved.contains(&slot)
 }
 
@@ -220,7 +220,6 @@ impl<P: Primitives> SlotAlloc<P> {
         }
         let mut free = Bitmap::with_len(slot_count)?;
         let mut pending = Bitmap::with_len(slot_count)?;
-        let doubt = Bitmap::with_len(slot_count)?;
         match init {
             SlotInit::Fresh => {
                 for s in FIRST_PAGE_SLOT..slot_count {
@@ -259,6 +258,23 @@ impl<P: Primitives> SlotAlloc<P> {
                 }
             }
         }
+        Self::with_bits(page_size, slot_count, reserved, (free, pending), poison)
+    }
+
+    /// An allocator whose free and pending slots are the two bitmaps, each of
+    /// `slot_count` bits, disjoint, and clear at every slot that is no page's
+    /// home (card A-7d-A: the open's, which would need 8 bytes a slot as lists).
+    ///
+    /// # Errors
+    /// [`StoreError::OutOfMemory`] if a bitmap cannot be allocated.
+    pub(super) fn with_bits(
+        page_size: u32,
+        slot_count: u64,
+        reserved: Range<u64>,
+        (free, pending): (Bitmap, Bitmap),
+        poison: Arc<Poison<P>>,
+    ) -> Result<SlotAlloc<P>, StoreError> {
+        let doubt = Bitmap::with_len(slot_count)?;
         Ok(SlotAlloc {
             page_size,
             reserved,
