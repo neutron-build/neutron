@@ -12,11 +12,11 @@
 //!   operation"; I-LINK-ATOMIC): the flip waits for the gate, so an image holds
 //!   both or neither. Tests `t_create_tree_images`,
 //!   `create_tree_beside_a_checkpoint`, `create_tree_makes_root_entry_and_name`;
-//!   mutant CREATE-TREE-SPLIT.
+//!   mutant CREATE-TREE-SPLIT. What a crash leaves of it: `tests/dir_crash.rs`.
 //! - **Every restart lies before the allocation** (§6.8, §5.6), which is one
 //!   hold of the free-set lock for the root and for the directory's split. Test
 //!   `create_tree_restarts_before_its_allocation`; mutants CREATE-ROOT-APART,
-//!   DIR-MAPLEAF-UNPINNED.
+//!   DIR-MAPLEAF-UNPINNED, DIR-MAPLEAF-LEAF-ONLY.
 //! - **An id that exists changes nothing** (§6.8 "It is idempotent"), whatever
 //!   its state. Test `create_tree_again_changes_nothing`; mutants
 //!   CREATE-AGAIN-REWRITES, CREATE-REVIVES-DROPPING.
@@ -88,7 +88,8 @@ impl<P: Primitives> Directory<P> {
     /// [`super::ROOT_TABLE_BYTES`] before (R-1-memory §5.1). `charge` is called
     /// for each entry before it goes into the table and charges
     /// [`super::ROOT_ENTRY_BYTES`] (R-1-memory §5.2); it is called under a page's
-    /// latch and must not call the pool. Nothing is
+    /// latch and must not call the pool. The walk's own list and set of the
+    /// directory's pages, which end with the open, are not charged. Nothing is
     /// written, and no error marks the store, so §14 step 4a may still open
     /// from the previous meta.
     ///
@@ -117,18 +118,16 @@ impl<P: Primitives> Directory<P> {
             lpid::key(pool, name.root, iter::empty(), || {
                 format!("the directory entry of tree {id}")
             })?;
-            charge()?;
-            dir.table.install(id, name)
+            dir.table.install_charged(id, name, charge)
         };
         let (_, pages) = check::walk(pool, dir_root, Entries::Directory(&mut entry))?;
-        for (id, name) in dir.table.names()? {
-            if pages.binary_search(&name.root).is_ok() {
-                return Err(StoreError::Corrupt(format!(
-                    "the directory entry of tree {id} names LPID {}, a page of the directory \
-                     (S-STORE §6.8)",
-                    name.root
-                )));
-            }
+        let own = |name: &RootName| pages.binary_search(&name.root).is_ok();
+        if let Some((id, name)) = dir.table.find(own)? {
+            return Err(StoreError::Corrupt(format!(
+                "the directory entry of tree {id} names LPID {}, a page of the directory \
+                 (S-STORE §6.8)",
+                name.root
+            )));
         }
         Ok(dir)
     }

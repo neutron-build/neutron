@@ -5,10 +5,12 @@
 //! races are `dir_race.rs`'s.
 //!
 //! Mutants: CREATE-TREE-SPLIT, CREATE-ROOT-APART, DIR-MAPLEAF-UNPINNED,
+//! DIR-MAPLEAF-LEAF-ONLY,
 //! CREATE-AGAIN-REWRITES, CREATE-REVIVES-DROPPING, NAME-BEFORE-ROOT,
 //! NAME-AFTER-RELEASE, ROOT-NOT-LAST, DIR-HEIGHT-UNCHECKED,
 //! TABLE-DIFFERENCE-IGNORED, OPEN-SKIPS-DROPPING, OPEN-ROOT-UNCHECKED,
 //! OPEN-DIR-PAGE-ROOT, CREATION-ROOT-OTHER, OPEN-DIR-ROOT-UNCHECKED, KIND-ANY, STATE-ANY,
+//! FIND-FIRST-SHARD,
 //! ID-LITTLE-ENDIAN, DIR-WALK-NO-RULES, OPEN-UNCHARGED, OPEN-MARKS.
 
 mod btree_support;
@@ -249,8 +251,8 @@ fn create_tree_again_changes_nothing() {
 }
 
 /// §6.8, §5.6: each thing CreateTree may miss restarts it before its one
-/// allocation: the directory's root and leaf, the MapLeaf of the leaf it will
-/// dirty, the MapLeaf of the LPIDs it will take, a frame.
+/// allocation: the directory's root and leaf, the MapLeaf of each page it will
+/// dirty, the leaf's and, where the split goes up, the root's, the MapLeaf of the LPIDs it will take, a frame.
 #[test]
 fn create_tree_restarts_before_its_allocation() {
     type Prepare = fn(&StdPool, &Directory, u64) -> Result<PageKey, StoreError>;
@@ -264,7 +266,25 @@ fn create_tree_restarts_before_its_allocation() {
         }
         Ok(gone)
     }
-    let cold: [(&str, Start, Prepare); 3] = [
+    /// Leave the root and the leaf with its MapLeaf, and let the root's go.
+    fn no_root_mapleaf(pool: &StdPool, dir: &Directory, leaf: u64) -> Result<PageKey, StoreError> {
+        evict_everything(pool)?;
+        let (stays, gone) = (leaf / FANOUT, dir.root() / FANOUT);
+        assert_ne!(stays, gone, "one MapLeaf for both");
+        for page in [dir.root(), leaf] {
+            drop(pin(pool, PageKey::Lpid(page), &Hold::nothing())?);
+        }
+        evict_out(pool, PageKey::MapLeaf(gone))?;
+        for there in [
+            PageKey::Lpid(dir.root()),
+            PageKey::Lpid(leaf),
+            PageKey::MapLeaf(stays),
+        ] {
+            assert!(pool.frame_of(there)?.is_some(), "{there:?} is not resident");
+        }
+        Ok(PageKey::MapLeaf(gone))
+    }
+    let cold: [(&str, Start, Prepare); 4] = [
         ("root", Start::FullRoot, |pool, dir, _| {
             evict_everything(pool)?;
             Ok(PageKey::Lpid(dir.root()))
@@ -274,6 +294,7 @@ fn create_tree_restarts_before_its_allocation() {
             Ok(PageKey::Lpid(leaf))
         }),
         ("the leaf's MapLeaf", Start::FullLeaf, no_dirty_mapleaf),
+        ("the root's MapLeaf", Start::FullRoot, no_root_mapleaf),
     ];
     let judge = |what: &str, log: &Log, want: &dyn Fn(&RestartCause) -> bool| {
         let events = taken(log);

@@ -199,6 +199,35 @@ impl<P: Primitives> RootTable<P> {
         Ok(())
     }
 
+    /// [`RootTable::install`] at an open, which charges each entry before it
+    /// goes in: a charge that is refused leaves the table as it was
+    /// (R-1-memory §2.2, §5.2).
+    pub(super) fn install_charged(
+        &self,
+        id: u64,
+        name: RootName,
+        charge: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        charge()?;
+        self.install(id, name)
+    }
+
+    /// An entry whose name `is` accepts, if there is one, found with no list of
+    /// the names: an open's memory is charged first (R-1-memory §2.2).
+    pub(super) fn find(
+        &self,
+        is: impl Fn(&RootName) -> bool,
+    ) -> Result<Option<(u64, RootName)>, StoreError> {
+        for shard in &self.shards {
+            let shard = shard.lock()?;
+            let mut names = shard.iter().filter_map(|(id, e)| Some((*id, e.name()?)));
+            if let Some(found) = names.find(|(_, name)| is(name)) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     /// Every entry, by ascending id. The shards are read one after another, so
     /// beside a directory change the list may hold that change or not.
     pub(super) fn names(&self) -> Result<Vec<(u64, RootName)>, StoreError> {
@@ -240,6 +269,24 @@ mod tests {
             bytes += level * chunk(inner);
         }
         bytes
+    }
+
+    /// R-1-memory §2.2: the charge comes first, so a refused one leaves nothing
+    /// in the table, and what was there stays. Mutant CHARGE-AFTER-INSTALL.
+    #[test]
+    fn a_refused_charge_installs_nothing() {
+        let table = RootTable::<StdPrimitives>::new();
+        let name = |root| RootName {
+            root,
+            kind: TreeKind::Relation,
+            state: TreeState::Live,
+        };
+        table.install_charged(1, name(10), &mut || Ok(())).unwrap();
+        let mut refuse = || Err(StoreError::OutOfMemory("a test's budget".into()));
+        let got = table.install_charged(2, name(20), &mut refuse);
+        assert!(matches!(got, Err(StoreError::OutOfMemory(_))), "{got:?}");
+        assert!(table.tree(2).unwrap().is_none());
+        assert_eq!(table.names().unwrap(), [(1, name(10))]);
     }
 
     /// R-1-memory §5.2: the charge bounds the table's bytes, at few trees too
