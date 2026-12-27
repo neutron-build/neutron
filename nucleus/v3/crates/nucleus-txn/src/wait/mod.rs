@@ -22,6 +22,10 @@
 //! notifies. The session tests its predicate under that mutex and gives it up only by sleeping.
 
 mod graph;
+#[cfg_attr(not(test), expect(dead_code, reason = "step 6 calls it"))]
+mod queue;
+#[cfg(test)]
+mod queue_tests;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +42,7 @@ use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 
 use crate::TxnError;
 use graph::{Broken, Edge, Graph, Slot};
+pub use queue::{Lock, Mode, Modes, Object};
 
 /// Why a session's work is to stop (C-T0 §6.3 "Cancellation").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
