@@ -2,12 +2,15 @@
 //!
 //! Card B-1a-A builds the write set of a transaction, in memory: [`write_set`]. Card B-2b-A
 //! builds the waits for other transactions, and card B-2b-B the queue of relation and advisory
-//! locks: [`wait`]. Nothing here writes to the WAL or to a tree; the lock tables themselves
-//! come with B-2a.
+//! locks: [`wait`]. Card B-1c-A builds the timeline of a store's commits, [`timeline`]:
+//! timestamps in WAL order, the contiguous visible prefix, `M` for the checkpoints and the
+//! registered snapshots. Nothing here writes to the WAL or to a tree; the lock tables
+//! themselves come with B-2a.
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 pub mod error;
+pub mod timeline;
 pub mod wait;
 pub mod write_set;
 
