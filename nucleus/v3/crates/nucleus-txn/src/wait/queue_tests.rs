@@ -4,6 +4,7 @@
 //! helpers of [`super::tests`].
 #![allow(clippy::indexing_slicing)]
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -588,6 +589,102 @@ fn asks(what: &str, joined: Result<Joined, TxnError>) -> Said {
     } else {
         Err(format!("{what}: it holds the lock"))
     }
+}
+
+/// Take a lock through `acquire`, with the tests' rule and without a time limit.
+fn take<E: Env, P: Primitives>(
+    session: &mut Session<E, P>,
+    table: &Table<u8, P>,
+    key: u8,
+    asked: u8,
+) -> Result<(), TxnError> {
+    session.acquire(
+        table,
+        key,
+        mode(asked),
+        &mut acquire(None, NEVER),
+        |object, own| postgres(mode(asked), object, own),
+    )
+}
+
+/// Ask for a lock through `join`, with the tests' rule: held, or in the queue.
+fn ask<E: Env, P: Primitives>(
+    session: &mut Session<E, P>,
+    table: &Table<u8, P>,
+    key: u8,
+    asked: u8,
+) -> Result<Joined, TxnError> {
+    session.join(table, key, mode(asked), |object, own| {
+        postgres(mode(asked), object, own)
+    })
+}
+
+/// (Slot, mode): a holder or a request, as the tests compare them.
+type Pairs = Vec<(u32, Mode)>;
+
+/// The holders and the queue of the one object that has a queue. The slab's places are looked
+/// at in turn under the graph's mutex.
+fn holders_and_queue(waits: &Waits<MemEnv, StdPrimitives>, slots: u32) -> Option<(Pairs, Pairs)> {
+    let pairs = |locks: &[Lock]| locks.iter().map(|l| (l.slot(), l.mode())).collect();
+    waits
+        .on_graph(|g| {
+            for place in 0..slots {
+                if let Ok(object) = g.object(place) {
+                    return Ok(Some((pairs(&object.holders), pairs(object.queue()))));
+                }
+            }
+            Ok(None)
+        })
+        .unwrap()
+}
+
+/// A transaction asks for a mode it holds, and then for one that conflicts with it: it is
+/// alone, and the second ask adds no record (B-2b-B-F2; the gate's test).
+#[test]
+fn a_mode_twice() {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 1, 1);
+    let [mut a] = sessions(&waits);
+    let r: Table<u8, StdPrimitives> = Table::new(&RELATION);
+    take(&mut a, &r, b'r', RE).unwrap();
+    take(&mut a, &r, b'r', RE).unwrap();
+    let got = ask(&mut a, &r, b'r', S);
+    let look = a.look(&r, b'r', None, &mut Some(NOW));
+    assert_eq!(got, Ok(Joined::Holds), "and the search says {look:?}");
+}
+
+/// The same while two others wait for the object, so that it has a queue and the ask goes to
+/// stage B of the join: held already, with the rule not asked, and the holders and the queue
+/// as they were. One release then lets the mode go.
+#[test]
+fn a_mode_twice_with_a_queue() {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 3, 1);
+    let [mut a, mut b, mut c] = sessions(&waits);
+    let r: Table<u8, StdPrimitives> = Table::new(&RELATION);
+    take(&mut a, &r, b'r', RE).unwrap();
+    asks("T2 queues for S", ask(&mut b, &r, b'r', S)).unwrap();
+    asks("T3 queues for E", ask(&mut c, &r, b'r', E)).unwrap();
+    let before = Some((
+        vec![(a.slot, mode(RE))],
+        vec![(b.slot, mode(S)), (c.slot, mode(E))],
+    ));
+    assert_eq!(holders_and_queue(&waits, 3), before);
+    // The rule counts how often it is asked.
+    let times = Cell::new(0);
+    let rule = |object: &Object, own: u8| {
+        times.set(times.get() + 1);
+        postgres(mode(RE), object, own)
+    };
+    assert_eq!(a.join(&r, b'r', mode(RE), rule), Ok(Joined::Holds));
+    assert_eq!(times.get(), 0, "the rule was asked");
+    take(&mut a, &r, b'r', RE).unwrap();
+    assert_eq!(holders_and_queue(&waits, 3), before, "a record was added");
+    // One release lets RE go: T2's S, which waited for it, is granted, and T3's E waits for S.
+    a.release(&r, b'r', mode(RE).bit()).unwrap();
+    assert_eq!(
+        holders_and_queue(&waits, 3),
+        Some((vec![(b.slot, mode(S))], vec![(c.slot, mode(E))]))
+    );
+    assert_eq!(waits.pool.poison().class(), None);
 }
 
 /// Whether `slot` holds a lock on `key`, and whether it asks for one.
