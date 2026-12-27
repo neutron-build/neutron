@@ -12,10 +12,13 @@
 mod ckpt_support;
 mod wal_common;
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use ckpt_support::disk::{LogEnv, Note, Op as Did, When};
@@ -686,10 +689,75 @@ fn all_refused(work: &Arc<Work<LogEnv>>, ckpt: &Ckpt<LogEnv>, class: Sqlstate, w
     }
 }
 
+/// Card FLAKE-3: how many writes begun after the failure, with the store not
+/// stopped, the held failing thread waits for: past the two that a count of
+/// the calls after the failure let.
+const MORE: usize = 4;
+
+/// What a thread that had looked before the store stopped may still begin
+/// (§9.2 item 5; §12.4 "The stop": one that looked before the stop may finish
+/// that one step): the rest of a segment's making and the write that asked for
+/// it, one write, or one `sync_data`.
+fn rest_of_a_step(begins: &[&'static str]) -> bool {
+    const MAKING: [&str; 4] = ["open", "set_len", "sync_all", "sync_dir"];
+    let (mut i, mut next) = (0, 0);
+    while i < begins.len()
+        && let Some(k) = MAKING[next..].iter().position(|m| *m == begins[i])
+    {
+        (next, i) = (next + k + 1, i + 1);
+    }
+    let (making, rest) = begins.split_at(i);
+    (making.is_empty() || making.last() == Some(&"sync_dir"))
+        && matches!(rest, [] | ["write_at"] | ["sync_data"])
+}
+
+/// Writes whose beginning was noted after the failure, with the store not
+/// stopped when they began.
+fn fresh(ops: &[Did]) -> usize {
+    let at = ops
+        .iter()
+        .rposition(|o| matches!(o, Did::Failed(..)))
+        .unwrap();
+    ops[at + 1..]
+        .iter()
+        .filter(|o| matches!(o, Did::Note(Note::Began("write_at", false, _))))
+        .count()
+}
+
+/// What was begun from the failure on, each call with the thread that made
+/// it, a star once the store had stopped: for an assertion's message.
+fn begun_from(ops: &[Did], at: usize) -> String {
+    ops[at..]
+        .iter()
+        .filter_map(|o| match o {
+            Did::Failed(op, _) => Some(format!(" {op} FAILED")),
+            Did::Note(Note::Began(op, stopped, t)) => {
+                Some(format!(" {op}{}({t:?})", if *stopped { "*" } else { "" }))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// `t_gated_xx001_poisons`, the WAL variant, for each call of the WAL path: it
 /// fails with 58030 under a commit or a checkpoint; every thread that waits for
 /// a frontier or for room returns, every later call into the store fails, and
-/// nothing is written.
+/// nothing is begun once the store has stopped.
+///
+/// What may follow the failure is judged by when each call began, not by where
+/// it ended in the log. The failing thread stops the writer and makes the mark
+/// after the environment has noted the failure (§9.2 item 5: the mark takes no
+/// lock, "so a write whose thread checked the mark before it was made may
+/// complete"), and until then the threads beside go on beginning calls, as
+/// many as they have time for; a call the failure overtook ends after it. So
+/// the two rows of the WAL's own calls, the only ones beside which a thread
+/// can write while the failing call has not returned, run three times: as
+/// load makes them; with the failing thread held after the failure is in the
+/// log until the threads beside have written past it; and with a thread
+/// beside held inside the end of a segment's making, which it entered past
+/// its look, until the store has stopped, so that only the look it takes
+/// again before its write keeps it from writing (card FLAKE-3: counts of the
+/// calls that ended after the failure failed under load).
 #[test]
 fn t_gated_xx001_poisons() {
     // What fails, and whether a checkpoint's step 6 makes the call.
@@ -704,8 +772,16 @@ fn t_gated_xx001_poisons() {
         ("rename", true),
         ("sync_dir", true),
     ];
-    for (op, step_6) in rows {
-        let what = format!("{op}, step 6: {step_6}");
+    const SAID: [&str; 3] = ["", ", the failing thread held", ", a making in progress"];
+    for (op, step_6, pass) in rows
+        .iter()
+        .flat_map(|&(op, step_6)| [(op, step_6, 0), (op, step_6, 1), (op, step_6, 2)])
+    {
+        let (held, making) = (pass == 1, pass == 2);
+        if pass > 0 && (step_6 || !matches!(op, "write_at" | "sync_data")) {
+            continue;
+        }
+        let what = format!("{op}, step 6: {step_6}{}", SAID[pass]);
         let (env, work, ckpt) = store(5);
         fill(&work, 3);
         while work.apply().unwrap() {}
@@ -721,10 +797,87 @@ fn t_gated_xx001_poisons() {
         while !step_6 && work.side.wal.writer().position().unwrap() % u64::from(SEG) < 850 {
             work.commit(true).unwrap();
         }
+        // Each call that acts notes its beginning, with whether the store had
+        // stopped then, by the writer's stop or by the mark. The probe holds
+        // the store weakly: the store's writer holds the environment, which
+        // holds the probe.
+        {
+            let work = Arc::downgrade(&work);
+            env.begins(move || {
+                work.upgrade()
+                    .is_none_or(|work| work.side.wal.writer().commit(0, CommitMode::On).is_err())
+            });
+        }
+        let failed: Arc<Mutex<Option<ThreadId>>> = Arc::new(Mutex::new(None));
+        // Held: the two threads beside wait in their first write until the
+        // failing thread comes here, after the failure is in the log. A making
+        // in progress: the one that makes a segment waits in the making's end
+        // until the failing call has returned.
+        let meet = Arc::new(Barrier::new(if making { 2 } else { 3 }));
+        let maker: Arc<Mutex<Option<ThreadId>>> = Arc::new(Mutex::new(None));
+        let (arrived_to, arrived) = channel();
+        {
+            let (log, work, failed, meet, what) = (
+                env.clone(),
+                Arc::clone(&work),
+                Arc::clone(&failed),
+                Arc::clone(&meet),
+                what.clone(),
+            );
+            let after = move || {
+                *lock(&failed) = Some(std::thread::current().id());
+                if !held {
+                    return;
+                }
+                meet.wait();
+                let from = std::time::Instant::now();
+                while fresh(&log.ops()) < MORE {
+                    assert!(
+                        from.elapsed() < LONG,
+                        "{what}: too little written after the failure"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    work.pool.poison().class().is_none()
+                        && work.side.wal.writer().commit(0, CommitMode::On).is_ok(),
+                    "{what}: the store stopped while the failing thread was held"
+                );
+            };
+            env.after_failure(after);
+        }
         let waiters = Arc::new(Mutex::new(Vec::new()));
         let hold = {
-            let (work, waiters) = (Arc::clone(&work), Arc::clone(&waiters));
+            let (work, waiters, env, meet, maker, arrived_to, what) = (
+                Arc::clone(&work),
+                Arc::clone(&waiters),
+                env.clone(),
+                Arc::clone(&meet),
+                Arc::clone(&maker),
+                arrived_to,
+                what.clone(),
+            );
             move || {
+                if held {
+                    // The next two writes are the first of the two threads
+                    // beside.
+                    for k in 0..2 {
+                        let meet = Arc::clone(&meet);
+                        env.during(env.next("write_at", k), move || {
+                            meet.wait();
+                        });
+                    }
+                }
+                if making {
+                    // The next sync of `wal/` ends a segment's making.
+                    let (meet, maker, arrived_to) =
+                        (Arc::clone(&meet), Arc::clone(&maker), arrived_to.clone());
+                    env.during(env.next("sync_dir", 0), move || {
+                        *lock(&maker) = Some(std::thread::current().id());
+                        arrived_to.send(()).unwrap();
+                        meet.wait();
+                    });
+                }
                 let by = Arc::clone(&work);
                 lock(&waiters).push(("a commit", aside(move || by.commit(true))));
                 // Appends until the buffer has no room.
@@ -736,7 +889,14 @@ fn t_gated_xx001_poisons() {
                     by.commit(true)
                 };
                 lock(&waiters).push(("an append", aside(fills)));
-                std::thread::sleep(Duration::from_millis(50));
+                if making {
+                    answer(
+                        &format!("{what}: a thread beside comes to its making's end"),
+                        &arrived,
+                    );
+                } else {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         };
         if step_6 {
@@ -756,6 +916,10 @@ fn t_gated_xx001_poisons() {
         } else {
             env.during(env.fail_next(op, 0), hold);
             work.commit(true).unwrap_err();
+            // The store has stopped and marked: the making in progress may end.
+            if making {
+                meet.wait();
+            }
         }
         for (who, w) in lock(&waiters).drain(..) {
             let r = answer(&format!("{what}: {who}"), &w);
@@ -766,25 +930,77 @@ fn t_gated_xx001_poisons() {
             );
         }
         all_refused(&work, &ckpt, Sqlstate::IoError, &what);
+        // The writer's own stop: a call that would ack from a frontier already
+        // reached returns the environment's error, the first stop's, not the
+        // mark's refusal (§12.4 "The stop").
+        assert!(
+            matches!(
+                work.side.wal.writer().commit(0, CommitMode::On),
+                Err(StoreError::Env(_))
+            ),
+            "{what}: the writer's stop"
+        );
         let ops = env.ops();
         let at = ops
             .iter()
             .position(|o| matches!(o, Did::Failed(..)))
             .unwrap();
-        // What another thread had begun may end: a write, a sync, or a making,
-        // unless it is a turn that has failed.
-        let of = |k: fn(&Did) -> bool| ops[at + 1..].iter().filter(|o| k(o)).count();
+        let after = &ops[at + 1..];
+        let told = format!("{what}:{}", begun_from(&ops, at));
+        // No recycling after the failure, and after a failed turn no making:
+        // one that failed keeps every other out before the failing call
+        // returned (§12.4 "The stop").
         let turn = !matches!(op, "write_at" | "sync_data");
-        let makings = [
-            of(|o| matches!(o, Did::Create(..))),
-            of(|o| matches!(o, Did::SetLen(..))),
-            of(|o| matches!(o, Did::SyncAll(..))),
-            of(|o| matches!(o, Did::SyncDir(..))),
-        ];
-        assert!(makings.iter().all(|n| *n <= usize::from(!turn)), "{what}");
-        assert_eq!(of(|o| matches!(o, Did::Rename(..))), 0, "{what}");
-        assert!(of(|o| matches!(o, Did::SyncData(..))) <= 1, "{what}");
-        assert!(of(|o| matches!(o, Did::Write(..))) <= 2, "{what}");
+        let of_a_making = |o: &Did| {
+            matches!(
+                o,
+                Did::Create(..) | Did::SetLen(..) | Did::SyncAll(..) | Did::SyncDir(..)
+            )
+        };
+        assert!(
+            !after
+                .iter()
+                .any(|o| matches!(o, Did::Rename(..)) || turn && of_a_making(o)),
+            "{told}"
+        );
+        // No commit is acknowledged after the failure: the threads beside
+        // answered above.
+        assert!(
+            !after.iter().any(|o| matches!(o, Did::Note(Note::Acked(_)))),
+            "{told}"
+        );
+        // Nothing is begun once the store has stopped, but the rest of one
+        // step of a thread that had looked before it. The failing thread began
+        // nothing.
+        let failed = *lock(&failed);
+        let mut late: HashMap<ThreadId, Vec<&'static str>> = HashMap::new();
+        for o in after {
+            if let Did::Note(Note::Began(op, true, t)) = o {
+                assert_ne!(Some(*t), failed, "{told}");
+                late.entry(*t).or_default().push(*op);
+            }
+        }
+        assert!(
+            late.values().all(|b| rest_of_a_step(b)),
+            "{what}: {late:?}: {told}"
+        );
+        // Held: the window was there.
+        assert!(!held || fresh(&ops) >= MORE, "{told}");
+        // A making in progress: its end lies after the failure, and whoever
+        // made the segment, having looked before the making, began nothing
+        // once let go: it looks at the mark again before its write (§9.2
+        // item 5).
+        let maker = *lock(&maker);
+        assert!(
+            !making || (maker.is_some() && after.iter().any(|o| matches!(o, Did::SyncDir(..)))),
+            "{told}"
+        );
+        assert!(
+            after
+                .iter()
+                .all(|o| !matches!(o, Did::Note(Note::Began(_, _, t)) if Some(*t) == maker)),
+            "{told}"
+        );
         check_log(&ops, &oracle(400), |i, _| i == at).unwrap();
     }
 }
