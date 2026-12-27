@@ -1,8 +1,9 @@
 //! `nucleus-txn`: the transaction layer of Nucleus v3 (docs/C-T0-txn-protocol.md, PLAN-v3 §3.4).
 //!
 //! Card B-1a-A builds the write set of a transaction, in memory: [`write_set`]. Card B-2b-A
-//! builds the waits for other transactions: [`wait`]. Nothing here writes to the WAL or to a
-//! tree, or has a lock table yet.
+//! builds the waits for other transactions, and card B-2b-B the queue of relation and advisory
+//! locks: [`wait`]. Nothing here writes to the WAL or to a tree; the lock tables themselves
+//! come with B-2a.
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 

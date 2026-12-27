@@ -1,27 +1,39 @@
 //! Waiting for another transaction (C-T0 §6.3): the wait-for graph, the parking places, the
-//! deadlock search, `lock_timeout`, the cancel flag and the poison's broadcast.
+//! deadlock search, `lock_timeout`, the cancel flag, the poison's broadcast, and the queue of
+//! relation and advisory locks.
 //!
 //! Card B-2b-A builds [`Session::wait_for`], the wait of row locks, prefix ranges and
-//! `wait_for_lockers`. The queues of relation and advisory locks come with card B-2b-B, the lock
-//! tables with B-1b and B-2a.
+//! `wait_for_lockers`. Card B-2b-B builds [`queue`]: the queue of relation and advisory locks
+//! ([`Session::acquire`], [`Session::release`]) over a table of conflicts and a rule that a
+//! test brings. The lock tables themselves come with B-1b and B-2a.
 //!
 //! Invariants owned:
-//! - **I-LIVE**: (a) nobody stays asleep once the one who blocked it has unblocked its waiters;
-//!   (b) one member of a cycle, and one only, gets 40P01; (c) nobody gets it without a cycle of
-//!   current waits; (d) a waiter returns once it is cancelled or its `lock_timeout` has passed,
-//!   and searches once its acquire has waited for `deadlock_timeout`, however often it was woken.
+//! - **I-LIVE**: (a) nobody stays asleep once the one who blocked it has unblocked its waiters
+//!   or, for a request in a queue, once a walk has granted it; (b) one member of a cycle, and
+//!   one only, gets 40P01, a cycle through queues included; (c) nobody gets it without a cycle
+//!   of current waits, the edges a queued request stands for included; (d) a waiter returns
+//!   once it is cancelled or its `lock_timeout` has passed, and searches once its acquire has
+//!   waited for `deadlock_timeout`, however often it was woken; a queued request is granted by
+//!   its look before any of these is answered.
 //! - **I-FAIL-STOP** (docs/S-STORE.md §9.2), this layer's part: every wait has the poison mark in
 //!   its predicate and wakes at the broadcast. A panic under one of this module's mutexes makes
-//!   the mark before the mutex is released, and broadcasts after.
+//!   the mark before the mutex is released, and broadcasts after; so does a panic between a
+//!   walk and the signals of those it granted.
 //!
 //! **Order.** The mutex of the graph and that of a place are leaves: neither is held while
-//! anything else is taken, the other one included.
+//! anything else is taken, the other one included. One exception, for an object that has a
+//! queue (C-T0 §2.6, §6.3 "Queueing"): a table's mutex, then the graph's, in this order and
+//! never two tables'; what holds both may read and change the object's holders and its queue
+//! ([`queue`]'s invariants). The graph's alone still serves a search.
 //!
 //! **A signal is never lost.** Whoever wakes a session sets something that its predicate reads
 //! (its woken flag, its cancel flag, the mark) and then takes the mutex of its place and
 //! notifies. The session tests its predicate under that mutex and gives it up only by sleeping.
 
 mod graph;
+mod queue;
+#[cfg(test)]
+mod queue_tests;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +50,9 @@ use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 
 use crate::TxnError;
 use graph::{Broken, Edge, Graph, Slot};
+#[cfg(test)]
+use queue::Hooks;
+pub use queue::{Answer, Lock, Mode, Modes, Object, Table};
 
 /// Why a session's work is to stop (C-T0 §6.3 "Cancellation").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +163,18 @@ impl Acquire {
             first_wait: None,
         }
     }
+
+    /// When the acquire gives up, and when it looks for a deadlock: both from its first wait,
+    /// which is now if it had none, and kept over all its retries (C-T0 §6.3 "Deadlock",
+    /// "NOWAIT, SKIP LOCKED, `lock_timeout`"). The one wait of a queued request is made by the
+    /// same rule.
+    fn deadlines(&mut self, now: Duration) -> (Option<Duration>, Option<Duration>) {
+        let begun = *self.first_wait.get_or_insert(now);
+        (
+            self.lock_timeout.and_then(|t| begun.checked_add(t)),
+            begun.checked_add(self.deadlock_timeout),
+        )
+    }
 }
 
 /// A parking place: the woken flags of its sessions, and what they sleep on.
@@ -177,6 +204,14 @@ pub struct Waits<E: Env, P: Primitives> {
     /// The slots that no session has.
     free: Mutex<P, Vec<Slot>>,
     sessions: u32,
+    /// For tests (S-STORE §15): whether a hook is set. A plain atomic, and not the sync
+    /// layer's: a hook must not add a scheduling point to the schedules of the tests that set
+    /// none.
+    #[cfg(test)]
+    hooked: std::sync::atomic::AtomicBool,
+    /// For tests: what runs at the hooks.
+    #[cfg(test)]
+    hooks: Mutex<P, Hooks>,
 }
 
 /// The store, if this thread began to panic after the value was made. A guard that is taken
@@ -239,10 +274,13 @@ impl<E: Env, P: Primitives, T: Send> DerefMut for Held<'_, E, P, T> {
 impl<E: Env, P: Primitives, T: Send> Held<'_, E, P, T> {
     /// Sleep under this mutex until somebody notifies, or for at most `left`.
     fn sleep(self, signal: &Condvar<P>, left: Option<Duration>) -> Result<Self, StoreError> {
+        // Bound in the reverse of `Held`'s order. Locals drop in the reverse of theirs, so the
+        // mark goes before the broadcast here as the struct's own drops do, if the wait itself
+        // panics; the guard is the wait's by then, and is let go there.
         let Held {
-            mark,
-            guard,
             broadcast,
+            guard,
+            mark,
         } = self;
         let guard = match left {
             None => signal.wait(guard)?,
@@ -287,6 +325,10 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             places,
             free: Mutex::new((0..sessions).rev().collect()),
             sessions,
+            #[cfg(test)]
+            hooked: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            hooks: Mutex::new(Hooks(None, None)),
         }))
     }
 
@@ -365,6 +407,14 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             place.signal.notify_all();
         }
         Ok(())
+    }
+}
+
+/// Note in `to_wake` that `waiter` is to be woken: one bit for each slot, as [`Session`] keeps
+/// them. Whoever filled `to_wake` under its mutex calls [`Session::signal`] once it is let go.
+fn wake(to_wake: &mut Box<[u64]>, waiter: Slot) {
+    if let Some(word) = to_wake.get_mut((waiter / u64::BITS) as usize) {
+        *word |= 1 << (waiter % u64::BITS);
     }
 }
 
@@ -472,13 +522,18 @@ impl<E: Env, P: Primitives> Session<E, P> {
             to_wake,
             ..
         } = self;
-        waits.on_graph(|graph| {
-            graph.unblock(*slot, |waiter| {
-                if let Some(word) = to_wake.get_mut((waiter / u64::BITS) as usize) {
-                    *word |= 1 << (waiter % u64::BITS);
-                }
-            })
-        })?;
+        waits.on_graph(|graph| graph.unblock(*slot, |waiter| wake(to_wake, waiter)))?;
+        self.signal()
+    }
+
+    /// Wake those whom `to_wake` names, and empty it (C-T0 §6.3 "Waking", "The releaser
+    /// grants"). The caller has made the change under the mutex that guards it, has let go of
+    /// every mutex, and holds no latch or pin: a place's mutex is taken with nothing else held.
+    ///
+    /// # Errors
+    /// The poison's error.
+    fn signal(&mut self) -> Result<(), TxnError> {
+        let Session { waits, to_wake, .. } = self;
         for (n, word) in to_wake.iter_mut().enumerate() {
             while *word != 0 {
                 let waiter = n as u32 * u64::BITS + word.trailing_zeros();
@@ -525,9 +580,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
         blockers: &[Blocker<P>],
     ) -> Result<(), TxnError> {
         let waits = &*self.waits;
-        let begun = *acquire.first_wait.get_or_insert_with(|| waits.env.now());
-        let lock_at = acquire.lock_timeout.and_then(|t| begun.checked_add(t));
-        let search_at = begun.checked_add(acquire.deadlock_timeout);
+        let (lock_at, search_at) = acquire.deadlines(waits.env.now());
 
         let mut edges = List::new(&acquire.memory);
         edges.room(blockers.len())?;
