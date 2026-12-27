@@ -875,7 +875,14 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
             // ends in `More`, and the room is made out here.
             self.blockers.truncate(0);
             let room = self.blockers.charged() / size_of::<Blocker<P>>();
-            let found = self.look(place, want, paid, room)?;
+            let found = match self.look(place, want, paid, room) {
+                Ok(found) => found,
+                Err(error) => {
+                    // The poison's way out of a look: the price goes back here too.
+                    self.give_back(paid, price);
+                    return Err(error);
+                }
+            };
             match found {
                 Look::Held(taken) => {
                     // Rule 5: the price goes back unless an entry was added.
@@ -1067,8 +1074,10 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
     }
 
     /// After [`Session::end`]: the entries come out of the keys, the trees out of the directory,
-    /// and everything goes back to the account, but for the lists' buffers, which go with this
-    /// [`TxnLocks`]. Each key is one short hold of its partition's mutex, and nobody waits for
+    /// and everything goes back to the account at the end, but for the lists' buffers, which go
+    /// with this [`TxnLocks`]. An ended owner's entries are free from its end on, so nothing
+    /// turns on the order of its keys here, and nobody can be waiting for what its purge
+    /// holds. Each key is one short hold of its partition's mutex, and nobody waits for
     /// it: the purge runs after the wake (C-T0 §3.3 "Purge"; card B-1b-A, L-10).
     ///
     /// # Errors
@@ -1085,12 +1094,9 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
             let Some(tree) = self.trees.get(held.tree as usize) else {
                 return Err(waits.stop());
             };
-            let took = under(&waits, tree, &held.key, |keys, key| {
+            under(&waits, tree, &held.key, |keys, key| {
                 Ok(take_mine(keys, key, &self.owner))
             })?;
-            if took {
-                self.memory.shrink(Tree::<P>::ENTRY + held.key.len());
-            }
         }
         self.held.truncate(0);
         // Each tree leaves this list under its shard's mutex (card B-1b-A, rule 4): two

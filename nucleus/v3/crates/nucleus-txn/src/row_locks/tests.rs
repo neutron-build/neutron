@@ -1004,15 +1004,17 @@ fn undo_wakes<P: Primitives>(parked: bool) -> Said {
 /// UNDO-BUMPS-UNCHANGED: the word is bumped, the waiter returns at once, nothing registers on the
 /// clock, and the harness reports a deadlock); the undo of a strengthening gives the old mode
 /// back; and the undo after a second use of the key keeps the lock (mutant UNDO-IGNORES-USES:
-/// the lock goes).
+/// the lock goes). The record of an acquisition that was undone goes with it, and the undo of a
+/// receipt whose entry is gone changes nothing and bumps nothing.
 fn undo_one_thread<P: Primitives>() -> Said {
     let env = ModelEnv::new();
     let (_pool, _waits, [h, o, w], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 3);
     let mut h = Txn::new(h, &table, BIG);
     let owner_of_h = Arc::clone(h.session.owner());
-    // (a) An acquire that changed nothing.
+    // (a) An acquire that changed nothing: one record, since the second acquire noted none.
     h.take(1, b"a", U, 1);
     let again = h.take(1, b"a", U, 2);
+    assert_eq!(h.locks.held.len(), 1);
     // The word a waiter would read now.
     let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
     h.locks.undo(&mut h.session, again).map_err(text)?;
@@ -1034,10 +1036,13 @@ fn undo_one_thread<P: Primitives>() -> Said {
         Err(TxnError::Canceled(Cancel::Request)),
     )?;
     w.session.clear_cancelled();
-    // (b) The undo of a strengthening gives the old mode back.
+    // (b) The undo of a strengthening gives the old mode back, and the record of the
+    // acquisition that was undone goes.
     h.take(1, b"b", KS, 1);
     let stronger = h.take(1, b"b", NKU, 2);
+    assert_eq!(h.locks.held.len(), 3);
     h.locks.undo(&mut h.session, stronger).map_err(text)?;
+    assert_eq!(h.locks.held.len(), 2);
     let mut o = Txn::new(o, &table, BIG);
     assert!(o.refused(1, b"b", U, 1), "KEY SHARE is held");
     o.take(1, b"b", NKU, 1);
@@ -1045,17 +1050,70 @@ fn undo_one_thread<P: Primitives>() -> Said {
     // (c) The undo after a second use of the key keeps the lock (card B-1b-A, L-8).
     let used = h.take(1, b"c", U, 1);
     h.take(1, b"c", U, 2);
+    assert_eq!(h.locks.held.len(), 3, "a re-take notes no record");
     let later = h.take(1, b"c", S, 3);
+    assert_eq!(h.locks.held.len(), 4);
     h.locks.undo(&mut h.session, used).map_err(text)?;
     assert_eq!(
         held_of(&table, 1, b"c", &owner_of_h),
         Some(U as u8 | S as u8)
     );
+    assert_eq!(h.locks.held.len(), 4, "a kept entry keeps its records");
     assert!(o.refused(1, b"c", KS, 1));
     // The undo of the last acquire, with no use since, restores what the use before left.
     h.locks.undo(&mut h.session, later).map_err(text)?;
     assert_eq!(held_of(&table, 1, b"c", &owner_of_h), Some(U as u8));
+    assert_eq!(h.locks.held.len(), 3);
+    // (d) A receipt whose entry is gone: the rollback took the lock of 3, and the undo of its
+    // acquire changes nothing and bumps nothing, so a waiter that read the word after the
+    // rollback still sleeps on it.
+    let stale = h.take_writing(1, b"d", U, 3);
+    assert!(h.locks.rollback_to(2).map_err(text)?);
+    // The caller bumps once, after its last release (card B-1b-A, L-9).
+    h.session.unblocked().map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"d", &owner_of_h), None);
+    assert_eq!(h.locks.held.len(), 3);
+    let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
+    h.locks.undo(&mut h.session, stale).map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"d", &owner_of_h), None);
+    let mut w = w;
+    let canceller = w.session.canceller();
+    let waiting = Shuttle::spawn(move || {
+        let waited = w.session.wait_for(&mut acquire(None, NEVER), &[blocker]);
+        (waited, w)
+    });
+    env.await_waiting(1)?;
+    canceller.cancel(Cancel::Request).map_err(text)?;
+    let (waited, _w) = Shuttle::join(waiting)?;
+    expect(
+        "the waiter",
+        waited,
+        Err(TxnError::Canceled(Cancel::Request)),
+    )?;
     Ok(())
+}
+
+/// A `Taken` whose entry is gone is a caller's mistake that would set the data flag on
+/// somebody else's lock: `set_data` with it stops the store (S-STORE §9.2), as a purge before
+/// the end does, and marks nothing of another's entry.
+#[test]
+fn a_stale_taken_stops_the_store() {
+    in_time("a_stale_taken_stops_the_store", || {
+        let (pool, _waits, [a, c], table) =
+            rig::<MemEnv, StdPrimitives, 2>(Arc::new(MemEnv::new(7)), 1);
+        let mut a = Txn::new(a, &table, BIG);
+        let taken = a.take_writing(1, b"k", U, 7);
+        // ROLLBACK TO 3: the lock of 7 goes, and with it the entry.
+        assert!(a.locks.rollback_to(3).unwrap());
+        assert_eq!(held_of(&table, 1, b"k", a.session.owner()), None);
+        // Another takes the key. The stale receipt must not reach that entry.
+        let mut c = Txn::new(c, &table, BIG);
+        c.take_writing(1, b"k", U, 1);
+        let error = a.locks.set_data(&taken, 7).unwrap_err();
+        assert_eq!(error, TxnError::Stopped(ENGINE_INVARIANT));
+        assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
+        assert_eq!(data_of(&table, 1, b"k", c.session.owner()), Some(false));
+    });
 }
 
 /// One holds, one waits, the holder's operation ends with no write and no lock, and the holder
@@ -1063,11 +1121,10 @@ fn undo_one_thread<P: Primitives>() -> Said {
 #[test]
 fn t_undo_wakes() {
     run("t_undo_wakes", PCT, || undo_wakes::<Shuttle>(true));
-    run(
-        "t_undo_wakes, one thread",
-        EXHAUSTIVE,
-        undo_one_thread::<Shuttle>,
-    );
+    // Its one-thread form has two waits in it: its search of every schedule reached the
+    // harness's cap of 100,000 executions, so it is sampled. What it holds is the same in
+    // every schedule.
+    run("t_undo_wakes, one thread", PCT, undo_one_thread::<Shuttle>);
 }
 
 /// The every-schedule form of `t_undo_wakes`, the waiter parked first, on `Fewer` with `EVERY`:
@@ -2476,6 +2533,10 @@ fn shares_of_the_sampled_forms() {
             Box::new(poisoned_lock_waiters::<Shuttle>),
         ),
         ("t_undo_wakes", Box::new(|| undo_wakes::<Shuttle>(true))),
+        (
+            "t_undo_wakes, one thread",
+            Box::new(undo_one_thread::<Shuttle>),
+        ),
         (
             "t_rollback_wakes",
             Box::new(|| rollback_wakes::<Shuttle>(true)),
