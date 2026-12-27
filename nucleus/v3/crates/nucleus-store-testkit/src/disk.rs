@@ -1,0 +1,870 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+//! A disk that logs every call, and what a power cut may leave of it.
+//!
+//! Where the code came from: card A-7c-A wrote it as
+//! `crates/nucleus-store/tests/ckpt_support/disk.rs`, for the store's own
+//! tests, and cards A-7c-B, A-7d-B, A-7d-B2, A-7d-W1 and FLAKE-3 grew it. Card
+//! B-1c-F moved it here unchanged, so that the tests of another crate (card
+//! B-1c-B) judge the commit path with power cuts from the one disk; the
+//! store's tests keep their notes in that file, which now holds them alone.
+//! S-STORE §15, "Crash runs with more than one thread", names this disk. Of
+//! the store it names one plain const, the creation lock's file name, and no
+//! `test-hooks` item, as the crate may not. It is for tests alone, as the
+//! crate is: its `unwrap`s and `assert`s are on what the store's own calls
+//! leave true (a name is renamed that was created), and a failure of one is a
+//! failure of the test, which is why the crate's lint on `unwrap` and `panic`
+//! is allowed for this module.
+//!
+//! [`LogEnv`] passes every call to a `MemEnv` and logs it; one call may be made
+//! to fail. [`Crash`] replays a log up to a cut and keeps, for each file and for
+//! each directory, what is durable and what is not yet synced (E-DURABLE:
+//! `sync_data` covers written bytes, `sync_all` a `set_len` too, `sync_dir` a
+//! directory's entries). Each crash state is the durable part and some of the
+//! unsynced operations, one of which may be torn.
+//!
+//! A sync covers what was there when it began, and one that fails loses it: no
+//! later sync makes it durable, though a crash may still keep it (the least
+//! ENV-SYNCFAIL-1 promises), until something newer in its place is durable. A
+//! test may run something inside a call, and may yield in each call that acts,
+//! for a harness; it may have each call that acts note its beginning too, with
+//! what the store was then ([`LogEnv::begins`]).
+//!
+//! # What a workload notes
+//!
+//! The disk is generic in `N`, what a workload says between two calls
+//! ([`Op::Note`]): the store's tests note where a checkpoint stands, a type
+//! that only the store's `test-hooks` feature has, which this crate may not
+//! name. [`Said`] is what the disk needs of a note. The beginning of a call
+//! that acts is the one note the disk makes itself, by the rule of
+//! [`LogEnv::begins`]: it knows that note as [`Began`], and a workload whose
+//! note can be made from it (`N: From<Began>`) gets it as its own type.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
+use std::time::Duration;
+
+use nucleus_env::{Env, EnvError, File, MemEnv, MemFile, OpenMode};
+use nucleus_store::ckpt::CREATION_LOCK;
+
+/// Lock a test's mutex, recovering from poison.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the disk needs of a note: what a log is read by.
+pub trait Said: Clone + std::fmt::Debug + PartialEq + Send + 'static {}
+impl<N: Clone + std::fmt::Debug + PartialEq + Send + 'static> Said for N {}
+
+/// The beginning of a call that acts, as [`LogEnv::begins`] knows it: the note
+/// a workload makes from it says that the call began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Began {
+    /// The call's name.
+    pub op: &'static str,
+    /// Whether the store had stopped when the call began.
+    pub stopped: bool,
+    /// The thread that made the call.
+    pub thread: ThreadId,
+}
+
+/// One logged call. Files are named by a number, their identity: the creation
+/// lock's is 0, so a store's page file is 1.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op<N> {
+    /// A directory was made.
+    CreateDir(String),
+    /// A file was made: its name and its number.
+    Create(String, usize),
+    /// A file was renamed, from and to.
+    Rename(String, String),
+    /// A file's name was removed.
+    Remove(String),
+    /// The syncs, each with the length of the log when it began.
+    SyncDir(String, usize),
+    /// A write: the file, where, and the bytes.
+    Write(usize, u64, Vec<u8>),
+    /// A file was made this long.
+    SetLen(usize, u64),
+    /// The bytes written to a file were made durable.
+    SyncData(usize, usize),
+    /// A file's bytes and its length were made durable.
+    SyncAll(usize, usize),
+    /// The sync that failed: what it covered is lost.
+    Lost(Box<Op<N>>),
+    /// The exclusive lock of a file was taken, or given back with its handle.
+    Lock(usize, bool),
+    /// The shared lock of a file was taken.
+    Shared(usize),
+    /// A call that changes nothing, by name: a read, a length, an open, a listing.
+    Quiet(&'static str),
+    /// The call that was made to fail, and whether it could change anything.
+    Failed(&'static str, bool),
+    /// What the workload said between two calls.
+    Note(N),
+}
+
+impl<N> Op<N> {
+    /// A call that can change the disk or make a change durable.
+    pub fn acts(&self) -> bool {
+        !matches!(
+            self,
+            Op::Quiet(_)
+                | Op::Note(_)
+                | Op::Lost(_)
+                | Op::Failed(_, false)
+                | Op::Lock(..)
+                | Op::Shared(_)
+        )
+    }
+}
+
+/// The log, and the call to fail.
+struct Log<N> {
+    ops: Vec<Op<N>>,
+    names: BTreeMap<String, usize>,
+    files: usize,
+    calls: usize,
+    fail: Option<usize>,
+    /// The calls of each name.
+    of: BTreeMap<&'static str, usize>,
+    /// The calls to fail, by name and count.
+    fail_of: Vec<(&'static str, usize)>,
+    /// What runs inside a call, by its number, or by its name and count.
+    during: Vec<(When, Box<dyn FnOnce() + Send>)>,
+    /// Called inside each call that acts.
+    pause: Option<fn()>,
+    /// The note each call that acts begins with, made from its name, once the
+    /// test asked for it ([`LogEnv::begins`]).
+    stopped: Option<Arc<dyn Fn(&'static str) -> N + Send + Sync>>,
+    /// Runs on the thread of the call that failed, once the failure is in the
+    /// log ([`LogEnv::after_failure`]).
+    after_failure: Option<Box<dyn FnOnce() + Send>>,
+    /// Where the page file cannot be read.
+    blind: Vec<u64>,
+}
+
+impl<N> Default for Log<N> {
+    fn default() -> Self {
+        Log {
+            ops: Vec::new(),
+            names: BTreeMap::new(),
+            files: 0,
+            calls: 0,
+            fail: None,
+            of: BTreeMap::new(),
+            fail_of: Vec::new(),
+            during: Vec::new(),
+            pause: None,
+            stopped: None,
+            after_failure: None,
+            blind: Vec::new(),
+        }
+    }
+}
+
+/// A call to run something in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// The call of this number.
+    Call(usize),
+    /// The call of this name, the `n`-th from 0.
+    Of(&'static str, usize),
+}
+
+/// A `MemEnv` that logs.
+#[derive(Clone)]
+pub struct LogEnv<N> {
+    inner: MemEnv,
+    log: Arc<Mutex<Log<N>>>,
+}
+
+/// A file of a [`LogEnv`].
+pub struct LogFile<N> {
+    inner: MemFile,
+    id: usize,
+    log: Arc<Mutex<Log<N>>>,
+}
+
+/// Count a call, run what the test placed in it, and fail it if it is the one.
+/// The answer is the length of the log when it began.
+fn enter<N>(log: &Mutex<Log<N>>, op: &'static str, acts: bool) -> Result<usize, EnvError> {
+    // The beginning of a call that acts, for a test that judges by it. The
+    // note is made before the log is taken, and with nothing held: it may wait
+    // for a lock of the store's, or drop the store. Another thread's entry may
+    // lie between the note and its place in the log, so a note is true to the
+    // moment its call began, not to its place in the log.
+    let began = acts
+        .then(|| lock(log).stopped.clone())
+        .flatten()
+        .map(|began| began(op));
+    if let Some(n) = began {
+        lock(log).ops.push(Op::Note(n));
+    }
+    let (from, n, of, run, pause) = {
+        let mut l = lock(log);
+        let n = l.calls;
+        l.calls += 1;
+        let count = l.of.entry(op).or_insert(0);
+        let of = *count;
+        *count += 1;
+        let at = l
+            .during
+            .iter()
+            .position(|(w, _)| [When::Call(n), When::Of(op, of)].contains(w));
+        let run = at.map(|i| l.during.remove(i).1);
+        (l.ops.len(), n, of, run, l.pause.filter(|_| acts))
+    };
+    if let Some(run) = run {
+        run();
+    }
+    if let Some(pause) = pause {
+        pause();
+    }
+    let mut l = lock(log);
+    if l.fail == Some(n) || l.fail_of.contains(&(op, of)) {
+        l.ops.push(Op::Failed(op, acts));
+        // With nothing held, so that other threads act meanwhile.
+        let after = l.after_failure.take();
+        drop(l);
+        if let Some(after) = after {
+            after();
+        }
+        return Err(EnvError::Io {
+            op,
+            path: "injected".into(),
+            kind: std::io::ErrorKind::Other,
+            detail: format!("call {n}"),
+        });
+    }
+    if !acts {
+        l.ops.push(Op::Quiet(op));
+    }
+    Ok(from)
+}
+
+/// A sync: logged with where it began, or lost.
+fn sync<N>(
+    log: &Mutex<Log<N>>,
+    name: &'static str,
+    op: impl Fn(usize) -> Op<N>,
+) -> Result<(), EnvError> {
+    let from = lock(log).ops.len();
+    match enter(log, name, true) {
+        Ok(_) => {
+            lock(log).ops.push(op(from));
+            Ok(())
+        }
+        Err(e) => {
+            lock(log).ops.push(Op::Lost(Box::new(op(from))));
+            Err(e)
+        }
+    }
+}
+
+impl<N: Said> LogEnv<N> {
+    /// An empty disk; call number `fail` fails.
+    pub fn new(fail: Option<usize>) -> LogEnv<N> {
+        LogEnv {
+            inner: MemEnv::new(7),
+            log: Arc::new(Mutex::new(Log {
+                fail,
+                ..Log::default()
+            })),
+        }
+    }
+
+    /// Add a note.
+    pub fn note(&self, n: N) {
+        lock(&self.log).ops.push(Op::Note(n));
+    }
+
+    /// The log so far.
+    pub fn ops(&self) -> Vec<Op<N>> {
+        lock(&self.log).ops.clone()
+    }
+
+    /// How many calls were made.
+    pub fn calls(&self) -> usize {
+        lock(&self.log).calls
+    }
+
+    /// Run `f` inside the call `when`, before it does anything.
+    pub fn during(&self, when: When, f: impl FnOnce() + Send + 'static) {
+        lock(&self.log).during.push((when, Box::new(f)));
+    }
+
+    /// From now on every call that acts notes, as it begins, a note made from
+    /// [`Began`] with what `stopped` says of the store then: whether a call
+    /// into it would be refused. The store's tests note it as their own
+    /// `Note::Began`; a workload that needs it makes its note from [`Began`].
+    /// A test that made a call fail judges what came after the failure by what
+    /// was begun once the store had stopped, not by where a call ended in the
+    /// log: a call the failure overtook ends after it, and until the failing
+    /// thread has stopped the store, others may still begin calls. `stopped`
+    /// is asked with nothing of the log's held, by the thread that makes the
+    /// call, and the note is made before the log is taken: a note is true to
+    /// the moment its call began, not to its place in the log.
+    pub fn begins(&self, stopped: impl Fn() -> bool + Send + Sync + 'static)
+    where
+        N: From<Began>,
+    {
+        let began = move |op: &'static str| {
+            let stopped = stopped();
+            let thread = std::thread::current().id();
+            N::from(Began {
+                op,
+                stopped,
+                thread,
+            })
+        };
+        lock(&self.log).stopped = Some(Arc::new(began));
+    }
+
+    /// Run `f` on the thread of the call that is made to fail, after the
+    /// failure is in the log and before the call returns. Nothing has acted on
+    /// the error then: on the WAL path the store has neither stopped nor
+    /// marked, so other threads may still begin calls, and what they begin is
+    /// the test's to judge.
+    pub fn after_failure(&self, f: impl FnOnce() + Send + 'static) {
+        lock(&self.log).after_failure = Some(Box::new(f));
+    }
+
+    /// Fail the `n`-th call of `op` from now on, counted from 0. The answer is
+    /// that call, for [`LogEnv::during`].
+    pub fn fail_next(&self, op: &'static str, n: usize) -> When {
+        let mut l = lock(&self.log);
+        let at = l.of.get(op).copied().unwrap_or(0) + n;
+        l.fail_of.push((op, at));
+        When::Of(op, at)
+    }
+
+    /// Fail the `n`-th call from now on, counted from 0, or none.
+    pub fn fail_after(&self, n: Option<usize>) {
+        let mut l = lock(&self.log);
+        l.fail = n.map(|n| l.calls + n);
+    }
+
+    /// What a process sees of the files now, synced or not.
+    pub fn now_there(&self) -> Files {
+        let read = |path: &str| {
+            let f = self.inner.open(path, OpenMode::Read).unwrap();
+            let mut bytes = vec![0; f.len().unwrap() as usize];
+            assert_eq!(f.read_at(0, &mut bytes).unwrap(), bytes.len());
+            (path.to_string(), bytes)
+        };
+        let mut out = Files::new();
+        for name in self.inner.list_dir("").unwrap() {
+            match self.inner.list_dir(&name) {
+                Ok(inside) => out.extend(inside.iter().map(|n| read(&format!("{name}/{n}")))),
+                Err(_) => out.extend([read(&name)]),
+            }
+        }
+        out
+    }
+
+    /// The same disk, with its log, for another process: no handle is open.
+    pub fn again(&self) -> LogEnv<N> {
+        let env = LogEnv::new(None);
+        let ops = self.ops();
+        for op in &ops {
+            if let Op::CreateDir(dir) = op {
+                env.inner.create_dir(dir).unwrap();
+            }
+        }
+        for (name, bytes) in self.now_there() {
+            let f = env.inner.open(&name, OpenMode::CreateNew).unwrap();
+            f.write_at(0, &bytes).unwrap();
+        }
+        let l = lock(&self.log);
+        *lock(&env.log) = Log {
+            ops,
+            names: l.names.clone(),
+            files: l.files,
+            ..Log::default()
+        };
+        env
+    }
+
+    /// Forget the calls that [`LogEnv::fail_next`] would still fail.
+    pub fn fail_no_more(&self) {
+        lock(&self.log).fail_of.clear();
+    }
+
+    /// The `n`-th call of `op` from now on, counted from 0.
+    pub fn next(&self, op: &'static str, n: usize) -> When {
+        When::Of(op, lock(&self.log).of.get(op).copied().unwrap_or(0) + n)
+    }
+
+    /// From now on a read of the page file that begins at one of `at` fails.
+    pub fn blind(&self, at: &[u64]) {
+        lock(&self.log).blind = at.to_vec();
+    }
+
+    /// Yield inside each call that acts, from now on.
+    pub fn pausing(&self, pause: fn()) {
+        lock(&self.log).pause = Some(pause);
+    }
+
+    fn push(&self, op: Op<N>) {
+        lock(&self.log).ops.push(op);
+    }
+}
+
+impl<N: Said> Env for LogEnv<N> {
+    type File = LogFile<N>;
+
+    fn open(&self, path: &str, mode: OpenMode) -> Result<LogFile<N>, EnvError> {
+        let new = mode == OpenMode::CreateNew;
+        enter(&self.log, "open", new)?;
+        let inner = self.inner.open(path, mode)?;
+        let mut l = lock(&self.log);
+        let id = if new {
+            let id = if path == CREATION_LOCK {
+                0
+            } else {
+                l.files += 1;
+                l.files
+            };
+            l.names.insert(path.into(), id);
+            l.ops.push(Op::Create(path.into(), id));
+            id
+        } else {
+            l.names[path]
+        };
+        drop(l);
+        Ok(LogFile {
+            inner,
+            id,
+            log: Arc::clone(&self.log),
+        })
+    }
+
+    fn create_dir(&self, path: &str) -> Result<(), EnvError> {
+        enter(&self.log, "create_dir", true)?;
+        self.inner.create_dir(path)?;
+        self.push(Op::CreateDir(path.into()));
+        Ok(())
+    }
+
+    fn sync_dir(&self, path: &str) -> Result<(), EnvError> {
+        sync(&self.log, "sync_dir", |from| Op::SyncDir(path.into(), from))?;
+        self.inner.sync_dir(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), EnvError> {
+        enter(&self.log, "rename", true)?;
+        self.inner.rename(from, to)?;
+        let mut l = lock(&self.log);
+        let id = l.names.remove(from).unwrap();
+        // S-STORE §12.1: a recycling takes a name that no segment file holds.
+        assert!(l.names.insert(to.into(), id).is_none(), "{to} is taken");
+        l.ops.push(Op::Rename(from.into(), to.into()));
+        Ok(())
+    }
+
+    fn remove(&self, path: &str) -> Result<(), EnvError> {
+        // S-STORE §14 step 5: an open takes segments away; no store removes else.
+        assert!(parent(path).starts_with("wal-"), "{path} is removed");
+        enter(&self.log, "remove", true)?;
+        self.inner.remove(path)?;
+        let mut l = lock(&self.log);
+        l.names.remove(path).unwrap();
+        l.ops.push(Op::Remove(path.into()));
+        Ok(())
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, EnvError> {
+        enter(&self.log, "exists", false)?;
+        self.inner.exists(path)
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, EnvError> {
+        enter(&self.log, "list_dir", false)?;
+        self.inner.list_dir(path)
+    }
+
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.inner.sleep(d);
+    }
+
+    fn rand(&self) -> u64 {
+        self.inner.rand()
+    }
+
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        self.inner.secret(buf)
+    }
+}
+
+impl<N> LogFile<N> {
+    fn did(&self, op: Op<N>) -> Result<(), EnvError> {
+        lock(&self.log).ops.push(op);
+        Ok(())
+    }
+}
+
+impl<N: Said> File for LogFile<N> {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {
+        enter(&self.log, "read_at", false)?;
+        if self.id == 1 && lock(&self.log).blind.contains(&off) {
+            return Err(EnvError::Io {
+                op: "read_at",
+                path: "blind".into(),
+                kind: std::io::ErrorKind::Other,
+                detail: format!("at {off}"),
+            });
+        }
+        self.inner.read_at(off, buf)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), EnvError> {
+        enter(&self.log, "write_at", true)?;
+        self.inner.write_at(off, buf)?;
+        self.did(Op::Write(self.id, off, buf.to_vec()))
+    }
+
+    fn sync_data(&self) -> Result<(), EnvError> {
+        sync(&self.log, "sync_data", |from| Op::SyncData(self.id, from))
+    }
+
+    fn sync_all(&self) -> Result<(), EnvError> {
+        sync(&self.log, "sync_all", |from| Op::SyncAll(self.id, from))
+    }
+
+    fn len(&self) -> Result<u64, EnvError> {
+        enter(&self.log, "len", false)?;
+        self.inner.len()
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), EnvError> {
+        enter(&self.log, "set_len", true)?;
+        self.inner.set_len(len)?;
+        self.did(Op::SetLen(self.id, len))
+    }
+
+    fn lock_exclusive(&self) -> Result<(), EnvError> {
+        enter(&self.log, "lock_exclusive", false)?;
+        self.inner.lock_exclusive()?;
+        self.did(Op::Lock(self.id, true))
+    }
+
+    fn lock_shared(&self) -> Result<(), EnvError> {
+        enter(&self.log, "lock_shared", false)?;
+        self.inner.lock_shared()?;
+        self.did(Op::Shared(self.id))
+    }
+
+    fn unlock(&self) -> Result<(), EnvError> {
+        self.inner.unlock()
+    }
+}
+
+impl<N> Drop for LogFile<N> {
+    fn drop(&mut self) {
+        lock(&self.log).ops.push(Op::Lock(self.id, false));
+    }
+}
+
+/// The files of a disk after a crash, by name.
+pub type Files = BTreeMap<String, Vec<u8>>;
+
+/// A disk that holds `files`, all of it durable. Its random values are those of
+/// every other `LogEnv`: the next creation draws the id of the first one again.
+pub fn disk<N: Said>(files: &Files) -> LogEnv<N> {
+    let env = LogEnv::<N>::new(None);
+    let mut dirs = BTreeSet::from([""]);
+    for (name, bytes) in files {
+        if let Some((dir, _)) = name.split_once('/')
+            && dirs.insert(dir)
+        {
+            env.create_dir(dir).unwrap();
+        }
+        let f = env.open(name, OpenMode::CreateNew).unwrap();
+        f.write_at(0, bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    dirs.iter().for_each(|d| env.sync_dir(d).unwrap());
+    env
+}
+
+/// An unsynced operation.
+#[derive(Debug, Clone)]
+enum Loose {
+    Write(usize, u64, Vec<u8>),
+    SetLen(usize, u64),
+    /// The entry `to` for a file, and the entry it leaves, if it was renamed.
+    Entry(usize, Option<String>, String),
+    /// The entry of a file that was removed.
+    Gone(String),
+    Dir(String),
+}
+
+impl Loose {
+    /// The directory entries it changes.
+    fn entries(&self) -> impl Iterator<Item = &String> {
+        let (one, other) = match self {
+            Loose::Entry(_, from, to) => (Some(to), from.as_ref()),
+            Loose::Gone(name) => (Some(name), None),
+            _ => (None, None),
+        };
+        one.into_iter().chain(other)
+    }
+}
+
+/// What of the unsynced operations a crash state keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Nothing that is not synced.
+    None,
+    /// Everything that is not synced, whole.
+    All,
+    /// All but the `i`-th.
+    AllBut(usize),
+    /// The `i`-th alone.
+    Only(usize),
+    /// All, the `i`-th, a write, with every second sector only.
+    AllTorn(usize),
+    /// The `i`-th alone, with every second sector only.
+    OnlyTorn(usize),
+    /// Those whose bit is set, the first one's the lowest.
+    These(u64),
+}
+
+/// A log replayed up to a cut.
+#[derive(Debug, Clone, Default)]
+pub struct Crash {
+    durable: BTreeMap<usize, Vec<u8>>,
+    entries: BTreeMap<String, usize>,
+    dirs: Vec<String>,
+    loose: Vec<Loose>,
+    /// When each of `loose` was logged; `usize::MAX` once a sync lost it.
+    when: Vec<usize>,
+    steps: usize,
+    /// The name each file has now.
+    names: BTreeMap<String, usize>,
+}
+
+/// The directory of `path`.
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `bytes` written into `file` at `off`; with `torn`, every second sector.
+fn put(file: &mut Vec<u8>, off: u64, bytes: &[u8], torn: bool) {
+    let off = off as usize;
+    if file.len() < off + bytes.len() {
+        file.resize(off + bytes.len(), 0);
+    }
+    for (i, sector) in bytes.chunks(512).enumerate() {
+        if !torn || i % 2 == 1 {
+            file[off + i * 512..][..sector.len()].copy_from_slice(sector);
+        }
+    }
+}
+
+/// Whether `sync` covers `l`, logged at `when`.
+fn covers<N>(sync: &Op<N>, l: &Loose, when: usize) -> bool {
+    let (of, from) = match (sync, l) {
+        (Op::SyncData(id, from), Loose::Write(i, ..)) => (i == id, from),
+        (Op::SyncAll(id, from), Loose::Write(i, ..) | Loose::SetLen(i, _)) => (i == id, from),
+        (Op::SyncDir(d, from), Loose::Entry(_, _, to)) => (parent(to) == d, from),
+        (Op::SyncDir(d, from), Loose::Dir(name) | Loose::Gone(name)) => (parent(name) == d, from),
+        _ => return false,
+    };
+    of && when < *from
+}
+
+impl Crash {
+    /// The next operation of the log happened.
+    pub fn step<N>(&mut self, op: &Op<N>) {
+        self.happened(op);
+        self.when.resize(self.loose.len(), self.steps);
+        self.steps += 1;
+    }
+
+    fn happened<N>(&mut self, op: &Op<N>) {
+        match op {
+            Op::CreateDir(d) => self.loose.push(Loose::Dir(d.clone())),
+            Op::Create(name, id) => {
+                self.durable.insert(*id, Vec::new());
+                self.names.insert(name.clone(), *id);
+                self.loose.push(Loose::Entry(*id, None, name.clone()));
+            }
+            Op::Rename(from, to) => {
+                let id = self.names.remove(from).unwrap();
+                self.names.insert(to.clone(), id);
+                self.loose
+                    .push(Loose::Entry(id, Some(from.clone()), to.clone()));
+            }
+            Op::Remove(name) => {
+                self.names.remove(name).unwrap();
+                self.loose.push(Loose::Gone(name.clone()));
+            }
+            Op::Write(id, off, bytes) => self.loose.push(Loose::Write(*id, *off, bytes.clone())),
+            Op::SetLen(id, len) => self.loose.push(Loose::SetLen(*id, *len)),
+            Op::SyncData(..) | Op::SyncAll(..) | Op::SyncDir(..) => self.settle(op),
+            Op::Lost(sync) => {
+                for (l, when) in self.loose.iter().zip(&mut self.when) {
+                    if covers(sync, l, *when) {
+                        *when = usize::MAX;
+                    }
+                }
+            }
+            Op::Quiet(_) | Op::Failed(..) | Op::Note(_) | Op::Lock(..) | Op::Shared(_) => {}
+        }
+    }
+
+    /// The loose operations that `sync` covers become durable.
+    fn settle<N>(&mut self, sync: &Op<N>) {
+        let loose = std::mem::take(&mut self.loose);
+        for (l, when) in loose.into_iter().zip(std::mem::take(&mut self.when)) {
+            if covers(sync, &l, when) {
+                self.supersede(&l);
+                self.apply(&l, false);
+            } else {
+                self.loose.push(l);
+                self.when.push(when);
+            }
+        }
+    }
+
+    /// `newer` becomes durable: what an older operation, lost by a failed sync,
+    /// did in the same place is gone for good.
+    fn supersede(&mut self, newer: &Loose) {
+        let loose = std::mem::take(&mut self.loose);
+        for (l, when) in loose.into_iter().zip(std::mem::take(&mut self.when)) {
+            let mut keep = |l| {
+                self.loose.push(l);
+                self.when.push(when);
+            };
+            match (&l, newer) {
+                (Loose::Write(id, off, bytes), Loose::Write(new, at, over)) if id == new => {
+                    let (end, to) = (off + bytes.len() as u64, at + over.len() as u64);
+                    if to <= *off || end <= *at {
+                        keep(l);
+                        continue;
+                    }
+                    if off < at {
+                        keep(Loose::Write(
+                            *id,
+                            *off,
+                            bytes[..(at - off) as usize].to_vec(),
+                        ));
+                    }
+                    if to < end {
+                        keep(Loose::Write(*id, to, bytes[(to - off) as usize..].to_vec()));
+                    }
+                }
+                (Loose::SetLen(id, _), Loose::SetLen(new, _)) if id == new => {}
+                (Loose::Entry(..) | Loose::Gone(_), Loose::Entry(..) | Loose::Gone(_))
+                    if l.entries().all(|n| newer.entries().any(|m| m == n)) => {}
+                // Of a rename onto a name that is gone, the old name's end is left.
+                (Loose::Entry(_, Some(from), to), Loose::Gone(gone)) if to == gone => {
+                    keep(Loose::Gone(from.clone()));
+                }
+                _ => keep(l),
+            }
+        }
+    }
+
+    fn apply(&mut self, l: &Loose, torn: bool) {
+        match l {
+            Loose::Write(id, off, bytes) => {
+                put(self.durable.get_mut(id).unwrap(), *off, bytes, torn);
+            }
+            Loose::SetLen(id, len) => self.durable.get_mut(id).unwrap().resize(*len as usize, 0),
+            Loose::Entry(id, from, to) => {
+                if let Some(from) = from {
+                    self.entries.remove(from);
+                }
+                self.entries.insert(to.clone(), *id);
+            }
+            Loose::Gone(name) => {
+                self.entries.remove(name);
+            }
+            Loose::Dir(d) => self.dirs.push(d.clone()),
+        }
+    }
+
+    /// How many removals are not synced.
+    pub fn removals(&self) -> usize {
+        let gone = |l: &&Loose| matches!(l, Loose::Gone(_));
+        self.loose.iter().filter(gone).count()
+    }
+
+    /// How many operations are not synced.
+    pub fn loose(&self) -> usize {
+        self.loose.len()
+    }
+
+    /// Every choice this module makes at this cut. `fresh` says whether the last
+    /// step added a loose operation; if not, the choices that keep one
+    /// operation alone were made at an earlier cut.
+    pub fn choices(&self, fresh: bool) -> Vec<Keep> {
+        let n = self.loose.len();
+        let write = |i: &usize| matches!(self.loose[*i], Loose::Write(..));
+        let mut out = vec![Keep::None, Keep::All];
+        if n == 0 {
+            return vec![Keep::None];
+        }
+        out.extend((0..n).map(Keep::AllBut));
+        out.extend((0..n).filter(write).map(Keep::AllTorn));
+        if fresh {
+            out.push(Keep::Only(n - 1));
+            out.extend(Some(n - 1).filter(write).map(Keep::OnlyTorn));
+        }
+        out
+    }
+
+    /// Every set of the operations that are not synced, if they are few; else
+    /// [`Crash::choices`].
+    pub fn subsets(&self) -> Vec<Keep> {
+        if self.loose.len() > 7 {
+            return self.choices(true);
+        }
+        let torn = self
+            .choices(true)
+            .into_iter()
+            .filter(|k| matches!(k, Keep::AllTorn(_)));
+        (0..1 << self.loose.len())
+            .map(Keep::These)
+            .chain(torn)
+            .collect()
+    }
+
+    /// The files a crash leaves that keeps `keep`.
+    pub fn files(&self, keep: Keep) -> Files {
+        let mut after = self.clone();
+        let loose = std::mem::take(&mut after.loose);
+        for (i, l) in loose.iter().enumerate() {
+            let (kept, torn) = match keep {
+                Keep::None => (false, false),
+                Keep::All => (true, false),
+                Keep::AllBut(j) => (i != j, false),
+                Keep::Only(j) => (i == j, false),
+                Keep::AllTorn(j) => (true, i == j),
+                Keep::OnlyTorn(j) => (i == j, true),
+                Keep::These(set) => (set >> i & 1 == 1, false),
+            };
+            if kept {
+                after.apply(l, torn);
+            }
+        }
+        let Crash {
+            mut durable,
+            entries,
+            dirs,
+            ..
+        } = after;
+        entries
+            .into_iter()
+            .filter(|(name, _)| parent(name).is_empty() || dirs.iter().any(|d| d == parent(name)))
+            .map(|(name, id)| (name, durable.remove(&id).unwrap_or_default()))
+            .collect()
+    }
+}

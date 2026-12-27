@@ -2,6 +2,12 @@
 //! harness"), for tests alone: a dev-dependency of the crates whose tests use
 //! it, and of nothing else.
 //!
+//! The crate holds the logging disk too (card B-1c-F; [`disk`]): the `Env`
+//! that logs every call, and the crash states a log allows (S-STORE §15,
+//! "Crash runs with more than one thread"), for the same tests. Of the store
+//! it names no `test-hooks` item either: one plain const, the creation lock's
+//! file name.
+//!
 //! **It re-exports no item of the store**, by `pub use`, by a type alias or by a
 //! macro. The API lint (`scripts/check-api-surface.sh`) does not look at paths
 //! through this crate yet (TOOL-CORE-TXN-1-F1), so such an item would reach a crate
@@ -103,6 +109,7 @@ use shuttle::sync::{
 use shuttle::{Config, FailurePersistence, MaxSteps, Runner};
 
 pub mod clock;
+pub mod disk;
 pub mod monitor;
 pub mod suite;
 
