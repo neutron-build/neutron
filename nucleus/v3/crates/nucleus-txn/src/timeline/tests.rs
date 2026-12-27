@@ -611,24 +611,32 @@ fn t_snap_order_every_schedule() {
     snap_order_forms::<Fewer>(EVERY, true);
 }
 
-/// I-M's other half: `M` never falls, whoever reads it and whenever (mutant LARGE-LATE: a
-/// flip's `large` is written in a second hold, after `publish`, and `M` passes the flip for a
-/// moment). The frontier is 5; one thread flips commit 6 and finalizes it; the other reads
-/// `visible_ts` and `M` six times, yielding between reads, and keeps the most of `M` it saw.
-/// `M` goes from 5 to 5 (the flip: visible, not materialized) and then to 6 (the finalize),
-/// and never back. The atomic counts, in plain `std`, the schedules in which the reader read
+/// I-M's other half: `M` never falls and never passes `visible_ts`, whoever reads it and
+/// whenever (mutant LARGE-LATE: a flip's `large` is written in a second hold, after
+/// `publish`, and `M` passes the flip for a moment). The frontier is 5; one thread flips
+/// commit 6, finalizes it, and does commit 7, a small one; the other reads `M` and then
+/// `visible_ts` six times, yielding between reads, and keeps the most of `M` it saw. `M` goes
+/// from 5 to 5 (the flip: visible, not materialized), to 6 (the finalize) and to 7 (the small
+/// commit), and never back; and it is never above `visible_ts` to the reader, which is why
+/// the writer stores `visible_ts` first. The atomic counts, in plain `std`, the schedules in which the reader read
 /// between the flip and the finalize: `visible_ts` 6 and `M` 5.
 fn m_during_a_flip<P: Primitives>(between: &Arc<AtomicUsize>) -> Said {
     let (_env, _pool, timeline, [mut a, _r]) = timeline::<P, 2>(2, 5, 5);
-    let ticket = give(&timeline, a.owner());
+    let (ticket, small) = (give(&timeline, a.owner()), give(&timeline, a.owner()));
     let for_reader = Arc::clone(&timeline);
     let seen = Arc::clone(between);
     let reader = Shuttle::spawn(move || {
         let (mut most, mut between) = (5u64, 0u32);
         for _ in 0..6 {
-            let (v, m) = (for_reader.visible_ts(), for_reader.materialized());
+            // `M` first, then `visible_ts`: `M` is written after it and lags it, so a reader that
+            // wants both reads the one that lags first, or it may pair an old `visible_ts` with
+            // a new `M` (C-2).
+            let (m, v) = (for_reader.materialized(), for_reader.visible_ts());
             if m < most {
                 return Err(format!("M fell from {most} to {m}"));
+            }
+            if m > v {
+                return Err(format!("M {m} is above visible_ts {v}"));
             }
             most = m;
             if (v, m) == (6, 5) {
@@ -643,8 +651,9 @@ fn m_during_a_flip<P: Primitives>(between: &Arc<AtomicUsize>) -> Said {
     });
     let unfinalized = ticket.flipped(&mut a).map_err(text)?;
     unfinalized.finalized().map_err(text)?;
+    small.done(&mut a).map_err(text)?;
     Shuttle::join(reader)?.map_err(text)?;
-    if (timeline.visible_ts(), timeline.materialized()) != (6, 6) {
+    if (timeline.visible_ts(), timeline.materialized()) != (7, 7) {
         return Err(format!(
             "at the end visible_ts is {} and M {}",
             timeline.visible_ts(),
@@ -691,13 +700,16 @@ fn t_m_during_a_flip_every_schedule() {
 enum Ack {
     /// Two threads: `B` does 2 and waits for 2; `A` does 1 later.
     TwoThreads,
+    /// As that, and then `B` waits again, for a commit `A` is yet to make: the flag of the
+    /// first wait must not end the second.
+    Again,
     /// As that, and `C` waits for 3 in `B`'s parking place: `B`'s signal wakes `C` without a
     /// grant, and `C` must sleep on until 3 is done.
     HigherInOnePlace,
     /// `B` and `C` both wait for 2, in one parking place: one advance wakes them both.
     BothInOnePlace,
 }
-use Ack::{BothInOnePlace, HigherInOnePlace, TwoThreads};
+use Ack::{Again, BothInOnePlace, HigherInOnePlace, TwoThreads};
 
 /// I-ACK's wait and C-VISIBLE-PREFIX (C-T0 §11's `t_ack_after_visible`; I-ACK-PREFIX over
 /// visibility): commits 1 and 2 are given, thread `B` does 2 and waits for 2, and thread `A`
@@ -706,7 +718,7 @@ use Ack::{BothInOnePlace, HigherInOnePlace, TwoThreads};
 /// (the harness's model threads share one), the schedules in which `B` slept.
 fn ack_waits<P: Primitives>(form: Ack, slept: &Arc<AtomicUsize>) -> Said {
     match form {
-        TwoThreads => {
+        TwoThreads | Again => {
             let (_env, _pool, timeline, [mut a, mut b]) = timeline::<P, 2>(2, 0, 0);
             let (first, second) = (give(&timeline, a.owner()), give(&timeline, b.owner()));
             let (for_b, waits, slot) =
@@ -718,13 +730,43 @@ fn ack_waits<P: Primitives>(form: Ack, slept: &Arc<AtomicUsize>) -> Said {
             });
             // A does 1 later.
             first.done(&mut a).map_err(text)?;
-            let (waited, visible, _b) = Shuttle::join(of_b)??;
+            let (waited, visible, mut b) = Shuttle::join(of_b)??;
             expect("B's wait", waited, Ok(()))?;
             if visible < 2 {
                 return Err(format!("B returned with visible_ts {visible}"));
             }
             if waits.slept(slot) > 0 {
                 slept.fetch_add(1, Ordering::SeqCst);
+            }
+            // A ts that is visible already is no wait at all.
+            expect(
+                "a ts that is visible already",
+                timeline.wait_visible(&mut b, 1),
+                Ok(()),
+            )?;
+            if form == Again {
+                // B's second wait, for a commit that is given and not done: it must sleep,
+                // whatever its flag was when the first wait ended (a flag left set by the
+                // first would keep it awake, turning on the spot). Until it sleeps: no spin
+                // without a yield, and this form is sampled only.
+                let third = give(&timeline, a.owner());
+                let slept_before = waits.slept(slot);
+                let for_b = Arc::clone(&timeline);
+                let again = Shuttle::spawn(move || {
+                    let waited = for_b.wait_visible(&mut b, 3);
+                    Ok::<_, String>((waited, for_b.visible_ts()))
+                });
+                while waits.slept(slot) == slept_before {
+                    yield_now::<P>();
+                }
+                expect("3 is done", third.done(&mut a), Ok(()))?;
+                let (waited, visible) = Shuttle::join(again)??;
+                expect("B's second wait", waited, Ok(()))?;
+                if visible < 3 {
+                    return Err(format!(
+                        "B came back from its second wait with visible_ts {visible}"
+                    ));
+                }
             }
         }
         HigherInOnePlace | BothInOnePlace => {
@@ -787,7 +829,7 @@ fn ack_waits<P: Primitives>(form: Ack, slept: &Arc<AtomicUsize>) -> Said {
 
 fn ack_waits_forms<P: Primitives>(bounds: Bounds, every: bool) {
     // Every form must have reached its case: B slept in some schedule of each.
-    for form in [TwoThreads, HigherInOnePlace, BothInOnePlace] {
+    for form in [TwoThreads, Again, HigherInOnePlace, BothInOnePlace] {
         let slept = Arc::new(AtomicUsize::new(0));
         let for_run = Arc::clone(&slept);
         run(

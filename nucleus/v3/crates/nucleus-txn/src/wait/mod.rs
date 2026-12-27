@@ -20,6 +20,11 @@
 //!   the mark before the mutex is released, and broadcasts after; so does a panic between a
 //!   walk and the signals of those it granted.
 //!
+//! Card B-1c-A's [`timeline`](crate::timeline) uses the same parking places for a commit's wait
+//! for its visibility (`Session::park_until_woken`: woken or poisoned, no cancel and no
+//! deadline), the same guards for a panic (`MarkOnPanic`, `BroadcastOnPanic`, `Held`) and the
+//! same `stop`, so that it has no joiner and no condition variable of its own.
+//!
 //! **Order.** The mutex of the graph and that of a place are leaves: neither is held while
 //! anything else is taken, the other one included. One exception, for an object that has a
 //! queue (C-T0 §2.6, §6.3 "Queueing"): a table's mutex, then the graph's, in this order and

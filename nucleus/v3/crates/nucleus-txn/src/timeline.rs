@@ -8,34 +8,43 @@
 //! - **C-VISIBLE-PREFIX** (docs/C-T0-txn-protocol.md §3.1 step 3): `visible_ts` is the largest
 //!   `t` such that every commit at or below `t` is applied (a small commit) or flipped (a large
 //!   one), and durable for `on`. The prefix advances only over commits that are done, one at a
-//!   time ([`Prefix::land`]): a commit that is done behind one that is not waits in
-//!   [`Prefix::done`], and nothing ever skips it.
-//! - **I-M** (§3.5; docs/S-STORE.md §13 step 0 takes `T := M`): `M = min(visible_ts, min{c − 1
-//!   : c large, committed, not finalized})`. [`Prefix::publish`] is the only place `M` is
-//!   computed, and it writes `visible_ts` first and `M` after it (card B-1c-A, C-2). So `M`
-//!   never passes a commit that is not applied, and neither ever falls.
+//!   time (`Prefix::land`): a commit that is done behind one that is not waits in
+//!   `Prefix::done`, and nothing ever skips it.
+//! - **I-M** (§3.5), which is **I-CKPT-AT-T's `M`** (§3.5 "The store's apply frontier is `M`";
+//!   docs/S-STORE.md §13 step 0 takes `T := M`, and a checkpoint image depends on no
+//!   provisional entry): `M = min(visible_ts, min{c − 1 : c large, committed, not finalized})`.
+//!   `Prefix::publish` is the only place `M` is computed, and it writes `visible_ts` first
+//!   and `M` after it (card B-1c-A, C-2). So `M` never passes a commit that is not applied,
+//!   `M ≤ visible_ts` to whoever reads the two, and neither ever falls.
 //! - **I-VIS** (§2.2: `Committed(c)` before `visible_ts ≥ c`) and **I-WAL-TS-ORDER** (S-STORE
 //!   §12.4): the ts is drawn and the owner set in the sequencer's critical section, around the
 //!   append ([`Section`]; card B-1c-A, C-6, C-7). Only a [`Ticket`] makes a commit visible, and
 //!   only [`Section::committed`] gives a ticket, after the owner's state is set. A section that
 //!   ends without `committed` leaves no ts given; a ticket that is dropped unused stops the
 //!   store, since the commit it stands for would stall every later one in silence.
+//! - **I-ACK's wait** (§3.4: COMMIT returns only once `visible_ts ≥ c`; S-STORE §9.2 item 3's
+//!   "commit-ack and visibility waiters"): [`Timeline::wait_visible`] returns only then, or
+//!   with the poison's error. It sleeps in a parking place of `wait`; its predicate is woken
+//!   or poisoned, so the mark is looked at under the place's mutex before it sleeps, and the
+//!   store's one broadcast reaches the place (mutants ACK-BEFORE-VISIBLE, WAIT-NO-LOOK,
+//!   CLEARED-AFTER-LOOK, WAKES-FIRST-ONLY, POISON-LOST-WAKEUP). A cancel and the timeouts do
+//!   not end it (card B-1c-A, C-5).
 //! - **I-SNAP-ORDER** (§3.6): a snapshot's `S = visible_ts` is read and registered in one hold
 //!   of the registry's mutex ([`Timeline::snapshot`]); a caller-chosen `t` is checked against
 //!   the published `W` in that hold, or refused with 72000 ([`TxnError::NoSnapshot`]).
 //! - **I-W-FLOOR, the bounds** (§3.7 step 3; card B-1c-A, C-9): `W` starts at the store's
 //!   `gc_w`, never above the recovered frontier, and never falls; `W ≤ M ≤ visible_ts`. The rule
-//!   that computes `W` from what is registered is card B-3's: [`Timeline::publish_w`] is a
+//!   that computes `W` from what is registered is card B-3's: `Timeline::publish_w` is a
 //!   test's stand-in for it.
 //!
 //! # Order of the mutexes (§2.6 "Short internal mutexes")
 //!
-//! The SSI mutex (a later card), then the sequencer ([`Timeline::last`]), then the WAL's two
+//! The SSI mutex (a later card), then the sequencer (`Timeline::last`), then the WAL's two
 //! sections: a [`Section`] holds the sequencer from [`Timeline::section`] to
 //! [`Section::committed`], and `outer`, what the caller took before it, is let go after it. The
 //! prefix and the registry are each held alone, and a parking place too. Nothing of this module
 //! is held while a record waits for room in the WAL's buffer, nor while a latch, the gate, a
-//! stripe or a table is taken. [`Waits::stop`] and every signal are made with none held.
+//! stripe or a table is taken. `Waits::stop` and every signal are made with none held.
 //!
 //! # A failure
 //!
@@ -58,7 +67,7 @@ use crate::wait::{BroadcastOnPanic, MarkOnPanic, OnPanic, Owner, Session, Slot, 
 
 /// What other threads may read of the timeline without a mutex (card B-1c-A, C-2): the store
 /// asks for `M` under the epoch gate, and a snapshot reads `visible_ts` under the registry's
-/// mutex, each by one load. Both are written only by [`Prefix::publish`], under the prefix
+/// mutex, each by one load. Both are written only by `Prefix::publish`, under the prefix
 /// mutex, `visible_ts` first.
 pub struct Marks<P: Primitives> {
     /// `visible_ts`: the end of the contiguous visible prefix (C-VISIBLE-PREFIX).
