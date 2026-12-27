@@ -9,11 +9,14 @@
 //!
 //! A sync covers what was there when it began, and one that fails loses it: no
 //! later sync makes it durable, though a crash may still keep it (the least
-//! ENV-SYNCFAIL-1 promises), until something newer in its place is durable. A test may run something inside a call, and may
-//! yield in each call that acts, for a harness.
+//! ENV-SYNCFAIL-1 promises), until something newer in its place is durable. A
+//! test may run something inside a call, and may yield in each call that acts,
+//! for a harness; it may have each call that acts note its beginning too, with
+//! what the store was then ([`LogEnv::begins`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use nucleus_env::{Env, EnvError, File, MemEnv, MemFile, OpenMode};
@@ -35,6 +38,9 @@ pub enum Note {
     Appended(u64),
     /// The commits up to `ts` were reported durable.
     Acked(u64),
+    /// A call that acts began ([`LogEnv::begins`]): its name, whether the store
+    /// had stopped then, and the thread that made it.
+    Began(&'static str, bool, ThreadId),
 }
 
 /// One logged call. Files are named by a number, their identity: the creation
@@ -95,6 +101,13 @@ struct Log {
     during: Vec<(When, Box<dyn FnOnce() + Send>)>,
     /// Called inside each call that acts.
     pause: Option<fn()>,
+    /// Whether each call that acts notes its beginning, and what tells
+    /// whether the store has stopped then ([`LogEnv::begins`]).
+    begins: bool,
+    stopped: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Runs on the thread of the call that failed, once the failure is in the
+    /// log ([`LogEnv::after_failure`]).
+    after_failure: Option<Box<dyn FnOnce() + Send>>,
     /// Where the page file cannot be read.
     blind: Vec<u64>,
 }
@@ -123,6 +136,18 @@ pub struct LogFile {
 /// Count a call, run what the test placed in it, and fail it if it is the one.
 /// The answer is the length of the log when it began.
 fn enter(log: &Mutex<Log>, op: &'static str, acts: bool) -> Result<usize, EnvError> {
+    // The beginning of a call that acts, for a test that judges by it. Asked
+    // before the log is taken: the answer may wait for a lock of the store's.
+    let stopped = acts.then(|| {
+        let l = lock(log);
+        l.begins.then(|| l.stopped.clone()).flatten()
+    });
+    if let Some(stopped) = stopped.flatten() {
+        let thread = std::thread::current().id();
+        lock(log)
+            .ops
+            .push(Op::Note(Note::Began(op, stopped(), thread)));
+    }
     let (from, n, of, run, pause) = {
         let mut l = lock(log);
         let n = l.calls;
@@ -146,6 +171,12 @@ fn enter(log: &Mutex<Log>, op: &'static str, acts: bool) -> Result<usize, EnvErr
     let mut l = lock(log);
     if l.fail == Some(n) || l.fail_of.contains(&(op, of)) {
         l.ops.push(Op::Failed(op, acts));
+        // With nothing held, so that other threads act meanwhile.
+        let after = l.after_failure.take();
+        drop(l);
+        if let Some(after) = after {
+            after();
+        }
         return Err(EnvError::Io {
             op,
             path: "injected".into(),
@@ -204,6 +235,28 @@ impl LogEnv {
     /// Run `f` inside the call `when`, before it does anything.
     pub fn during(&self, when: When, f: impl FnOnce() + Send + 'static) {
         lock(&self.log).during.push((when, Box::new(f)));
+    }
+
+    /// From now on every call that acts notes, as it begins, [`Note::Began`]
+    /// with what `stopped` says of the store then: whether a call into it
+    /// would be refused. A test that made a call fail judges what came after
+    /// the failure by what was begun once the store had stopped, not by where
+    /// a call ended in the log: a call the failure overtook ends after it, and
+    /// until the failing thread has stopped the store, others may still begin
+    /// calls.
+    pub fn begins(&self, stopped: impl Fn() -> bool + Send + Sync + 'static) {
+        let mut l = lock(&self.log);
+        l.begins = true;
+        l.stopped = Some(Arc::new(stopped));
+    }
+
+    /// Run `f` on the thread of the call that is made to fail, after the
+    /// failure is in the log and before the call returns. Nothing has acted on
+    /// the error then: on the WAL path the store has neither stopped nor
+    /// marked, so other threads may still begin calls, and what they begin is
+    /// the test's to judge.
+    pub fn after_failure(&self, f: impl FnOnce() + Send + 'static) {
+        lock(&self.log).after_failure = Some(Box::new(f));
     }
 
     /// Fail the `n`-th call of `op` from now on, counted from 0. The answer is
