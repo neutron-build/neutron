@@ -386,8 +386,8 @@ proptest! {
         committed in prop::collection::btree_map(key(), any::<[u8; 1]>(), 0..9),
         low in bound(),
         high in bound(),
-        fails in prop::option::weighted(0.3, 0..9_usize),
-        own_fails in prop::option::weighted(0.3, 0..9_usize),
+        fails in prop::option::weighted(0.4, any::<prop::sample::Index>()),
+        own_fails in prop::option::weighted(0.4, any::<prop::sample::Index>()),
     ) {
         let mut set = new(WIDE);
         let mut wanted: BTreeMap<Vec<u8>, Vec<u8>> =
@@ -423,7 +423,8 @@ proptest! {
             .filter(|(k, _)| inside(k))
             .map(|(k, v)| Ok((k.clone(), v.to_vec())))
             .collect();
-        let fails = fails.filter(|at| *at <= rows.len());
+        // Each error goes anywhere in its side: before the first row, between two, after the last.
+        let fails = fails.map(|at| at.index(rows.len() + 1));
         // How many of `wanted` stand up to a key.
         let before = |key: &Vec<u8>| {
             wanted
@@ -446,7 +447,7 @@ proptest! {
         // The own side's rows in the range, in their order, and where its error goes: the key
         // of the own row before it, and how many of `wanted` stand before it.
         let own_in: Vec<&Vec<u8>> = own.keys().filter(|k| inside(k)).collect();
-        let own_fails = own_fails.filter(|at| *at <= own_in.len());
+        let own_fails = own_fails.map(|at| at.index(own_in.len() + 1));
         let (mut key_own, mut before_own) = (None, usize::MAX);
         if let Some(at) = own_fails {
             key_own = at
