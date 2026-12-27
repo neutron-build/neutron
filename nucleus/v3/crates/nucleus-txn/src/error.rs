@@ -62,6 +62,10 @@ pub enum TxnError {
     /// 55P03: the acquire has waited for `lock_timeout`.
     #[error("canceling statement due to lock timeout")]
     LockTimeout,
+    /// 55P03: a row lock was in the way and the statement would not wait (C-T0 §6.3 "NOWAIT,
+    /// SKIP LOCKED"; card B-1b-A). The SQL layer adds the relation's name.
+    #[error("could not obtain lock on row")]
+    LockNotAvailable,
     /// The session's cancel flag is set (C-T0 §6.3 "Cancellation").
     #[error("{}", .0.message())]
     Canceled(Cancel),
@@ -84,7 +88,7 @@ impl TxnError {
             TxnError::Begun => "25001",
             TxnError::NoSnapshot { .. } => "72000",
             TxnError::Deadlock => "40P01",
-            TxnError::LockTimeout => "55P03",
+            TxnError::LockTimeout | TxnError::LockNotAvailable => "55P03",
             TxnError::Canceled(why) => why.sqlstate(),
             TxnError::Stopped(class) => class.code(),
         }

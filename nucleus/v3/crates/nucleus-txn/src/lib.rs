@@ -4,8 +4,8 @@
 //! builds the waits for other transactions, and card B-2b-B the queue of relation and advisory
 //! locks: [`wait`]. Card B-1c-A builds the timeline of a store's commits, [`timeline`]:
 //! timestamps in WAL order, the contiguous visible prefix, `M` for the checkpoints and the
-//! registered snapshots. Nothing here writes to the WAL or to a tree; the lock tables
-//! themselves come with B-2a.
+//! registered snapshots. Card B-1b-A builds the table of row locks, [`row_locks`]. Nothing here
+//! writes to the WAL or to a tree; the tables of relation and advisory locks come with B-2a.
 //!
 //! # Invariants this crate owns
 //!
@@ -21,18 +21,28 @@
 //! - **I-LIVE** (§6.3) and **I-FAIL-STOP's part** (S-STORE §9.2): [`wait`].
 //! - **I-HALLOWEEN**, **I-KEY-SIZE**, **I-RECORD-FIT** and **I-WS-SPILL's "or an error"**:
 //!   [`write_set`].
+//! - **I-LOCK** (§2.2) and **an ended owner is free** (§2.2, §3.3): a look counts only live
+//!   holders, each by one read of its owner's word under the entry's mutex.
+//! - **The wake rule** (§6.3 "The wake generation", §5.5 "Waking", §6.1 "Release"): a live
+//!   owner's entry is changed under its partition mutex, and the bump and the wake follow the
+//!   release; what released nothing bumps nothing.
+//! - **First seqs and undo-acquire** (§5.5 step 3, §5.1): the entries of [`row_locks`] and its
+//!   `rollback_to`, `undo` and `set_data`.
 //!
 //! # Order of the mutexes (§2.6 "Short internal mutexes")
 //!
 //! The SSI mutex (a later card), then the sequencer of [`timeline`], then the WAL's two
-//! sections. The graph's mutex and every parking place of [`wait`], and the prefix and the
-//! registry of [`timeline`], are leaves: each is held alone, and nothing of this crate is held
-//! while a record waits for room in the WAL's buffer, nor while a latch, the gate, a stripe or
-//! a table is taken. `Waits::stop` and every signal are made with none held.
+//! sections. The graph's mutex and every parking place of [`wait`], the prefix and the registry
+//! of [`timeline`], and the shards of [`row_locks`]'s directory and the partition of each of its
+//! trees, are leaves: each is held alone, never one with another, and nothing of this crate is
+//! held while a record waits for room in the WAL's buffer, nor while a latch, the gate, a stripe
+//! or a table is taken. No memory account is charged under a mutex of this crate, and
+//! `Waits::stop` and every signal are made with none held.
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 pub mod error;
+pub mod row_locks;
 pub mod timeline;
 pub mod wait;
 pub mod write_set;
