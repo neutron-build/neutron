@@ -1,9 +1,13 @@
 //! The tests of card B-2b-B (C-T0 §6.3 "Queueing", "Deadlock", "The wait"): the modes, the
 //! object and its room, the walk, the search, and the wait of a queued request. They are in the
 //! crate since some of them stand inside its sections through test hooks, and they share the
-//! helpers of [`super::tests`].
+//! helpers of [`super::tests`]. Card B-2b-C adds what the gate of B-2b-B found missing: a
+//! leaver's walk for every reason, the two stages of a join and of a release against a
+//! release, the slab's places, the room before a walk, the searcher's own locks for each
+//! reached request, a mode taken twice and a release while a panic unwinds.
 #![allow(clippy::indexing_slicing)]
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,8 +25,8 @@ use proptest::test_runner::RngSeed;
 use super::graph::{Edge, Graph};
 use super::queue::{Answer, Hook, Joined, Lock, Look, Mode, Modes, Object, Table};
 use super::tests::{
-    EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, memory, model, ms, run,
-    sessions, step, text, until_ended, waits,
+    AFTER, EVERY, Fewer, NEVER, NOW, PCT, Released, Said, acquire, expect, in_time, memory, model,
+    ms, run, sessions, step, text, until_ended, waits,
 };
 use super::{Acquire, Cancel, Session, Waits};
 use crate::TxnError;
@@ -588,6 +592,151 @@ fn asks(what: &str, joined: Result<Joined, TxnError>) -> Said {
     } else {
         Err(format!("{what}: it holds the lock"))
     }
+}
+
+/// Take a lock through `acquire`, with the tests' rule and without a time limit.
+fn take<E: Env, P: Primitives>(
+    session: &mut Session<E, P>,
+    table: &Table<u8, P>,
+    key: u8,
+    asked: u8,
+) -> Result<(), TxnError> {
+    session.acquire(
+        table,
+        key,
+        mode(asked),
+        &mut acquire(None, NEVER),
+        |object, own| postgres(mode(asked), object, own),
+    )
+}
+
+/// Ask for a lock through `join`, with the tests' rule: held, or in the queue.
+fn ask<E: Env, P: Primitives>(
+    session: &mut Session<E, P>,
+    table: &Table<u8, P>,
+    key: u8,
+    asked: u8,
+) -> Result<Joined, TxnError> {
+    session.join(table, key, mode(asked), |object, own| {
+        postgres(mode(asked), object, own)
+    })
+}
+
+/// (Slot, mode): a holder or a request, as the tests compare them.
+type Pairs = Vec<(u32, Mode)>;
+
+/// The holders and the queue of the one object that has a queue. The slab's places are looked
+/// at in turn under the graph's mutex.
+fn holders_and_queue(waits: &Waits<MemEnv, StdPrimitives>, slots: u32) -> Option<(Pairs, Pairs)> {
+    let pairs = |locks: &[Lock]| locks.iter().map(|l| (l.slot(), l.mode())).collect();
+    waits
+        .on_graph(|g| {
+            for place in 0..slots {
+                if let Ok(object) = g.object(place) {
+                    return Ok(Some((pairs(&object.holders), pairs(object.queue()))));
+                }
+            }
+            Ok(None)
+        })
+        .unwrap()
+}
+
+/// A transaction asks for a mode it holds, and then for one that conflicts with it: it is
+/// alone, and the second ask adds no record (B-2b-B-F2; the gate's test).
+#[test]
+fn a_mode_twice() {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 1, 1);
+    let [mut a] = sessions(&waits);
+    let r: Table<u8, StdPrimitives> = Table::new(&RELATION);
+    take(&mut a, &r, b'r', RE).unwrap();
+    take(&mut a, &r, b'r', RE).unwrap();
+    let got = ask(&mut a, &r, b'r', S);
+    let look = a.look(&r, b'r', None, &mut Some(NOW));
+    assert_eq!(got, Ok(Joined::Holds), "and the search says {look:?}");
+}
+
+/// The same while two others wait for the object, so that it has a queue and the ask goes to
+/// stage B of the join: held already, with the rule not asked, and the holders and the queue
+/// as they were. One release then lets the mode go.
+#[test]
+fn a_mode_twice_with_a_queue() {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 3, 1);
+    let [mut a, mut b, mut c] = sessions(&waits);
+    let r: Table<u8, StdPrimitives> = Table::new(&RELATION);
+    take(&mut a, &r, b'r', RE).unwrap();
+    asks("T2 queues for S", ask(&mut b, &r, b'r', S)).unwrap();
+    asks("T3 queues for E", ask(&mut c, &r, b'r', E)).unwrap();
+    let before = Some((
+        vec![(a.slot, mode(RE))],
+        vec![(b.slot, mode(S)), (c.slot, mode(E))],
+    ));
+    assert_eq!(holders_and_queue(&waits, 3), before);
+    // The rule counts how often it is asked.
+    let times = Cell::new(0);
+    let rule = |object: &Object, own: u8| {
+        times.set(times.get() + 1);
+        postgres(mode(RE), object, own)
+    };
+    assert_eq!(a.join(&r, b'r', mode(RE), rule), Ok(Joined::Holds));
+    assert_eq!(times.get(), 0, "the rule was asked");
+    take(&mut a, &r, b'r', RE).unwrap();
+    assert_eq!(holders_and_queue(&waits, 3), before, "a record was added");
+    // One release lets RE go: T2's S, which waited for it, is granted, and T3's E waits for S.
+    a.release(&r, b'r', mode(RE).bit()).unwrap();
+    assert_eq!(
+        holders_and_queue(&waits, 3),
+        Some((vec![(b.slot, mode(S))], vec![(c.slot, mode(E))]))
+    );
+    assert_eq!(waits.pool.poison().class(), None);
+}
+
+/// A session goes while a panic from somewhere else unwinds, as a transaction's `Drop` will
+/// let go of its locks (B-2b-B-F1). With `queued`, another session's request waits for the
+/// lock, so the release's stage B runs: the section of both mutexes, the walk and the signals.
+/// Without, stage A alone does. The store is not stopped, and the waiter holds the lock.
+fn unwinding_release(queued: bool) {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 2, 2);
+    let [mut h, mut w] = sessions(&waits);
+    let r: Arc<Table<u8, StdPrimitives>> = Arc::new(Table::new(&RELATION));
+    take(&mut h, &r, b'r', AE).unwrap();
+    if queued {
+        ask(&mut w, &r, b'r', AE).unwrap();
+    }
+    struct Txn(
+        Session<MemEnv, StdPrimitives>,
+        Arc<Table<u8, StdPrimitives>>,
+    );
+    impl Drop for Txn {
+        fn drop(&mut self) {
+            let _ = self.0.release(&self.1, b'r', 0xFF);
+        }
+    }
+    let txn = Txn(h, Arc::clone(&r));
+    assert!(
+        std::thread::spawn(move || {
+            let _txn = txn;
+            panic!("somebody else's");
+        })
+        .join()
+        .is_err()
+    );
+    assert_eq!(waits.pool.poison().class(), None, "the store was stopped");
+    let (holds, asks) = state(&r, &waits, b'r', w.slot);
+    assert_eq!((holds, asks), (queued, false));
+}
+
+/// The gate's test (B-2b-B-F1): `release` on an object with a queue, called while the thread
+/// unwinds from a panic, neither aborts the process nor stops the store, and grants the one
+/// who waits.
+#[test]
+fn release_while_unwinding() {
+    unwinding_release(true);
+}
+
+/// The same for an object without a queue, where no section of both mutexes is entered.
+#[test]
+fn release_while_unwinding_without_a_queue() {
+    unwinding_release(false);
 }
 
 /// Whether `slot` holds a lock on `key`, and whether it asks for one.
@@ -1700,6 +1849,372 @@ fn a_panic_inside_both() {
         !seen.is_empty() && seen.iter().all(|seen| *seen == (true, true, true)),
         "the probe saw {seen:?}"
     );
+}
+
+/// Why a request left its queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// Its `lock_timeout` passed.
+    Time,
+    /// Its search found a cycle.
+    Cycle,
+    /// Its session was cancelled.
+    Cancelled,
+}
+use Why::{Cancelled, Cycle, Time};
+
+/// T1 holds AS, T2 asks AE and leaves for `why`, T3 asks AS behind it and goes to sleep at the
+/// same time. T2 does nothing after it left. T3 must be woken: the walk after a leave grants,
+/// whatever the reason of leaving was (mutant LEAVE-WALKS-ON-TIMEOUT-ONLY).
+fn a_leaver<P: Primitives>(why: Why) -> Said {
+    let (env, [mut t1, mut t2, mut t3]) = model::<P, 3>(3);
+    let r: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    take(&mut t1, &r, b'r', AS).map_err(text)?;
+    asks("T2", ask(&mut t2, &r, b'r', AE))?;
+    asks("T3", ask(&mut t3, &r, b'r', AS))?;
+    let on_2 = Arc::clone(t2.owner());
+    let first = (why == Cycle)
+        .then(|| Shuttle::spawn(move || (until_ended(&mut t1, acquire(None, NEVER), &on_2), t1)));
+    if why == Cancelled {
+        t2.canceller().cancel(Cancel::Request).map_err(text)?;
+    }
+    let r2 = Arc::clone(&r);
+    let second = Shuttle::spawn(move || {
+        let mut a = match why {
+            Time => passed(),
+            Cycle => acquire(None, ms(100)),
+            Cancelled => acquire(None, NEVER),
+        };
+        (t2.wait_queued(&r2, b'r', &mut a), t2)
+    });
+    let r3 = Arc::clone(&r);
+    let third = Shuttle::spawn(move || (t3.wait_queued(&r3, b'r', &mut acquire(None, NEVER)), t3));
+    if why == Cycle {
+        step(&env, 3, ms(100))?;
+    }
+    let (got, mut t2) = Shuttle::join(second)?;
+    let want = match why {
+        Time => TxnError::LockTimeout,
+        Cycle => TxnError::Deadlock,
+        Cancelled => TxnError::Canceled(Cancel::Request),
+    };
+    expect("T2", got, Err(want))?;
+    expect("T3", Shuttle::join(third)?.0, Ok(()))?;
+    t2.end().map_err(text)?;
+    if let Some(first) = first {
+        expect("T1", Shuttle::join(first)?.0, Ok(()))?;
+    }
+    Ok(())
+}
+
+/// A request leaves by its `lock_timeout`: the one behind it is granted by the walk.
+#[test]
+fn leave_time() {
+    run("leave_time", PCT, || a_leaver::<Shuttle>(Time));
+}
+
+/// The same by 40P01.
+#[test]
+fn leave_cycle() {
+    run("leave_cycle", PCT, || a_leaver::<Shuttle>(Cycle));
+}
+
+/// The same by a cancel.
+#[test]
+fn leave_cancel() {
+    run("leave_cancel", PCT, || a_leaver::<Shuttle>(Cancelled));
+}
+
+/// The every-schedule form of `leave_time`, on `Fewer`: 1,581,862 schedules.
+#[test]
+#[ignore = "every schedule"]
+fn leave_every_schedule() {
+    run("leave_every_schedule", EVERY, || a_leaver::<Fewer>(Time));
+}
+
+/// A join against the release of the one lock in its way: the join's stage B asks the rule
+/// again on the object as it is, free or held (mutant JOIN-NO-SECOND-LOOK). Only the
+/// every-schedule form reaches the case, a release between the join's two stages; the sampled
+/// form does not in 1,000 schedules.
+fn join_races_a_release<P: Primitives>() -> Said {
+    let (_env, [mut h, mut w]) = model::<P, 2>(2);
+    let r: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    take(&mut h, &r, b'r', AE).map_err(text)?;
+    let r2 = Arc::clone(&r);
+    let waiter = Shuttle::spawn(move || (take(&mut w, &r2, b'r', AE), w));
+    h.release(&r, b'r', mode(AE).bit()).map_err(text)?;
+    let (got, mut w) = Shuttle::join(waiter)?;
+    expect("the joining one", got, Ok(()))?;
+    if state(&r, &w.waits, b'r', w.slot) != (true, false) {
+        return Err("it does not hold".into());
+    }
+    w.release(&r, b'r', mode(AE).bit()).map_err(text)
+}
+
+/// The sampled form.
+#[test]
+fn join_races_release() {
+    run("join_races_release", PCT, join_races_a_release::<Shuttle>);
+}
+
+/// The every-schedule form, in the suite since the sampled one does not reach its case:
+/// 31,208 schedules, about a second.
+#[test]
+fn join_races_release_every_schedule() {
+    run(
+        "join_races_release_every_schedule",
+        EVERY,
+        join_races_a_release::<Fewer>,
+    );
+}
+
+/// The only request leaves, so the object goes home, while its holder releases: the release's
+/// stage B looks at the object as it is, back in the table, and lets the lock go (mutant
+/// RELEASE-NO-SECOND-LOOK).
+fn home_races_a_release<P: Primitives>() -> Said {
+    let (_env, [mut h, mut w]) = model::<P, 2>(2);
+    let r: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    take(&mut h, &r, b'r', AE).map_err(text)?;
+    asks("W", ask(&mut w, &r, b'r', AE))?;
+    let r2 = Arc::clone(&r);
+    let waiter = Shuttle::spawn(move || (w.wait_queued(&r2, b'r', &mut passed()), w));
+    h.release(&r, b'r', mode(AE).bit()).map_err(text)?;
+    let (got, mut w) = Shuttle::join(waiter)?;
+    let holds = state(&r, &w.waits, b'r', w.slot).0;
+    if holds != got.is_ok() {
+        return Err(format!("{got:?} and holds {holds}"));
+    }
+    if holds {
+        w.release(&r, b'r', mode(AE).bit()).map_err(text)?;
+    }
+    if ask(&mut w, &r, b'r', AE).map_err(text)? != Joined::Holds {
+        return Err("the lock is not free".into());
+    }
+    Ok(())
+}
+
+/// The sampled form.
+#[test]
+fn home_races_release() {
+    run("home_races_release", PCT, home_races_a_release::<Shuttle>);
+}
+
+/// The every-schedule form, in the suite: 20,724 schedules, about a second.
+#[test]
+fn home_races_release_every_schedule() {
+    run(
+        "home_races_release_every_schedule",
+        EVERY,
+        home_races_a_release::<Fewer>,
+    );
+}
+
+/// Many objects have a queue one after the other: each gives its place of the slab back, and
+/// an object whose queue is empty goes home (mutants PLACE-KEPT and OBJECT-STAYS-IN-SLAB).
+#[test]
+fn slab_is_given_back() {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 3, 1);
+    let [mut a, mut b, mut c] = sessions(&waits);
+    let r: Table<u8, StdPrimitives> = Table::new(&RELATION);
+    for key in 0..20 {
+        take(&mut c, &r, key, AS).unwrap();
+        take(&mut a, &r, key, AS).unwrap();
+        assert_eq!(ask(&mut b, &r, key, AE), Ok(Joined::Waits), "{key}");
+        assert_eq!(
+            b.look(&r, key, Some(NOW), &mut None),
+            Ok(Look::Left(TxnError::LockTimeout))
+        );
+        a.release(&r, key, 0xFF).unwrap();
+        // c's AS stays held: the object lives, in the table.
+    }
+    assert_eq!(waits.pool.poison().class(), None);
+}
+
+/// The walk moves records and allocates nothing: the holders' room is there before it, after
+/// every join (mutant ROOM-FOR-ONE).
+#[test]
+fn walk_has_its_room() {
+    let mut graph = Graph::new(40);
+    let place = graph.place().unwrap();
+    let mut object = Box::new(Object::new(&RELATION));
+    object.make_room();
+    object.add(Lock::held(0, mode(AE)));
+    graph.put(place, object).unwrap();
+    for n in 1..40u32 {
+        let mut o = graph.take(place).unwrap();
+        o.make_room();
+        graph.put(place, o).unwrap();
+        let at = graph.requests(place).unwrap();
+        graph
+            .join(place, at, Lock::request(n, mode(AS), 0))
+            .unwrap();
+        let o = graph.object(place).unwrap();
+        assert!(
+            o.holders.capacity() >= o.holders.len() + o.queue().len(),
+            "{n}"
+        );
+    }
+    let mut o = graph.take(place).unwrap();
+    o.drop_holds(0, 0xFF);
+    let room = o.holders.capacity();
+    graph.put(place, o).unwrap();
+    graph.walk(place, &mut |_| {}).unwrap();
+    let o = graph.object(place).unwrap();
+    assert_eq!((o.holders.len(), o.holders.capacity()), (39, room));
+}
+
+/// A panic between a leaver's walk and its signals stops the store too: the pair of guards
+/// around the wait covers them (mutant WAIT-PAIR-OUT).
+#[test]
+fn leaver_panics_before_its_signal() {
+    in_time("leaver_panics_before_its_signal", || {
+        let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 3, 3);
+        let [mut t1, mut t2, mut t3] = sessions(&waits);
+        let r: Arc<Table<u8, StdPrimitives>> = Arc::new(Table::new(&RELATION));
+        take(&mut t1, &r, b'r', AS).unwrap();
+        ask(&mut t2, &r, b'r', AE).unwrap();
+        ask(&mut t3, &r, b'r', AS).unwrap();
+        let r3 = Arc::clone(&r);
+        let third =
+            std::thread::spawn(move || t3.wait_queued(&r3, b'r', &mut acquire(None, NEVER)));
+        std::thread::sleep(ms(200));
+        waits.set_hook(
+            Hook::BeforeSignal,
+            Box::new(|| panic!("the test's own, before the signals")),
+        );
+        let r2 = Arc::clone(&r);
+        assert!(
+            std::thread::spawn(move || t2.wait_queued(&r2, b'r', &mut passed()))
+                .join()
+                .is_err()
+        );
+        assert_eq!(waits.pool.poison().class(), Some(ENGINE_INVARIANT));
+        assert_eq!(
+            third.join().unwrap(),
+            Err(TxnError::Stopped(ENGINE_INVARIANT))
+        );
+    });
+}
+
+/// The searcher holds RE and asks S. The first request the search reaches (SUE) does not wait
+/// for it, the second (S) does, and it does not wait for the searcher's request:
+/// 0 -> 1 (queue) -> 2 (holder) -> 3 (stored edge) -> 0 (holder) (mutant MINE-ONCE).
+#[test]
+fn mine_for_each_request() {
+    let memory = memory(1 << 20);
+    let mut graph = Graph::new(4);
+    let place = graph.place().unwrap();
+    let mut o = Box::new(Object::new(&RELATION));
+    for (slot, m) in [(0, RE), (2, SUE)] {
+        o.make_room();
+        o.add(Lock::held(slot, mode(m)));
+    }
+    for _ in 0..3 {
+        o.make_room();
+        o.queue.reserve(3);
+    }
+    graph.put(place, o).unwrap();
+    graph
+        .join(place, 0, Lock::request(1, mode(SUE), 0))
+        .unwrap();
+    graph
+        .join(place, 1, Lock::request(0, mode(S), mode(RE).bit()))
+        .unwrap();
+    graph.join(place, 2, Lock::request(3, mode(S), 0)).unwrap();
+    let mut edges = List::new(&memory);
+    edges.room(1).unwrap();
+    edges.push(Edge::to(3)).unwrap();
+    graph.insert(2, edges).unwrap();
+    assert!(cycle(&plain(&graph, &BTreeSet::from([(2, 3)]), 1), 0));
+    assert!(graph.on_cycle(0).unwrap());
+}
+
+/// A queued request whose search finds a cycle and whose cancel flag is set, both due at one
+/// look: 40P01, since the look searches before it looks at the cancel (C-T0 §6.3 "The wait";
+/// mutant CANCEL-BEFORE-SEARCH). T1 holds AE on `r`, T2 holds AE on `s` and queues for AE on
+/// `r`, and T1 waits for T2 through `wait_for`: T2 waits for T1, and T1 for T2. T2 is
+/// cancelled before its look, and its search is due at it.
+fn a_cycle_and_a_cancel() -> Said {
+    let (env, [mut t1, mut t2]) = model::<Shuttle, 2>(2);
+    let r: Arc<Table<u8, Shuttle>> = Arc::new(Table::new(&RELATION));
+    take(&mut t1, &r, b'r', AE).map_err(text)?;
+    take(&mut t2, &r, b's', AE).map_err(text)?;
+    asks("T2 queues for r", ask(&mut t2, &r, b'r', AE))?;
+    let on = Arc::clone(t2.owner());
+    let first = Shuttle::spawn(move || (until_ended(&mut t1, acquire(None, NEVER), &on), t1));
+    // T1 is parked, so its edge is in: the clock says so, and no thread spins.
+    env.await_waiting(1)?;
+    t2.canceller().cancel(Cancel::Request).map_err(text)?;
+    let mut search_at = Some(NOW);
+    let looked = t2.look(&r, b'r', None, &mut search_at);
+    if looked != Ok(Look::Left(TxnError::Deadlock)) {
+        return Err(format!("T2's look: {looked:?}"));
+    }
+    // T2's request is out; its transaction ends, and T1 goes on.
+    t2.end().map_err(text)?;
+    let (got, _t1) = Shuttle::join(first)?;
+    expect("T1", got, Ok(()))
+}
+
+/// Both due at one look: the found cycle gives 40P01, and the cancel comes second.
+#[test]
+fn a_cycle_comes_before_the_cancel() {
+    run("a cycle and a cancel", PCT, a_cycle_and_a_cancel);
+}
+
+/// What a release of [`Released`] saw: the type its mutex held, as `type_name` names it;
+/// whether its thread was unwinding; and whether the store was marked.
+type Seen = Arc<std::sync::Mutex<Vec<(&'static str, bool, bool)>>>;
+
+/// A panic inside `both`: the mark is made before the graph's mutex and the table's are let
+/// go, by the order of `Both`'s fields (mutant BOTH-MARKS-LAST). [`Released`]'s hook looks at
+/// the mark at each release of the panicking thread itself. (The first mutex that thread lets
+/// go is the test hooks' own, which `fire` holds while the hook panics: not one of `Both`'s.)
+#[test]
+fn both_marks_before_it_lets_go() {
+    in_time("both_marks_before_it_lets_go", || {
+        let waits: Arc<Waits<MemEnv, Released>> = waits(Arc::new(MemEnv::new(7)), 2, 2);
+        let [mut holder, mut asked] = sessions(&waits);
+        let relation: Arc<Table<u8, Released>> = Arc::new(Table::new(&RELATION));
+        take(&mut holder, &relation, b'r', AE).unwrap();
+        ask(&mut asked, &relation, b'r', AE).unwrap();
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (dies, looks) = (Arc::clone(&waits), Arc::clone(&seen));
+        waits.set_hook(
+            Hook::InBoth,
+            Box::new(|| panic!("the test's own, inside both")),
+        );
+        let died = std::thread::spawn(move || {
+            let pool = Arc::clone(&dies.pool);
+            AFTER.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |held: &'static str| {
+                    let marked = pool.poison().class().is_some();
+                    looks
+                        .lock()
+                        .unwrap()
+                        .push((held, std::thread::panicking(), marked));
+                }));
+            });
+            holder.release(&relation, b'r', mode(AE).bit())
+        });
+        assert!(died.join().is_err());
+        let seen = seen.lock().unwrap();
+        // Whether the mark stood at the first release, while unwinding, of a mutex holding
+        // `held`: the graph's, and the table's (the one BTreeMap the module guards).
+        let marked_at = |is: fn(&'static str) -> bool| {
+            seen.iter()
+                .copied()
+                .find(|(held, unwinding, _)| *unwinding && is(held))
+                .map(|(_, _, marked)| marked)
+        };
+        let graph = marked_at(|held| held == std::any::type_name::<Graph>());
+        let table = marked_at(|held| held.contains("BTreeMap<"));
+        assert_eq!(
+            (graph, table),
+            (Some(true), Some(true)),
+            "a mutex was let go before the mark: {seen:?}"
+        );
+    });
 }
 
 /// The gate wants the number: how long one search of `t_queue_cost`'s queues takes, since a

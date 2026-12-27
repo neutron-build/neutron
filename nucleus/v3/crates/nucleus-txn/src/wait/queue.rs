@@ -429,11 +429,17 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             table,
             broadcast,
         };
-        // The section begins on a thread that is not panicking, so both guards hold the store
-        // here: each gives it up if nothing came of it, and each acts if a panic begins before
-        // the section ends. That panic's mark is made before the mutexes are let go, and its
-        // broadcast follows, by the order of the fields.
-        debug_assert!(both.mark.0.0.is_some() && both.broadcast.0.0.is_some());
+        // Both guards are armed when the section begins on a thread that is not panicking, so
+        // the store is held here: each gives it up if nothing came of it, and each acts if a
+        // panic begins before the section ends. That panic's mark is made before the mutexes
+        // are let go, and its broadcast follows, by the order of the fields. A thread that is
+        // unwinding already arms neither (decision D-6 of card B-2b-A): that panic's own
+        // guards have acted, and a guard taken while a panic unwinds marks nothing and
+        // broadcasts nothing, so a session that goes in somebody else's panic lets its locks
+        // go without stopping the store.
+        debug_assert!(
+            std::thread::panicking() || (both.mark.0.0.is_some() && both.broadcast.0.0.is_some())
+        );
         #[cfg(test)]
         {
             self.fire(Hook::InBoth);
@@ -447,10 +453,20 @@ impl<E: Env, P: Primitives> Session<E, P> {
     /// §6.3 "Queueing"). `rule` gets the object and the modes this transaction holds on it,
     /// and says whether to hold, where to join, or to refuse; it runs under the table's mutex.
     ///
+    /// A mode is held once, however often the transaction asks for it (C-T0 §6.1: a
+    /// transaction's own modes never conflict with each other). Asked for again, it is held
+    /// already: the rule is not asked, nothing is added, and a queue of others on the object
+    /// does not make the holder wait for what it has. So one [`Session::release`] lets it go;
+    /// a count of how often it was taken, as a session-level advisory lock needs, is the
+    /// caller's.
+    ///
     /// # Errors
     ///
     /// In this order: the poison's error; what [`Answer::Refuse`] gave; then from the wait, as
-    /// [`Session::wait_queued`] answers.
+    /// `Session::wait_queued` answers. The poison's error and the cancel's error come from
+    /// stage B of the join, and so may a refusal: a lock that is free, or held already in this
+    /// mode, is granted by stage A, which looks at neither the poison mark nor the cancel
+    /// flag.
     pub fn acquire<K: Ord + Copy + Send>(
         &mut self,
         table: &Table<K, P>,
@@ -468,13 +484,17 @@ impl<E: Env, P: Primitives> Session<E, P> {
     /// Look for the conflict, and hold the lock or join the queue. Two stages: under the
     /// table's mutex alone while the object has no queue, since a lock without a conflict never
     /// takes the graph's mutex (Q-1); then, if the rule says join or the object has a queue
-    /// already, under both, where the rule is asked again on the object as it is now. Nothing
-    /// is changed before both are held and the poison and the cancel flag are found clear, as
-    /// `wait_for`'s step 1 finds them.
+    /// already, under both, where the rule is asked again on the object as it is now. In both,
+    /// a mode the transaction holds on the object already is held at once, and the rule is not
+    /// asked. Nothing is changed before both are held and the poison and the cancel flag are
+    /// found clear, as `wait_for`'s step 1 finds them.
     ///
     /// # Errors
     ///
     /// In this order: the poison's error; the cancel's error; what [`Answer::Refuse`] gave.
+    /// These are stage B's, where nothing has changed yet: a lock that is free, or held already
+    /// in this mode, is granted by stage A, which looks at neither the poison mark nor the
+    /// cancel flag.
     pub(super) fn join<K: Ord + Copy + Send>(
         &mut self,
         table: &Table<K, P>,
@@ -495,6 +515,10 @@ impl<E: Env, P: Primitives> Session<E, P> {
                     return Err(waits.stop());
                 };
                 let own = object.own(self.slot);
+                // Held already: held once, however often it is asked for (C-T0 §6.1).
+                if own & mode.bit() != 0 {
+                    return Ok(Joined::Holds);
+                }
                 match rule(object, own) {
                     Answer::Hold => {
                         object.make_room();
@@ -551,9 +575,20 @@ impl<E: Env, P: Primitives> Session<E, P> {
             let own = object.own(slot);
             (own, rule(object, own))
         };
+        // A mode the transaction holds already is held, as in stage A: the rule is not asked,
+        // and a queue of others does not make a holder wait for what it has (C-T0 §6.1).
         let (own, answer) = match home {
+            Home::Here(object) if object.own(slot) & mode.bit() != 0 => {
+                return Ok(Entered::Holds);
+            }
             Home::Here(object) => asked(object),
-            Home::Queued(place) => asked(both.graph.object(*place)?),
+            Home::Queued(place) => {
+                let object = both.graph.object(*place)?;
+                if object.own(slot) & mode.bit() != 0 {
+                    return Ok(Entered::Holds);
+                }
+                asked(object)
+            }
         };
         let holds = mode;
         let hold = |object: &mut Object| {
@@ -750,7 +785,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
     }
 
     /// Let go of this transaction's locks on `key` whose modes are in `modes` (C-T0 §6.1
-    /// "Release"). As in [`Session::join`], first under the table's mutex alone if the object
+    /// "Release"). As in `Session::join`, first under the table's mutex alone if the object
     /// has no queue; else under both, where the queue is walked and those who can go now are
     /// granted, and woken once the mutexes are let go. Bumps nothing: B-2a does.
     ///

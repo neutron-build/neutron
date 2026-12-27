@@ -3,9 +3,9 @@
 //! relation and advisory locks.
 //!
 //! Card B-2b-A builds [`Session::wait_for`], the wait of row locks, prefix ranges and
-//! `wait_for_lockers`. Card B-2b-B builds [`queue`]: the queue of relation and advisory locks
-//! ([`Session::acquire`], [`Session::release`]) over a table of conflicts and a rule that a
-//! test brings. The lock tables themselves come with B-1b and B-2a.
+//! `wait_for_lockers`. Card B-2b-B builds `queue` (queue.rs): the queue of relation and
+//! advisory locks ([`Session::acquire`], [`Session::release`]) over a table of conflicts and a
+//! rule that a test brings. The lock tables themselves come with B-1b and B-2a.
 //!
 //! Invariants owned:
 //! - **I-LIVE**: (a) nobody stays asleep once the one who blocked it has unblocked its waiters
@@ -29,7 +29,7 @@
 //! anything else is taken, the other one included. One exception, for an object that has a
 //! queue (C-T0 §2.6, §6.3 "Queueing"): a table's mutex, then the graph's, in this order and
 //! never two tables'; what holds both may read and change the object's holders and its queue
-//! ([`queue`]'s invariants). The graph's alone still serves a search.
+//! (`queue`'s invariants). The graph's alone still serves a search.
 //!
 //! **A signal is never lost.** Whoever wakes a session sets something that its predicate reads
 //! (its woken flag, its cancel flag, the mark) and then takes the mutex of its place and
