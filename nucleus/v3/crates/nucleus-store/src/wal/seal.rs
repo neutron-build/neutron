@@ -41,7 +41,7 @@ use crate::wal::record::{
 
 /// The reflected Castagnoli polynomial, as in `crate::crc` (§2.1
 /// `checksum_alg` 1), whose constant is private to that module.
-const POLY: u32 = 0x82F6_3B78;
+pub(crate) const POLY: u32 = 0x82F6_3B78;
 
 /// The chain head at reservation (§12.2): the record's reserved position,
 /// and the start and `crc` of the record reserved just before it; and how far the

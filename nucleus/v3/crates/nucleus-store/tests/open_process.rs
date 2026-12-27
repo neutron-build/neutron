@@ -91,8 +91,12 @@ fn child() {
             s.checkpoint(|s, _| s.apply(false).map(drop)).unwrap();
         }
     }
-    drop(s);
-    say("CLOSED");
+    let end = s.store.checkpointer.side().writer().position().unwrap();
+    let (_, closed) = s.close();
+    // Only a WAL that ends with its segment can have no place for a `Close`.
+    let there = closed.unwrap().is_some_and(|at| at == end);
+    assert!(there || end.is_multiple_of(SHAPE.seg.into()), "{end}");
+    say(&format!("CLOSED {end}"));
 }
 
 /// More commits than a run makes.
@@ -181,7 +185,11 @@ fn killed_processes() {
                 } else {
                     drop(child.stdin.take());
                 }
+                let mut closed = None;
                 for l in lines {
+                    if let Some(at) = l.strip_prefix("CLOSED ") {
+                        closed = at.parse::<u64>().ok();
+                    }
                     if let Some(ts) = l.strip_prefix("ACK ") {
                         acked = acked.max(ts.parse().unwrap());
                     }
@@ -195,6 +203,7 @@ fn killed_processes() {
                     .read_to_string(&mut err)
                     .unwrap();
                 assert!(kill || status.success(), "{err}");
+                assert!(kill || closed.is_some(), "no Close");
                 assert!(!err.contains("panicked"), "{err}");
                 n[3] += u64::from(!kill);
                 // The newest image as it lies there, by its bytes.
@@ -314,7 +323,7 @@ fn time_an_open() {
         let env = StdEnv::new(&dir).unwrap();
         let h = open_read_write(&env).unwrap();
         let t = Instant::now();
-        let p = pass1(&env, &h.header.selection.newest, 64 << 20).unwrap();
+        let p = pass1(&env, &h.header.selection.newest, &[], 64 << 20).unwrap();
         let first = t.elapsed();
         assert_eq!(p.frontier(), ts);
         drop((h, env));

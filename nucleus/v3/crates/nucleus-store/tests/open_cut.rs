@@ -54,19 +54,21 @@ fn base(how: Break) -> Base {
     let env = disk(&new_store(SHAPE.seg));
     let s = open(&env, &Past::default()).unwrap();
     let mut rng = Rng(9);
-    let mut commit = |n: u64| {
-        let ts = s.commit(s.draw(&mut rng, n), Some(CommitMode::On));
+    let mut commit = |n: u64, mode| {
+        let ts = s.commit(s.draw(&mut rng, n), Some(mode));
         s.apply(false).unwrap();
         ts.unwrap()
     };
     for n in 0..8 {
-        commit(n);
+        commit(n, CommitMode::On);
     }
     s.checkpoint(|_, _| Ok(())).unwrap();
-    let first = commit(8);
+    // From here on nothing is synced, as in a crash: what breaks off below is no loss
+    // that a later record could prove (I-WAL-WITNESS).
+    let first = commit(8, CommitMode::Off);
     let mut last = first;
     while s.end_of(last) < s.end_of(first) + 7 * SEG {
-        last = commit(last + 1);
+        last = commit(last + 1, CommitMode::Off);
     }
     // The segment of the record of commit `ts + 1`, and whether it is its first.
     let seg_of = |ts: u64| segment_first(s.end_of(ts + 1) - 1, SEG);

@@ -846,7 +846,7 @@ fn tell_wal(hidden: &Hidden, disk: &Disk, past: &Past) {
             }
         });
         let what = format!("byte {byte} of the record at {lsn}");
-        let p = pass1(&d, &m, NO_LIMIT).unwrap();
+        let p = pass1(&d, &m, &[], NO_LIMIT).unwrap();
         hidden.hear(&what, &p.report());
         hidden.debug(&what, &p);
         match p.whole() {
@@ -989,7 +989,7 @@ fn tell_forms(hidden: &Hidden, disk: &Disk, past: &Past) {
     hidden.debug("WalOptions", &wal);
     let walked = walk(disk, dir, SEG.into(), &start, &mut |_| Ok(())).unwrap();
     hidden.debug("Walk and WalkEnd", &walked);
-    let p = pass1(disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(disk, &m, &[], NO_LIMIT).unwrap();
     hidden.debug("Pass1", &p);
     hidden.debug("Whole", &p.whole().unwrap());
     let s = open(disk, past).unwrap();

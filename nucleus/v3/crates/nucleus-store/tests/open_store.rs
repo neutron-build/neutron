@@ -64,8 +64,9 @@ fn close_and_open() {
         if round % 3 == 1 {
             s.checkpoint(|_, _| Ok(())).unwrap();
         }
-        past = s.past();
-        drop(s);
+        let (closed, at) = s.close();
+        at.unwrap().unwrap();
+        past = closed;
         disk = disk.restart();
     }
     println!(
@@ -102,6 +103,9 @@ struct Seen {
     /// Restarts after a failed call, with no power cut between.
     lies: u64,
     closes: u64,
+    /// Lives that ended in a `Close`, and tries of one that failed.
+    clean: u64,
+    not_closed: u64,
     commits: u64,
     replayed: u64,
     lost: u64,
@@ -120,6 +124,8 @@ impl Seen {
         self.kills += o.kills;
         self.lies += o.lies;
         self.closes += o.closes;
+        self.clean += o.clean;
+        self.not_closed += o.not_closed;
         self.commits += o.commits;
         self.replayed += o.replayed;
         self.lost += o.lost;
@@ -141,7 +147,25 @@ struct World {
     /// lack what the process reads.
     lied: bool,
     n: u64,
+    /// The WAL's bytes as the last open found them.
+    old: Vec<u8>,
     seen: Seen,
+}
+
+/// Fills one long value in three of `acts` with whole records of the store's own WAL.
+fn with_old_records(acts: &mut [Act], old: &[u8], rng: &mut Rng) {
+    for act in acts {
+        if let Act::Put(_, _, _, value) = act
+            && value.len() > 80
+            && old.len() > value.len()
+            && rng.one_in(3)
+        {
+            let from = rng.below((old.len() - value.len()) as u64) as usize;
+            // The first bytes number the value.
+            let len = value.len() - 8;
+            value[8..].copy_from_slice(&old[from..from + len]);
+        }
+    }
 }
 
 impl World {
@@ -154,6 +178,7 @@ impl World {
             cached: true,
             lied: false,
             n: seed << 24,
+            old: Vec::new(),
             seen: Seen::default(),
         }
     }
@@ -190,6 +215,12 @@ impl World {
 
     /// Opens until an open succeeds, and judges what it gave.
     fn open(&mut self) -> Result<Arc<Session<Disk>>, String> {
+        self.old.clear();
+        for (name, bytes) in self.disk.snapshot() {
+            if name.ends_with(".log") {
+                self.old.extend(bytes);
+            }
+        }
         for tries in 0.. {
             let trouble = if tries < 6 && self.rng.one_in(2) {
                 self.trouble(60)
@@ -242,7 +273,8 @@ impl World {
                 match self.rng.below(12) {
                     0..=5 => {
                         self.n += 1;
-                        let acts = s.draw(&mut self.rng, self.n);
+                        let mut acts = s.draw(&mut self.rng, self.n);
+                        with_old_records(&mut acts, &self.old, &mut self.rng);
                         let mode = match self.rng.below(4) {
                             0 => None,
                             1 => Some(CommitMode::Off),
@@ -274,16 +306,35 @@ impl World {
             }
             Ok(())
         };
-        let out = run();
+        let mut out = run();
+        self.past = s.past();
+        self.cached = true;
+        // Two lives in three end in a clean close, or try to after a failure.
+        if self.rng.below(3) > 0 {
+            let was = out.is_ok();
+            let seg = u64::from(self.shape.seg);
+            let end = s.store.checkpointer.side().writer().position();
+            // Only a WAL that ends with its segment can have no place for a `Close`.
+            let full = end.is_ok_and(|end| end % seg == 0);
+            let (past, closed) = s.close();
+            match closed {
+                Ok(at) if !was || (at.is_none() && !full) => {
+                    return Err(format!("a close after {out:?}: {at:?}"));
+                }
+                Ok(_) => self.seen.clean += 1,
+                Err(e) => {
+                    self.seen.not_closed += 1;
+                    out = Err(e);
+                }
+            }
+            self.past = past;
+        }
         if let Err(e) = &out {
             let said = format!("{e:?}");
             if !said.contains("injected") && !said.contains("Stopped") {
                 return Err(format!("a life: {said}"));
             }
         }
-        self.past = s.past();
-        self.cached = true;
-        drop(s);
         self.end(out.is_err());
         Ok(())
     }
@@ -325,8 +376,10 @@ fn runs(name: &str, default: usize) -> usize {
 }
 
 /// Random lives: any mix of commits, applies out of order, checkpoints with
-/// commits beside them, failed calls, dead processes and power cuts, the opens'
-/// own calls included.
+/// commits beside them, clean closes, failed calls, dead processes and power cuts,
+/// the opens' and the closes' own calls included. Not one open finds a witness: each
+/// of these stores is sound (I-WAL-WITNESS, "the guard"; mutant
+/// STAMP-OLD-BOOT-COUNTS).
 #[test]
 fn lives() {
     let n = runs("OPEN_LIVES", 120);
@@ -349,6 +402,7 @@ fn lives() {
     }
     println!("lives: {all:?}; wrong {}", wrong.len());
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(8)]);
+    assert!(all.clean > 2 * n as u64 && all.not_closed > n as u64);
 }
 
 /// Every act of an open is its last, or fails; then the machine stops, by a dead

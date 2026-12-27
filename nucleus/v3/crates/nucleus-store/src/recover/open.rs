@@ -49,6 +49,7 @@ use std::sync::Arc;
 use nucleus_env::{Env, EnvError};
 
 use super::header::open_read_write;
+use super::look::Unread;
 use super::replay::Replayed;
 use super::scan::pass1;
 use crate::btree::{Directory, ROOT_ENTRY_BYTES, ROOT_TABLE_BYTES, TreeState};
@@ -70,6 +71,8 @@ pub struct OpenOptions {
     pub callers: u32,
     /// The most bytes that pass 1 may hold, R-1's `M`: 48 for a chunked
     /// transaction above `T`, 8 for a tree made above it, and the longest record.
+    /// Where the WAL behind its end holds what looks like the proof of a loss, the
+    /// look at it needs about 5 MiB more for segments of 64 MiB (`tests/look_time.rs`).
     pub recovery_bytes: u64,
     /// The most bytes of the root table: [`ROOT_TABLE_BYTES`], and
     /// [`ROOT_ENTRY_BYTES`] for each tree.
@@ -95,6 +98,28 @@ where
     pub report: Report,
 }
 
+impl<E, P: Primitives> Store<E, P>
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+{
+    /// The clean close (§12.4): makes every commit durable and ends the WAL with a
+    /// `Close`, which saves the next open its look behind the end. The answer is
+    /// where that is, or `None` if the WAL's segment there is missing or short.
+    ///
+    /// The caller has ended its transactions, its checkpoints and whatever runs
+    /// through a clone of [`Store::pool`]. A store that is dropped without this call,
+    /// or whose close failed, is one whose process was killed: the next open recovers
+    /// it. No checkpoint is made: a caller that wants the next open short runs one
+    /// first.
+    ///
+    /// # Errors
+    /// The failure that had stopped the store before, or the close's own.
+    pub fn close(self) -> Result<Option<u64>, StoreError> {
+        self.checkpointer.side().close()
+    }
+}
+
 /// What an open found and did (§14 step 4a "reports", §14.1).
 #[derive(Debug)]
 pub struct Report {
@@ -109,6 +134,10 @@ pub struct Report {
     pub unread: Vec<(u64, EnvError)>,
     /// The WAL's valid end: what lay behind it is gone.
     pub valid_end: u64,
+    /// The stretches behind it that could not be read, with each error. One of them
+    /// may have held the proof that synced commits are lost (§14 step 3a "A read error
+    /// in the look"), and the open has overwritten them.
+    pub unread_wal: Vec<Unread>,
     /// The records between the meta's replay start and there.
     pub records: u64,
     /// What pass 2 did with them.
@@ -221,7 +250,7 @@ where
     }
 
     // Steps 3 to 3b, and what the steps after them could refuse.
-    let facts = pass1(&**env, &meta, opts.recovery_bytes)?;
+    let facts = pass1(&**env, &meta, &header.header.boots, opts.recovery_bytes)?;
     let wal = facts.whole()?;
     wal.check_built()?;
     for id in &facts.creates {
@@ -265,6 +294,7 @@ where
             previous,
             unread,
             valid_end: facts.end,
+            unread_wal: facts.unread,
             records: facts.records,
             replayed,
             frontier: start.frontier,

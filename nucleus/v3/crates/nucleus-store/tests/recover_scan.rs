@@ -11,7 +11,7 @@ use nucleus_store::poison::Sqlstate;
 use nucleus_store::recover::scan::{Cause, Pass1, pass1};
 use nucleus_store::recover::truncate::WriterStart;
 use nucleus_store::wal::Op;
-use nucleus_store::wal::append::Resume;
+use nucleus_store::wal::append::{Appender, Resume};
 use recover_support::{
     Disk, FILE, KEY, Kept, Kind, Put, Rng, S, Stream, dir, filler, meta0, reseal, seg,
 };
@@ -73,7 +73,7 @@ fn judge(p: &Pass1, puts: &[Put], cut: u64) {
 /// read-write open with `class`, and leaves the disk as it was.
 fn refused(disk: &Disk, m: &Meta, puts: &[Put], cut: u64, causes: &[Cause], class: Sqlstate) {
     let (before, acts) = (disk.snapshot(), disk.acts());
-    let p = pass1(disk, m, NO_LIMIT).unwrap();
+    let p = pass1(disk, m, &[], NO_LIMIT).unwrap();
     assert_eq!(p.causes(), causes);
     judge(&p, puts, cut);
     assert!(!p.proves(m), "damage proves nothing");
@@ -88,6 +88,18 @@ fn refused(disk: &Disk, m: &Meta, puts: &[Put], cut: u64, causes: &[Cause], clas
     assert_eq!(disk.acts(), acts, "a refusal wrote");
 }
 
+/// The one cause is a loss behind `cut`, which a record above it proves.
+fn lost(disk: &Disk, m: &Meta, puts: &[Put], cut: u64) {
+    let p = pass1(disk, m, &[], NO_LIMIT).unwrap();
+    let [Cause::Lost { end, witness }] = p.causes() else {
+        panic!("{}", p.report());
+    };
+    assert_eq!((*end, witness.boot), (cut, 1));
+    assert!(puts.iter().any(|r| r.lsn == witness.lsn));
+    assert!(witness.lsn >= witness.stamped && witness.stamped > cut);
+    corrupt(disk, m, puts, cut, p.causes());
+}
+
 fn corrupt(disk: &Disk, m: &Meta, puts: &[Put], cut: u64, causes: &[Cause]) {
     refused(disk, m, puts, cut, causes, Sqlstate::DataCorrupted);
 }
@@ -95,7 +107,7 @@ fn corrupt(disk: &Disk, m: &Meta, puts: &[Put], cut: u64, causes: &[Cause]) {
 /// A pass 1 without a cause, which ends behind every record.
 fn whole(s: &Stream, m: &Meta) -> Pass1 {
     let acts = s.disk.acts();
-    let p = pass1(&s.disk, m, NO_LIMIT).unwrap();
+    let p = pass1(&s.disk, m, &[], NO_LIMIT).unwrap();
     assert_eq!(p.causes(), []);
     judge(&p, &s.puts, s.puts.last().map_or(0, |r| r.next));
     assert!(p.whole().is_ok());
@@ -201,18 +213,18 @@ fn the_read_cut() {
     ] {
         let disk = s.disk.restart();
         disk.spoil(op, &path, from);
-        let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+        let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
         let [Cause::ReadError { at, error }] = p.causes() else {
             panic!("{:?}", p.causes());
         };
         assert_eq!((*at, error.to_string().is_empty()), (cut, false));
         refused(&disk, &m, &s.puts, cut, p.causes(), Sqlstate::IoError);
         // The next open reads: nothing happened.
-        let again = pass1(&disk.restart(), &m, NO_LIMIT).unwrap();
+        let again = pass1(&disk.restart(), &m, &[], NO_LIMIT).unwrap();
         assert!(again.whole().is_ok());
         // Below the flip the salvage is short as well; the class stays 58030.
         let low = meta_at(&s, 1, 1, 0, 0, s.puts.len());
-        let p = pass1(&disk, &low, NO_LIMIT).unwrap();
+        let p = pass1(&disk, &low, &[], NO_LIMIT).unwrap();
         assert_eq!(p.causes().len(), 2);
         assert_eq!(p.causes()[1], Cause::WalLoss);
         refused(&disk, &low, &s.puts, cut, p.causes(), Sqlstate::IoError);
@@ -254,7 +266,7 @@ fn a_splice_and_its_cut() {
         want_prev_lsn: want.0,
         want_prev_crc: want.1,
     };
-    let found = |disk: &Disk, m: &Meta| pass1(disk, m, NO_LIMIT).unwrap().causes().to_vec();
+    let found = |disk: &Disk, m: &Meta| pass1(disk, m, &[], NO_LIMIT).unwrap().causes().to_vec();
     let last_crc = |c: &[Cause]| match c {
         [
             Cause::Splice {
@@ -289,13 +301,13 @@ fn a_splice_and_its_cut() {
     t.commit(1, 5, 100);
     let disk = overwritten(&t, 3, 4, &[100, 100]);
     let m = meta_at(&t, 1, 1, 0, 0, 0);
-    let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
     assert_eq!(p.causes().len(), 1);
     corrupt(&disk, &m, &t.puts, t.puts[3].lsn, p.causes());
     // At the walk's first record nothing was accepted.
     let mut m = meta_at(&s, 1, 1, 4, 4, 4);
     m.wal_start_prev_crc ^= 1;
-    let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(&s.disk, &m, &[], NO_LIMIT).unwrap();
     assert!(matches!(p.causes(), [Cause::Splice { .. }]));
     corrupt(&s.disk, &m, &s.puts, s.puts[4].lsn, p.causes());
     let names = |prev_lsn: u64| {
@@ -312,20 +324,20 @@ fn a_splice_and_its_cut() {
     let m = meta_at(&s, 1, 1, 0, 0, 0);
     for prev_lsn in [u64::MAX, s.puts[6].lsn, s.puts[7].lsn] {
         let forged = names(prev_lsn);
-        let p = pass1(&forged, &m, NO_LIMIT).unwrap();
+        let p = pass1(&forged, &m, &[], NO_LIMIT).unwrap();
         assert!(matches!(p.causes(), [Cause::Splice { .. }]));
         corrupt(&forged, &m, &s.puts, s.puts[5].lsn, p.causes());
     }
     // A record that names one from before the walk's start.
     let mut m = meta_at(&s, 1, 1, 4, 4, 4);
     let mut forged = names(7);
-    let p = pass1(&forged, &m, NO_LIMIT).unwrap();
+    let p = pass1(&forged, &m, &[], NO_LIMIT).unwrap();
     corrupt(&forged, &m, &s.puts, s.puts[4].lsn, p.causes());
     m.wal_start_lsn = 0;
     m.wal_start_prev = u64::MAX;
     m.wal_start_prev_crc = 0;
     forged = forged.restart();
-    let p = pass1(&forged, &m, NO_LIMIT).unwrap();
+    let p = pass1(&forged, &m, &[], NO_LIMIT).unwrap();
     corrupt(&forged, &m, &s.puts, 0, p.causes());
 }
 
@@ -356,7 +368,7 @@ fn a_marker_past_the_cut() {
         b[at + 20..at + 28].copy_from_slice(&cut.lsn.to_le_bytes());
         reseal(&mut b[at..at + 100], &FILE);
     });
-    let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
     assert!(
         matches!(p.causes(), [Cause::Splice { .. }]),
         "{:?}",
@@ -378,10 +390,40 @@ fn malformed_records() {
             b[at + 57] = 77; // no op has this tag
             reseal(&mut b[at..at + 100], &FILE);
         });
-        let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+        let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
         assert!(matches!(p.causes()[0], Cause::Malformed { lsn, .. } if lsn == r.lsn));
         assert_eq!(p.causes().len(), if flip == 0 { 1 } else { 2 });
         corrupt(&disk, &m, &s.puts, r.lsn, p.causes());
+    }
+}
+
+/// A `Close` is a bare header with stamp 0 (§12.2 "The close record"): any other form
+/// is damage, not a clean end (mutant CLOSE-FORM-UNCHECKED).
+#[test]
+fn a_malformed_close() {
+    let s = commits(4, 100);
+    let at = s.at.append_pos;
+    let mut a = Appender::new(&s.disk, dir(), S, 1, s.at).unwrap();
+    assert_eq!(a.close().unwrap(), Some(at));
+    drop(a);
+    let m = meta_at(&s, 1, 1, 0, 0, 0);
+    whole(&s, &m);
+    // The stamp, `n` and the `commit_ts`; each alone.
+    for (byte, name) in [(32, "stamp"), (41, "n"), (49, "commit_ts")] {
+        let disk = s.disk.restart();
+        disk.forge(&seg(0), |b| {
+            let o = at as usize;
+            assert_eq!((b[o + 36], b[o + byte]), (5, 0));
+            b[o + byte] = 1;
+            reseal(&mut b[o..o + 57], &FILE);
+        });
+        let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
+        assert!(
+            matches!(p.causes(), [Cause::Malformed { lsn, .. }] if *lsn == at),
+            "{name}: {}",
+            p.report()
+        );
+        corrupt(&disk, &m, &s.puts, at, p.causes());
     }
 }
 
@@ -399,7 +441,7 @@ fn a_transaction_goes_on_behind_its_marker() {
         };
         s.commit(1, 7, 100);
         let m = meta_at(&s, 1, 1, 0, 0, 0);
-        let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
+        let p = pass1(&s.disk, &m, &[], NO_LIMIT).unwrap();
         assert!(matches!(p.causes(), [Cause::Malformed { lsn, .. }] if *lsn == bad.lsn));
         assert_eq!(p.creates, [3]);
         corrupt(&s.disk, &m, &s.puts, bad.lsn, p.causes());
@@ -453,7 +495,14 @@ fn short_segments() {
             None => disk.lose(&seg(next)),
             Some(n) => disk.forge(&seg(next), |b| b.truncate(n)),
         }
-        let p = pass1(&disk, &meta_at(&s, 1, 1, 0, 0, hop + 1), NO_LIMIT).unwrap();
+        // What lay behind it had been synced, and there are records that say so.
+        let above = meta_at(&s, 1, 1, 0, 0, hop + 1);
+        lost(&disk, &above, &s.puts, next);
+        // With none left it is the end that a crash leaves.
+        for r in s.puts.iter().filter(|r| r.lsn % S == 0 && r.lsn > next) {
+            disk.lose(&seg(r.lsn));
+        }
+        let p = pass1(&disk, &above, &[], NO_LIMIT).unwrap();
         judge(&p, &s.puts, next);
         assert!(p.whole().is_ok(), "{}", p.report());
         // Below the flip it is loss.
@@ -466,16 +515,19 @@ fn short_segments() {
 #[test]
 fn coverage() {
     let s = commits(9, 100);
-    for lost in 0..9 {
+    for lost_at in 0..9 {
         for flip in 0..=9 {
             let disk = s.disk.restart();
-            flip_byte(&disk, s.puts[lost].lsn + 60);
+            flip_byte(&disk, s.puts[lost_at].lsn + 60);
             let m = meta_at(&s, 1, 1, 0, 0, flip);
-            let cut = s.puts[lost].lsn;
-            if lost < flip {
+            let cut = s.puts[lost_at].lsn;
+            if lost_at < flip {
                 corrupt(&disk, &m, &s.puts, cut, &[Cause::WalLoss]);
+            } else if lost_at < 8 {
+                // Behind the flip the next record names the loss.
+                lost(&disk, &m, &s.puts, cut);
             } else {
-                let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+                let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
                 judge(&p, &s.puts, cut);
                 assert!(p.whole().is_ok());
             }
@@ -533,7 +585,7 @@ fn dependencies() {
     corrupt(&s.disk, &m, &s.puts, s.puts[7].lsn, &[plain]);
     // The cut may lie below the flip: then that is reported too.
     let m = meta_at(&s, 4, 1, 1, 0, 8);
-    let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(&s.disk, &m, &[], NO_LIMIT).unwrap();
     assert!(matches!(
         p.causes(),
         [Cause::Dependency { .. }, Cause::WalLoss]
@@ -553,7 +605,7 @@ fn the_lowest_cut_applies() {
     let m = meta_at(&s, 1, 1, 0, 0, 0);
     let disk = s.disk.restart();
     disk.spoil("read_at", &seg(0), s.puts[3].lsn + 60);
-    let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
     assert!(matches!(
         p.causes(),
         [Cause::ReadError { .. }, Cause::Dependency { .. }]
@@ -561,7 +613,7 @@ fn the_lowest_cut_applies() {
     refused(&disk, &m, &s.puts, dep.lsn, p.causes(), Sqlstate::IoError);
     let disk = s.disk.restart();
     disk.forge(&seg(0), |b| b.truncate(s.puts[3].lsn as usize + 60));
-    let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+    let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
     assert!(matches!(
         p.causes(),
         [Cause::ShortSegment { .. }, Cause::Dependency { .. }]
@@ -625,10 +677,12 @@ fn the_limit() {
     let m = meta_at(&s, 1, 1, 0, 0, 0);
     let p = whole(&s, &m);
     assert_eq!(p.charged, longest + 6 * 48 + 10 * 8);
-    let enough = (0..4096).find(|l| pass1(&s.disk, &m, *l).is_ok()).unwrap();
+    let enough = (0..4096)
+        .find(|l| pass1(&s.disk, &m, &[], *l).is_ok())
+        .unwrap();
     assert!(enough >= p.charged && enough < 2 * p.charged, "{enough}");
     for limit in 0..enough {
-        let e = pass1(&s.disk, &m, limit).unwrap_err();
+        let e = pass1(&s.disk, &m, &[], limit).unwrap_err();
         assert!(matches!(e, StoreError::OutOfMemory(_)), "{e}");
     }
     assert_eq!(s.disk.acts(), acts);
@@ -639,7 +693,7 @@ fn a_start_that_no_segment_holds() {
     let mut m = meta0();
     m.wal_start_lsn = u64::MAX - 5;
     m.wal_ckpt_end = u64::MAX - 5;
-    let e = pass1(&Disk::default(), &m, NO_LIMIT).unwrap_err();
+    let e = pass1(&Disk::default(), &m, &[], NO_LIMIT).unwrap_err();
     assert_eq!(e.sqlstate(), Sqlstate::DataCorrupted);
 }
 
@@ -661,13 +715,16 @@ fn the_proof_of_a_fall_back() {
     // A commit lost between the two flips, behind the previous one's.
     let disk = s.disk.restart();
     flip_byte(&disk, s.puts[5].lsn + 60);
-    let p = pass1(&disk, &from, NO_LIMIT).unwrap();
+    lost(&disk, &from, &s.puts, s.puts[5].lsn);
+    let behind = s.puts[6].lsn as usize;
+    disk.forge(&seg(0), |b| b[behind..].fill(0));
+    let p = pass1(&disk, &from, &[], NO_LIMIT).unwrap();
     assert!(p.whole().is_ok() && !p.proves(&k));
     // Damage behind `k`'s flip refuses, though `k` is reached.
     let disk = s.disk.restart();
     let k = meta_at(&s, 2, 1, 6, 6, 7);
     disk.forge(&seg(0), |b| b.truncate(s.puts[8].lsn as usize + 60));
-    let p = pass1(&disk, &from, NO_LIMIT).unwrap();
+    let p = pass1(&disk, &from, &[], NO_LIMIT).unwrap();
     assert!(p.reaches(&k) && !p.proves(&k));
 }
 
@@ -792,7 +849,7 @@ fn what_a_truncation_leaves() {
                 s.disk.plant(name, vec![1, 2, 3]);
             }
             let before = s.disk.restart();
-            let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
+            let p = pass1(&s.disk, &m, &[], NO_LIMIT).unwrap();
             judge(&p, &s.puts, valid);
             let got = p.whole().unwrap().truncate_for_tests(&s.disk).unwrap();
             assert_eq!(got, start_of(&s, &m, valid), "{end:?} {n} {later}");
@@ -808,7 +865,7 @@ fn what_a_truncation_leaves() {
             let zeroed = valid % S > 0 || valid == 0;
             assert_eq!(wrote > 0, zeroed, "{end:?} {n}: {acts:?}");
             // The next open ends at the same place, for the magic.
-            let again = pass1(&s.disk.restart(), &m, NO_LIMIT).unwrap();
+            let again = pass1(&s.disk.restart(), &m, &[], NO_LIMIT).unwrap();
             judge(&again, &s.puts, valid);
         }
     }
@@ -844,7 +901,7 @@ fn a_valid_end_at_a_segments_start() {
         }
         let m = meta_at(&s, 1, 1, 4, from, 4);
         let before = disk.restart();
-        let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+        let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
         judge(&p, &s.puts, S);
         let got = p.whole().unwrap().truncate_for_tests(&disk).unwrap();
         assert_eq!(got, start_of(&s, &m, S));
@@ -867,18 +924,18 @@ fn a_truncation_cut_and_cut_again() {
             for cut in 0.. {
                 let disk = s.disk.restart();
                 disk.die_in(cut);
-                let p = pass1(&disk, &m, NO_LIMIT).unwrap();
+                let p = pass1(&disk, &m, &[], NO_LIMIT).unwrap();
                 let done = p.whole().unwrap().truncate_for_tests(&disk);
                 assert_eq!(done.is_err(), disk.is_dead());
                 for turn in 0..60 {
                     let left = disk.cut(|_, _| keep(&mut rng, turn));
                     states += 1;
-                    let p = pass1(&left, &m, NO_LIMIT).unwrap();
+                    let p = pass1(&left, &m, &[], NO_LIMIT).unwrap();
                     moved += u64::from(p.end != valid);
                     left.die_in(rng.below(9) as usize);
                     let _ = p.whole().unwrap().truncate_for_tests(&left);
                     let last = left.cut(|_, _| keep(&mut rng, turn));
-                    let p = pass1(&last, &m, NO_LIMIT).unwrap();
+                    let p = pass1(&last, &m, &[], NO_LIMIT).unwrap();
                     moved += u64::from(p.end != valid);
                     if p.end == valid {
                         let before = last.restart();
@@ -921,13 +978,13 @@ fn zeros_complete_no_torn_record() {
         // The fixture: those pieces alone do complete it.
         let whole = s.disk.restart();
         whole.forge(&seg(valid - valid % S), |b| b[torn..torn + 48].fill(0));
-        assert!(pass1(&whole, &meta0(), NO_LIMIT).unwrap().end > valid);
+        assert!(pass1(&whole, &meta0(), &[], NO_LIMIT).unwrap().end > valid);
 
         s.disk.die_in(cut);
-        let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+        let p = pass1(&s.disk, &meta0(), &[], NO_LIMIT).unwrap();
         let done = p.whole().unwrap().truncate_for_tests(&s.disk);
         let left = s.disk.cut(|_, _| Kept::Pieces(pieces));
-        let p = pass1(&left, &meta0(), NO_LIMIT).unwrap();
+        let p = pass1(&left, &meta0(), &[], NO_LIMIT).unwrap();
         judge(&p, &s.puts, valid);
         if done.is_ok() {
             break;
@@ -958,10 +1015,10 @@ fn zeros_mend_no_torn_lsn() {
         whole.forge(&seg(valid - o), |b| {
             b[o as usize + TORN_LSN.start..o as usize + TORN_LSN.end].fill(0);
         });
-        assert!(pass1(&whole, &meta0(), NO_LIMIT).unwrap().end > valid);
+        assert!(pass1(&whole, &meta0(), &[], NO_LIMIT).unwrap().end > valid);
 
         s.disk.die_in(cut);
-        let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+        let p = pass1(&s.disk, &meta0(), &[], NO_LIMIT).unwrap();
         let done = p.whole().unwrap().truncate_for_tests(&s.disk);
         // Of what is not synced the device keeps those bytes, then any choice of
         // the header's.
@@ -973,7 +1030,7 @@ fn zeros_mend_no_torn_lsn() {
                 _ => rng.next(),
             };
             let left = s.disk.cut(|_, _| Kept::Bytes(o, bits));
-            let p = pass1(&left, &meta0(), NO_LIMIT).unwrap();
+            let p = pass1(&left, &meta0(), &[], NO_LIMIT).unwrap();
             assert_eq!(p.end, valid, "cut {cut}, bytes {bits:#x}");
             judge(&p, &s.puts, valid);
         }
@@ -990,7 +1047,7 @@ fn a_failed_act_gives_no_start() {
         for n in 0.. {
             let (s, valid) = cut_wal(2, end, 2);
             s.disk.fail_in(n);
-            let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+            let p = pass1(&s.disk, &meta0(), &[], NO_LIMIT).unwrap();
             let done = p.whole().unwrap().truncate_for_tests(&s.disk);
             let acts = s.disk.acts();
             if acts.len() <= n {
@@ -1001,14 +1058,14 @@ fn a_failed_act_gives_no_start() {
             }
             assert_eq!(done.unwrap_err().sqlstate(), Sqlstate::IoError);
             assert_eq!(acts.len(), n + 1, "nothing after the failure: {acts:?}");
-            let p = pass1(&s.disk.restart(), &meta0(), NO_LIMIT).unwrap();
+            let p = pass1(&s.disk.restart(), &meta0(), &[], NO_LIMIT).unwrap();
             judge(&p, &s.puts, valid);
         }
     }
     // The listing fails: nothing was written.
     let (s, _) = cut_wal(2, End::Crc, 2);
     s.disk.spoil("list_dir", &dir().path(), 0);
-    let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+    let p = pass1(&s.disk, &meta0(), &[], NO_LIMIT).unwrap();
     assert!(p.whole().unwrap().truncate_for_tests(&s.disk).is_err());
     assert_eq!(s.disk.acts(), Vec::<String>::new());
 }
@@ -1018,7 +1075,7 @@ fn a_failed_act_gives_no_start() {
 fn a_short_file_keeps_its_length() {
     let (s, valid) = cut_wal(2, End::Crc, 0);
     s.disk.forge(&seg(0), |b| b.truncate(valid as usize + 300));
-    let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+    let p = pass1(&s.disk, &meta0(), &[], NO_LIMIT).unwrap();
     let before = s.disk.restart();
     p.whole().unwrap().truncate_for_tests(&s.disk).unwrap();
     truncated(&before, &s.disk, 0, valid);
@@ -1042,7 +1099,7 @@ fn a_tail_too_short_for_a_record() {
         reseal(&mut b[at..at + 216], &FILE);
     });
     let (before, acts) = (s.disk.snapshot(), s.disk.acts());
-    let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+    let p = pass1(&s.disk, &meta0(), &[], NO_LIMIT).unwrap();
     assert_eq!((p.end, p.causes()), (S - 40, &[][..]));
     let e = p.whole().err().unwrap();
     assert_eq!(e.sqlstate(), Sqlstate::DataCorrupted);
@@ -1078,7 +1135,7 @@ fn the_boot_id() {
         m.ckpt_id = ckpt_id;
         m.epoch = ckpt_id as u32;
         m.boot_id = meta_boot;
-        let p = pass1(&s.disk, &m, NO_LIMIT).unwrap();
+        let p = pass1(&s.disk, &m, &[], NO_LIMIT).unwrap();
         let start = p.whole().unwrap().truncate_for_tests(&s.disk).unwrap();
         assert_eq!(start.boot, want, "{ckpt_id} {meta_boot} {record:?}");
     }

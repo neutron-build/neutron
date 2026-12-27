@@ -260,6 +260,30 @@ pub fn ensure_segment<E: Env>(
     Ok(file)
 }
 
+/// The segment whose first LSN is `first_lsn`, made usable as
+/// [`ensure_segment`] makes one, its two syncs included, if its file is there at
+/// its full length; `None` if it is not, and then nothing is made or lengthened
+/// (S-STORE §12.4 "A clean close"; mutant CLOSE-MAKES-SEGMENT).
+pub fn existing_segment<E: Env>(
+    env: &E,
+    dir: WalDir,
+    seg_size: u64,
+    first_lsn: u64,
+) -> Result<Option<E::File>, StoreError> {
+    check_seg_size(seg_size)?;
+    let file = match env.open(&segment_path(dir, first_lsn), OpenMode::ReadWrite) {
+        Ok(file) => file,
+        Err(EnvError::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if file.len()? < seg_size {
+        return Ok(None);
+    }
+    file.sync_all()?;
+    env.sync_dir(&dir.path())?;
+    Ok(Some(file))
+}
+
 /// Recycles the segments wholly below `bound`: each is renamed, lowest
 /// first, to a new first LSN above every present segment and above the
 /// append position's segment, and each rename is made durable

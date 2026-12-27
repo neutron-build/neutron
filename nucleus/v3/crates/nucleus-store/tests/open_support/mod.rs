@@ -699,6 +699,19 @@ where
         }
     }
 
+    /// The clean close: `None` in the answer if no `Close` was written. After it
+    /// every commit that was appended must come back.
+    pub fn close(self: Arc<Self>) -> (Past, Result<Option<u64>, StoreError>) {
+        let mut past = self.past();
+        let me = Arc::into_inner(self).expect("the session is shared");
+        let closed = me.store.close();
+        if closed.is_ok() {
+            past.need = past.history.len() as u64;
+            past.need_cached = past.need;
+        }
+        (past, closed)
+    }
+
     /// Where the record of commit `ts` ends.
     pub fn end_of(&self, ts: u64) -> u64 {
         lock(&self.book).ends[&ts]

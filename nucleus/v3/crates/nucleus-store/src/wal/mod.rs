@@ -1,5 +1,5 @@
 //! The WAL record codec (card A-6a; S-STORE §12.2–§12.3): the record
-//! framing and its four kinds, the six ops, encode and decode, the frame
+//! framing and its five kinds, the six ops, encode and decode, the frame
 //! checks the walk needs, the two-phase seal, and the placement rule that
 //! keeps records inside segments. It is a pure codec: it does no I/O
 //! (§2: all I/O goes through `nucleus-env`).
@@ -58,7 +58,7 @@
 //! | 20 | 8 | `prev_lsn` (all-ones if none) |
 //! | 28 | 4 | `prev_crc` (0 if none) |
 //! | 32 | 4 | `stamp`: `lsn` − `durable_end` at the seal (all-ones: not said) |
-//! | 36 | 1 | `kind`: 1 Commit, 2 Chunk, 3 CommitMarker, 4 SegmentEnd |
+//! | 36 | 1 | `kind`: 1 Commit, 2 Chunk, 3 CommitMarker, 4 SegmentEnd, 5 Close |
 //! | 37 | 4 | `txn.boot` |
 //! | 41 | 8 | `txn.n` |
 //! | 49 | 8 | `commit_ts` |
@@ -67,8 +67,8 @@
 //! `h` is the keyed hash of the file's `wal_key` ([`crate::key`]).
 //!
 //! Payloads: a Commit, its ops; a Chunk, `seq` u32 then its ops; a
-//! CommitMarker, `nchunks` u32 (exactly 4 bytes); a SegmentEnd, nothing. A
-//! `SegmentEnd` is therefore a bare 57-byte header.
+//! CommitMarker, `nchunks` u32 (exactly 4 bytes); a SegmentEnd and a Close, nothing:
+//! each is a bare 57-byte header. A `Close`'s `stamp` is 0.
 //!
 //! # The ops (§12.3; card A-6a's pin)
 //!
@@ -109,3 +109,6 @@ pub use record::{
     SEGMENT_END_LEN, TxnId, decode_body, encode, read_frame,
 };
 pub use seal::{Chain, Sealed, Unsealed};
+
+pub(crate) use record::{BOOT_AT, CRC_AT, LEN_AT, LSN_AT, STAMP_AT};
+pub(crate) use seal::POLY;

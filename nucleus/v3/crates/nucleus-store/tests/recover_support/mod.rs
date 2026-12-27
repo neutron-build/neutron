@@ -12,6 +12,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -105,8 +106,8 @@ struct Inner {
     dies_at: Option<usize>,
     /// This act fails, once.
     fails_at: Option<usize>,
-    /// Reads and opens that fail: the call, the path, from which offset on.
-    bad: Vec<(&'static str, String, u64)>,
+    /// Reads and opens that fail: the call, the path, and which offsets.
+    bad: Vec<(&'static str, String, Range<u64>)>,
     dead: bool,
     /// Reads since the process started.
     reads: u64,
@@ -140,13 +141,12 @@ impl Disk {
         &self,
         op: &'static str,
         path: &str,
-        off: u64,
+        off: RangeInclusive<u64>,
     ) -> Result<MutexGuard<'_, Inner>, EnvError> {
         let l = self.lock();
-        let bad = l
-            .bad
-            .iter()
-            .any(|(o, p, from)| *o == op && p == path && off >= *from);
+        let bad = l.bad.iter().any(|(o, p, bad)| {
+            *o == op && p == path && *off.end() >= bad.start && *off.start() < bad.end
+        });
         if l.dead || bad {
             return Err(broken(op, path));
         }
@@ -192,7 +192,17 @@ impl Disk {
 
     /// Every `op` of `path` from offset `from` on fails.
     pub fn spoil(&self, op: &'static str, path: &str, from: u64) {
-        self.lock().bad.push((op, path.into(), from));
+        self.spoil_part(op, path, from..u64::MAX);
+    }
+
+    /// Every `op` of `path` that touches a byte of `part` fails.
+    pub fn spoil_part(&self, op: &'static str, path: &str, part: Range<u64>) {
+        self.lock().bad.push((op, path.into(), part));
+    }
+
+    /// How many reads this process has made.
+    pub fn reads(&self) -> u64 {
+        self.lock().reads
     }
 
     pub fn is_dead(&self) -> bool {
@@ -334,7 +344,7 @@ impl Env for Disk {
             l.loose.push(Loose::Add(path.into(), id));
             id
         } else {
-            let l = self.quiet("open", path, 0)?;
+            let l = self.quiet("open", path, 0..=0)?;
             *l.names
                 .get(path)
                 .ok_or(EnvError::NotFound { path: path.into() })?
@@ -371,11 +381,11 @@ impl Env for Disk {
     }
 
     fn exists(&self, path: &str) -> Result<bool, EnvError> {
-        Ok(self.quiet("exists", path, 0)?.names.contains_key(path))
+        Ok(self.quiet("exists", path, 0..=0)?.names.contains_key(path))
     }
 
     fn list_dir(&self, path: &str) -> Result<Vec<String>, EnvError> {
-        let l = self.quiet("list_dir", path, 0)?;
+        let l = self.quiet("list_dir", path, 0..=0)?;
         let prefix = format!("{path}/");
         Ok(l.names
             .keys()
@@ -402,10 +412,8 @@ impl Env for Disk {
 
 impl File for DiskFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {
-        // The read touches its last byte too.
-        let mut l = self
-            .disk
-            .quiet("read_at", &self.path, off + buf.len() as u64 - 1)?;
+        let to = off + buf.len() as u64 - 1;
+        let mut l = self.disk.quiet("read_at", &self.path, off..=to)?;
         l.reads += 1;
         assert!(l.reads < MANY_READS, "a walk without an end");
         let bytes = &l.files[self.id].0;
@@ -442,7 +450,7 @@ impl File for DiskFile {
     }
 
     fn len(&self) -> Result<u64, EnvError> {
-        Ok(self.disk.quiet("len", &self.path, 0)?.files[self.id]
+        Ok(self.disk.quiet("len", &self.path, 0..=0)?.files[self.id]
             .0
             .len() as u64)
     }
@@ -518,6 +526,7 @@ pub enum Kind {
     Chunk,
     Marker,
     SegmentEnd,
+    Close,
 }
 
 /// A stream written by the store's own serial appender, record by record as
@@ -550,6 +559,7 @@ impl Stream {
             Body::Chunk { .. } => Kind::Chunk,
             Body::CommitMarker { .. } => Kind::Marker,
             Body::SegmentEnd => Kind::SegmentEnd,
+            Body::Close => Kind::Close,
         };
         let mut a = Appender::new(&self.disk, dir(), S, boot, self.at).unwrap();
         let record = Record {

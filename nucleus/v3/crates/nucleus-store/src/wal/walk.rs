@@ -46,6 +46,11 @@
 //!   a position that would pass `u64::MAX` is refused with `Invalid`,
 //!   never wrapped, as `place` puts no record in a segment that does not
 //!   end inside a `u64`.
+//! - **A `Close` ends the walk at its own start** (§12.2 "The close record";
+//!   I-WAL-CLOSE), after every check that any other record passes. It is not
+//!   accepted: the visitor does not see it, and the predecessor stays the record
+//!   before it (mutant CLOSE-APPENDED-BEHIND). What it is worth to an open is the
+//!   open's to judge.
 //!
 //! # What it does not own
 //!
@@ -140,6 +145,12 @@ pub enum StopReason {
     /// A segment the walk entered by a hop is missing (§12.5 "Short
     /// segments"): a clean stop.
     MissingSegment,
+    /// The record is a `Close`, whole and in its place (§12.2 "The close
+    /// record"): a clean stop at its start.
+    Close {
+        /// Its boot id.
+        boot: u32,
+    },
 }
 
 /// How a walk ended (§12.5, §14 step 3). Only [`WalkEnd::Stop`] is a valid
@@ -316,6 +327,7 @@ fn file_len(at: u64, got: usize) -> u64 {
 /// 10. A `prev_lsn` or `prev_crc` other than the predecessor's: a splice,
 ///     after every stop check and never a stop (I-WAL-CHAIN).
 /// 11. A body that does not decode: [`WalkEnd::Malformed`], never a stop.
+///     A `Close` ends the walk here: a stop, `Close`, at `p`.
 /// 12. The record is accepted: `visit` is called (its error is returned at
 ///     once), it becomes the predecessor and the floor, and `p` moves past
 ///     it. Then, if it was a `SegmentEnd` or ends exactly at `seg_end`, the
@@ -523,6 +535,16 @@ pub fn walk<E: Env>(
             }
             Err(e) => return Err(e),
         };
+        if matches!(record.body, Body::Close) {
+            return Ok(stop(
+                p,
+                s,
+                StopReason::Close { boot },
+                accepted,
+                last,
+                newest,
+            ));
+        }
         // 12. Accept. `Accepted` takes the frame and the record by value, so
         // what the walk keeps of them is copied first.
         let crc = frame.crc;

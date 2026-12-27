@@ -354,7 +354,7 @@ impl Env for StdEnv {
 /// Fills `buf` from the system's generator at `path` (E-SECRET). A plain file
 /// that stands in its place, in a root directory made by hand say, is no
 /// generator.
-fn read_generator(path: &'static str, buf: &mut [u8]) -> Result<(), EnvError> {
+fn read_generator(path: &str, buf: &mut [u8]) -> Result<(), EnvError> {
     let failed = |kind, detail| EnvError::Io {
         op: "secret",
         path: path.to_string(),
@@ -555,5 +555,34 @@ impl File for StdFile {
             .map_err(|e| map_io("unlock", &self.path, e))?;
         self.held.store(HELD_NONE, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain file in the generator's place, and none at all: an error each time,
+    /// and no byte is given (card A-7d-W1-F1; mutant STD-ANY-FILE).
+    #[test]
+    fn a_generator_is_a_device() {
+        let dir = std::env::temp_dir();
+        let plain = dir.join(format!("nucleus-env-generator-{}", std::process::id()));
+        std::fs::write(&plain, [7; 16]).unwrap();
+        let missing = plain.with_extension("missing");
+        let answers = [&plain, &missing].map(|path| {
+            let mut buf = [0xA5; 16];
+            let path = path.to_str().unwrap();
+            let answer = read_generator(path, &mut buf);
+            assert_eq!(buf, [0xA5; 16], "{path}");
+            answer
+        });
+        std::fs::remove_file(&plain).unwrap();
+        for answer in answers {
+            assert!(
+                matches!(answer, Err(EnvError::Io { op: "secret", .. })),
+                "{answer:?}"
+            );
+        }
     }
 }

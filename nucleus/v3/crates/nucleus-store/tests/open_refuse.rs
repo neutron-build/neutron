@@ -447,6 +447,104 @@ fn a_record_of_an_older_boot() {
     s.judge(&past, true).unwrap();
 }
 
+/// How a synced record does not read back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Damage {
+    /// Its write never came: zeros.
+    Lost,
+    /// Its second half did not.
+    Torn,
+    /// Another record's bytes are in its place.
+    Misdirected,
+    /// Nor did any after it in its segment.
+    ToTheEnd,
+}
+
+/// Every record above `wal_ckpt_end`, all of them synced one by one, is damaged in
+/// turn (§15 I-WAL-WITNESS): XX001, with the place and the record that proves the
+/// loss, in the same segment and in the next, and no byte of any file changes. With no
+/// record behind it the store opens and the last commit is gone: the known limit.
+#[test]
+fn a_lost_synced_record() {
+    let (disk, past) = store(|s| {
+        for i in 0..34 {
+            s.commit(vec![put(1, i, 100 + i)], ON).unwrap();
+        }
+    });
+    let (m, _) = judge::select(&disk.snapshot()).unwrap();
+    let base = disk.snapshot();
+    let path = |lsn: u64| segment_path(WalDir::of(&m.identity), lsn - lsn % 4096);
+    let end = open(&disk.restart(), &past).unwrap().store.report.valid_end;
+    let u32_at = |lsn: u64, at: usize| {
+        let o = (lsn % 4096) as usize + at;
+        u32::from_le_bytes(base[&path(lsn)][o..o + 4].try_into().unwrap())
+    };
+    // The records behind the flip: each one's start and length.
+    let (mut at, mut records) = (m.wal_ckpt_end, Vec::new());
+    while at < end {
+        assert!(starts(
+            &base[&path(at)],
+            (at % 4096) as usize,
+            at - at % 4096,
+            &m.identity
+        ));
+        let len = u64::from(u32_at(at, 4));
+        records.push((at, len));
+        let hop = base[&path(at)][(at % 4096) as usize + 36] == 4;
+        at = if hop { at - at % 4096 + 4096 } else { at + len };
+    }
+    let mut seen = [0; 3];
+    for (i, (lsn, len)) in records.iter().copied().enumerate() {
+        for how in [
+            Damage::Lost,
+            Damage::Torn,
+            Damage::Misdirected,
+            Damage::ToTheEnd,
+        ] {
+            let d = disk.restart();
+            let o = (lsn % 4096) as usize;
+            let other = records[if i == 0 { 1 } else { i - 1 }].0;
+            let from = (other % 4096) as usize;
+            let bytes = base[&path(other)][from..from + 57].to_vec();
+            d.forge(&path(lsn), |b| match how {
+                Damage::Lost => b[o..o + len as usize].fill(0),
+                Damage::Torn => b[o + len as usize / 2..o + len as usize].fill(0),
+                Damage::Misdirected => b[o..o + 57].copy_from_slice(&bytes),
+                Damage::ToTheEnd => b[o..].fill(0),
+            });
+            // The record that hopped was reserved with its `SegmentEnd`: its stamp says
+            // no more than that one's.
+            let stamped = |n: u64| n - u64::from(u32_at(n, 32));
+            let behind = records[i + 1..].iter().map(|r| r.0);
+            let behind = behind.filter(|n| stamped(*n) > lsn);
+            let next = match how {
+                Damage::ToTheEnd => behind.into_iter().find(|n| path(*n) != path(lsn)),
+                _ => behind.into_iter().next(),
+            };
+            let Some(next) = next else {
+                // The known limit.
+                let s = open(&d, &past).unwrap();
+                assert_eq!(s.store.report.valid_end, lsn, "{how:?}");
+                assert!(s.store.report.frontier < past.need);
+                seen[2] += 1;
+                continue;
+            };
+            let what = format!(
+                "synced records are lost behind the valid end {lsn}: the record at LSN {next} of \
+                 boot {} says that everything below {} was durable",
+                u32_at(next, 37),
+                stamped(next),
+            );
+            let before = d.snapshot();
+            refused(&d, open(&d, &past), "XX001", &what);
+            assert_eq!(d.snapshot(), before, "{how:?}: a write");
+            seen[usize::from(path(next) != path(lsn))] += 1;
+        }
+    }
+    println!("{seen:?}: a witness in the segment, in the next, none");
+    assert!(seen[0] > 80 && seen[1] > 20 && seen[2] >= 4, "{seen:?}");
+}
+
 /// One owner at a time; a close gives the lock back; no store, no open.
 #[test]
 fn the_lock() {
@@ -585,9 +683,12 @@ impl File for TurningFile {
 /// and the next open has every commit (§14 step 4).
 #[test]
 fn a_second_pass_that_ends_elsewhere() {
+    // Nobody waited for them: behind a broken one no record says that it was synced,
+    // or pass 1 would refuse it (§14 step 3a).
     let (disk, past) = store(|s| {
         for i in 0..6 {
-            s.commit(vec![put(1, i, 100 + i)], ON).unwrap();
+            let off = Some(CommitMode::Off);
+            s.commit(vec![put(1, i, 100 + i)], off).unwrap();
         }
     });
     let (m, _) = judge::select(&disk.snapshot()).unwrap();

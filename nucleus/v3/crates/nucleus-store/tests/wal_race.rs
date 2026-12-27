@@ -17,6 +17,7 @@ use nucleus_store::store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex};
 use nucleus_store::wal::append::Resume;
 use nucleus_store::wal::segment::{WalDir, ensure_segment, segment_first, segment_path};
+use nucleus_store::wal::walk::{StopReason, WalkEnd};
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, stamp_of, start};
@@ -1072,6 +1073,55 @@ const fn pct(seed: u64) -> Bounds {
         max_steps: 10_000,
     }
 }
+/// An append beside a clean close (I-WAL-CLOSE, "the last record"): it lies before the
+/// `Close` and is durable with it, or it is refused.
+fn close_beside_append<H: Harness>(pos: u64) -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    env.from = Some(pos);
+    let (durable, mem) = (Arc::clone(&env.durable), env.mem.clone());
+    let w = writer(env, pos, 4096)?;
+    // The segment is there: the close makes none.
+    let p = ddl_payload(70, 1);
+    let first = w.append_commit(&commit(1, 1, 1, &p), || Ok(1));
+    let end = first.map_err(text)?.0.end;
+    w.commit(end, On).map_err(text)?;
+    let other = Arc::clone(&w);
+    let appends = H::spawn(move || {
+        let p = ddl_payload(80, 2);
+        match other.append_commit(&commit(1, 2, 1, &p), || Ok(2)) {
+            Ok((a, _)) => Ok(Some(a.end)),
+            Err(StoreError::Invalid(e)) if e.contains("clean close") => Ok(None),
+            Err(e) => Err(text(e)),
+        }
+    });
+    let closed = w.close().map_err(text);
+    let appended = H::join(appends).and_then(|r| r)?;
+    let Some(at) = closed? else {
+        return Err("no Close in a segment that is there".into());
+    };
+    let want = appended.unwrap_or(end);
+    if at != want {
+        return Err(format!(
+            "the Close is at {at}, and the appends end at {want}"
+        ));
+    }
+    if w.position().map_err(text)? != at {
+        return Err("a reservation behind the Close".into());
+    }
+    let commits = 1 + usize::from(appended.is_some());
+    let (got, seen) = walk_image(&durable, pos)?;
+    whole(at, got, &seen, commits)?;
+    let (walk, _) = collect(&mem, &start(pos, (u64::MAX, 0), 0)).map_err(text)?;
+    match walk.end {
+        WalkEnd::Stop {
+            valid_end,
+            reason: StopReason::Close { boot: 1 },
+            ..
+        } if valid_end == at => Ok(()),
+        end => Err(format!("no Close at {at}: {end:?}")),
+    }
+}
+
 const ALL: Bounds = Bounds {
     explore: Explore::Exhaustive {
         max_executions: EXHAUSTIVE_CAP,
@@ -1112,6 +1162,17 @@ fn t_wal_witness() {
         acks::<Shuttle>(NEAR_END, 4096, ACKED, None)
     });
     assert!(CLAIMS.load(Relaxed) > before + 1000);
+}
+/// `t_wal_close`, the race (card A-7d-W2; mutant CLOSE-NOT-LAST), in a segment and
+/// over a hop.
+#[test]
+fn t_wal_close() {
+    run("t_wal_close", pct(0xA7D0_0004), || {
+        close_beside_append::<Shuttle>(0)
+    });
+    run("t_wal_close, a hop", pct(0xA7D0_0005), || {
+        close_beside_append::<Shuttle>(S - 140)
+    });
 }
 #[test]
 fn wal_ack_room() {
