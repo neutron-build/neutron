@@ -170,6 +170,14 @@ fn seen(own: Own<'_>) -> Option<Option<Vec<u8>>> {
     }
 }
 
+/// What the set answers of a key: always `Ok` today (C-10), so an `Err` is a failure of the test.
+fn got(set: &WriteSet, tree: TreeId, key: &[u8], seq0: Seq) -> Option<Option<Vec<u8>>> {
+    match set.get(tree, key, seq0) {
+        Ok(own) => seen(own),
+        Err(e) => panic!("an own read failed where nothing can: {e}"),
+    }
+}
+
 fn told(set: &WriteSet, tree: TreeId, key: &[u8]) -> Vec<Told> {
     let told = |layer: &nucleus_txn::write_set::Layer| Told {
         seq: layer.seq,
@@ -204,7 +212,7 @@ fn same(set: &WriteSet, model: &Model, last: Seq) {
         assert_eq!(told(set, *tree, key), layers);
         for seq0 in 0..=last + 1 {
             assert_eq!(
-                seen(set.get(*tree, key, seq0)),
+                got(set, *tree, key, seq0),
                 model.get(*tree, key, seq0),
                 "{tree} {key:?} at {seq0}"
             );
@@ -242,7 +250,13 @@ fn same(set: &WriteSet, model: &Model, last: Seq) {
     for tree in 0..3 {
         for seq0 in [0, last / 2, last, last + 1] {
             let all = set.range(tree, (Bound::Unbounded, Bound::Unbounded), seq0);
-            let all: Vec<_> = all.map(|(key, own)| (key.to_vec(), seen(own))).collect();
+            let all: Vec<_> = all
+                .map(|row| {
+                    let (key, own) =
+                        row.unwrap_or_else(|e| panic!("an own read failed where nothing can: {e}"));
+                    (key.to_vec(), seen(own))
+                })
+                .collect();
             let of = keys.iter().filter(|(t, _)| *t == tree);
             let wanted = of.filter_map(|(t, k)| Some((k.clone(), Some(model.get(*t, k, seq0)?))));
             assert_eq!(all, wanted.collect::<Vec<_>>());
@@ -356,7 +370,13 @@ proptest! {
         prop_assert_eq!(capped.used(), 0);
     }
 
-    /// Own rows over committed ones, within bounds, as a map with both in it gives them.
+    /// Own rows over committed ones, within bounds, as a map with both in it gives them; and
+    /// the first error of either side is the last thing given (card B-1c-A, C-10; mutant
+    /// OWN-ERROR-LOST). The rows before an own error are those up to the own row before it, and
+    /// the rows before a committed error those up to the committed row before it: an error
+    /// stands for a row of unknown key, and goes through as soon as it is at the head of its
+    /// side. Of two errors the one with fewer rows before it comes first, and of two at one
+    /// place the own side's.
     #[test]
     fn a_merged_scan_is_the_map_of_both(
         own in prop::collection::btree_map(key(), prop::option::of(any::<[u8; 2]>()), 0..9),
@@ -364,6 +384,7 @@ proptest! {
         low in bound(),
         high in bound(),
         fails in prop::option::weighted(0.3, 0..9_usize),
+        own_fails in prop::option::weighted(0.3, 0..9_usize),
     ) {
         let mut set = new(WIDE);
         let mut wanted: BTreeMap<Vec<u8>, Vec<u8>> =
@@ -400,34 +421,93 @@ proptest! {
             .map(|(k, v)| Ok((k.clone(), v.to_vec())))
             .collect();
         let fails = fails.filter(|at| *at <= rows.len());
+        // How many of `wanted` stand before the committed error: those up to the row before it.
+        let mut before_committed = usize::MAX;
         if let Some(at) = fails {
+            before_committed = match at.checked_sub(1).and_then(|last| rows.get(last)) {
+                Some(Ok((key, _))) => wanted.iter().filter(|(k, _)| k <= key).count(),
+                None => 0,
+                _ => unreachable!("only rows stand before the error"),
+            };
             rows.insert(at, Err("broken"));
         }
-        let mut merge = Merge::new(set.range(1, range, 2), rows.into_iter());
+        // The own side's rows in the range, in their order, and where its error goes.
+        let own_in: Vec<&Vec<u8>> = own.keys().filter(|k| inside(k)).collect();
+        let own_fails = own_fails.filter(|at| *at <= own_in.len());
+        let mut before_own = usize::MAX;
+        if let Some(at) = own_fails {
+            before_own = match at.checked_sub(1).and_then(|last| own_in.get(last)) {
+                Some(key) => wanted.iter().filter(|(k, _)| k <= key).count(),
+                None => 0,
+            };
+        }
+        let (broken_at, which) = match (before_own, before_committed) {
+            (usize::MAX, usize::MAX) => (wanted.len(), None),
+            (o, c) if o <= c => (o, Some("own")),
+            (_, c) => (c, Some("broken")),
+        };
+        // An own read answers `Ok` today (C-10): the only error of the own side is the test's.
+        let own_side = set.range(1, range, 2).map(|row| match row {
+            Ok(row) => Ok(row),
+            Err(e) => panic!("an own read failed where nothing can: {e}"),
+        });
+        let mut merge = Merge::new(Failing::new(own_side, own_fails), rows.into_iter());
         let mut got = Vec::new();
-        let mut broken = false;
+        let mut broken = None;
         for row in &mut merge {
             match row {
                 Ok(Row::Own(k, v)) => got.push((k.to_vec(), v.to_vec())),
                 Ok(Row::Committed(k, v)) => got.push((k, v)),
-                Err("broken") => {
-                    broken = true;
+                Err(e) => {
+                    broken = Some(e);
                     break;
                 }
-                Err(other) => panic!("{other}"),
             }
         }
-        prop_assert_eq!(broken, fails.is_some());
-        prop_assert!(merge.next().is_none());
-        if broken {
-            prop_assert!(wanted.starts_with(&got), "{:?} {:?}", got, wanted);
-        } else {
-            prop_assert_eq!(got, wanted);
-        }
+        prop_assert_eq!(broken, which);
+        prop_assert!(merge.next().is_none(), "a row came after the error");
+        prop_assert_eq!(
+            got.as_slice(),
+            &wanted[..broken_at],
+            "the rows before the error (own error after {}, committed after {})",
+            before_own,
+            before_committed
+        );
     }
 }
 
 type Pair = (Vec<u8>, Vec<u8>);
+
+/// One side of a [`Merge`], with an error put in at `at`: the rows before it, the error, and
+/// the rows after it, which a correct merge never asks for.
+struct Failing<I> {
+    rows: I,
+    at: Option<usize>,
+    seen: usize,
+}
+
+impl<I> Failing<I> {
+    fn new(rows: I, at: Option<usize>) -> Self {
+        Failing { rows, at, seen: 0 }
+    }
+}
+
+impl<I, T> Iterator for Failing<I>
+where
+    I: Iterator<Item = Result<T, &'static str>>,
+{
+    type Item = Result<T, &'static str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at == Some(self.seen) {
+            self.at = None;
+            self.seen += 1;
+            return Some(Err("own"));
+        }
+        self.seen += 1;
+        self.rows.next()
+    }
+}
 
 fn bound() -> impl Strategy<Value = Bound<Vec<u8>>> {
     prop_oneof![
@@ -514,22 +594,31 @@ fn a_statement_never_sees_its_own_writes() {
         .unwrap();
     set.change(1, b"c", At::command(5), Change::Lock(HIGH))
         .unwrap();
-    let at = |key: &[u8], seq0| set.get(1, key, seq0);
-    assert_eq!(at(b"a", 3), Own::Nothing);
+    let at = |tree: TreeId, key: &[u8], seq0| got(&set, tree, key, seq0);
+    assert_eq!(at(1, b"a", 3), None);
     assert_eq!(
-        (at(b"a", 4), at(b"a", 5)),
-        (Own::Value(b"three"), Own::Value(b"three"))
+        (at(1, b"a", 4), at(1, b"a", 5)),
+        (Some(Some(b"three".to_vec())), Some(Some(b"three".to_vec())))
     );
     assert_eq!(
-        (at(b"a", 6), at(b"a", Seq::MAX)),
-        (Own::Value(b"five"), Own::Value(b"five"))
+        (at(1, b"a", 6), at(1, b"a", Seq::MAX)),
+        (Some(Some(b"five".to_vec())), Some(Some(b"five".to_vec())))
     );
-    assert_eq!((at(b"b", 5), at(b"b", 6)), (Own::Nothing, Own::Deleted));
+    // A delete is seen, as a delete.
+    assert_eq!((at(1, b"b", 5), at(1, b"b", 6)), (None, Some(None)));
     // A lock lets the committed row through.
-    assert_eq!(at(b"c", 6), Own::Nothing);
+    assert_eq!(at(1, b"c", 6), None);
+    assert_eq!((at(2, b"a", 9), at(1, b"", 9)), (None, None));
+    // Always `Ok` today, and in the shape the scan will read.
+    assert_eq!(set.get(1, b"a", 6), Ok(Own::Value(b"five")));
+    assert_eq!(set.get(1, b"zz", 6), Ok(Own::Nothing));
     assert_eq!(
-        (set.get(2, b"a", 9), at(b"", 9)),
-        (Own::Nothing, Own::Nothing)
+        set.range(1, (Bound::Unbounded, Bound::Unbounded), 6)
+            .collect::<Vec<_>>(),
+        [
+            Ok((&b"a"[..], Own::Value(b"five"))),
+            Ok((&b"b"[..], Own::Deleted)),
+        ]
     );
 }
 
@@ -548,13 +637,13 @@ fn a_statement_writes_behind_its_trigger() {
     assert_eq!(layers, [(7, 5)]);
     set.rollback_to(6);
     assert_eq!(
-        (set.get(1, b"k", 9), set.get(1, b"l", 9)),
-        (Own::Nothing, Own::Value(b"statement"))
+        (got(&set, 1, b"k", 9), got(&set, 1, b"l", 9)),
+        (None, Some(Some(b"statement".to_vec())))
     );
     set.rollback_to(5);
     assert_eq!(
-        (set.get(1, b"l", 9), set.rows(), set.bytes()),
-        (Own::Nothing, 0, 0)
+        (got(&set, 1, b"l", 9), set.rows(), set.bytes()),
+        (None, 0, 0)
     );
 }
 
@@ -647,7 +736,7 @@ fn a_write_is_charged_before_it_is_made() {
             .unwrap_err();
         assert_eq!(error.sqlstate(), "53200", "{cap}");
         assert_eq!(
-            (set.bytes(), set.rows(), set.get(1, &key, 9)),
+            (set.bytes(), set.rows(), set.get(1, &key, 9).unwrap()),
             (0, 0, Own::Nothing)
         );
         drop(set);

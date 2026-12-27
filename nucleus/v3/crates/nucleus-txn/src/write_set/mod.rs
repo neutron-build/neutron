@@ -16,6 +16,11 @@
 //!   holds what the set allocates, or a bound on it, and the bytes that the commit will
 //!   serialise (§6.1), so the commit asks for no memory.
 //! - **A refused change has changed nothing.**
+//! - **An own read answers, or fails; never "nothing" for a layer it could not read**
+//!   (I-WS-SPILL's "or an error", docs/C-T0-txn-protocol.md §11.2; card B-1c-A, C-10):
+//!   [`WriteSet::get`] and [`WriteSet::range`] answer a `Result`, and [`Merge`] gives the first
+//!   error of either side as its last item. Both are always `Ok` until card B-1a-B reads
+//!   spilled layers from a file.
 //!
 //! A transaction above [`Limits`] is a large one. Card B-1d builds those; until then the change
 //! that would make one is refused with 0A000. Nothing spills here, and no layer is dropped that
@@ -381,20 +386,26 @@ impl WriteSet {
     }
 
     /// What a statement that starts at `seq0` sees of `key`.
-    pub fn get(&self, tree: TreeId, key: &[u8], seq0: Seq) -> Own<'_> {
-        self.stack(tree, key)
-            .map_or(Own::Nothing, |stack| stack.seen(seq0))
+    ///
+    /// # Errors
+    /// Nothing today: the answer is always `Ok` (card B-1c-A, C-10). Card B-1a-B reads the
+    /// layers it spilled from a file, and a read that fails comes out here, never as "nothing".
+    pub fn get(&self, tree: TreeId, key: &[u8], seq0: Seq) -> Result<Own<'_>, TxnError> {
+        Ok(self
+            .stack(tree, key)
+            .map_or(Own::Nothing, |stack| stack.seen(seq0)))
     }
 
     /// What such a statement sees of the keys in a range, ascending. A key of which it sees
     /// nothing is left out, a delete is not: [`Merge`] needs it. A scan that is made in parts
-    /// goes on behind its last key; what was written meanwhile has `seq ≥ seq0`.
+    /// goes on behind its last key; what was written meanwhile has `seq ≥ seq0`. Each item may
+    /// fail, as [`WriteSet::get`] may: today none does.
     pub fn range<'a>(
         &'a self,
         tree: TreeId,
         range: (Bound<&[u8]>, Bound<&[u8]>),
         seq0: Seq,
-    ) -> impl Iterator<Item = (&'a [u8], Own<'a>)> + use<'a> {
+    ) -> impl Iterator<Item = Result<(&'a [u8], Own<'a>), TxnError>> + use<'a> {
         // The map's own range panics where a scan's bounds have crossed.
         let some = match range {
             (Bound::Excluded(low), Bound::Excluded(high)) => low < high,
@@ -405,8 +416,8 @@ impl WriteSet {
         let keys = self.trees.get(&tree).filter(|_| some);
         let stacks = keys.map(|keys| keys.range::<[u8], _>(range));
         let seen = stacks.into_iter().flatten();
-        seen.map(move |(key, stack)| (&**key, stack.seen(seq0)))
-            .filter(|(_, own)| *own != Own::Nothing)
+        seen.map(move |(key, stack)| Ok((&**key, stack.seen(seq0))))
+            .filter(|own| matches!(own, Ok((_, own)) if *own != Own::Nothing))
     }
 
     /// The key's layers, the oldest first.
