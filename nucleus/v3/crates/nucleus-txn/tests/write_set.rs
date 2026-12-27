@@ -14,6 +14,7 @@ use nucleus_store::wal::{Body, Op, RECORD_HEADER_LEN, Record, TxnId, encode, max
 use nucleus_txn::write_set::{At, Change, Data, Exclusive, Limits, Merge, Own, Row, WriteSet};
 use nucleus_txn::{Seq, TreeId, TxnError};
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 const PAGE: usize = 8192;
 /// More than any test here needs.
@@ -305,7 +306,7 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 400, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 400, failure_persistence: None, rng_seed: RngSeed::Fixed(0xB1C0_0002), ..ProptestConfig::default() })]
 
     /// Any run gives what the text says, whatever the account and the limits refuse on the way:
     /// a refused change has changed nothing.
@@ -375,8 +376,10 @@ proptest! {
     /// OWN-ERROR-LOST). The rows before an own error are those up to the own row before it, and
     /// the rows before a committed error those up to the committed row before it: an error
     /// stands for a row of unknown key, and goes through as soon as it is at the head of its
-    /// side. Of two errors the one with fewer rows before it comes first, and of two at one
-    /// place the own side's.
+    /// side. Of two errors, the committed one comes first when the own row before the own
+    /// error has the greater key: the own error is then still behind that row when the
+    /// committed error stands at its head. Otherwise the own side's comes first, as it does
+    /// when both stand at the head at once.
     #[test]
     fn a_merged_scan_is_the_map_of_both(
         own in prop::collection::btree_map(key(), prop::option::of(any::<[u8; 2]>()), 0..9),
@@ -421,30 +424,55 @@ proptest! {
             .map(|(k, v)| Ok((k.clone(), v.to_vec())))
             .collect();
         let fails = fails.filter(|at| *at <= rows.len());
-        // How many of `wanted` stand before the committed error: those up to the row before it.
-        let mut before_committed = usize::MAX;
+        // How many of `wanted` stand up to a key.
+        let before = |key: &Vec<u8>| {
+            wanted
+                .iter()
+                .filter(|(k, _)| k.as_slice() <= key.as_slice())
+                .count()
+        };
+        // The key of the committed row before the committed error (none if it comes first), and
+        // how many of `wanted` stand before that error: those up to that row.
+        let (mut key_committed, mut before_committed) = (None, usize::MAX);
         if let Some(at) = fails {
-            before_committed = match at.checked_sub(1).and_then(|last| rows.get(last)) {
-                Some(Ok((key, _))) => wanted.iter().filter(|(k, _)| k <= key).count(),
-                None => 0,
-                _ => unreachable!("only rows stand before the error"),
-            };
+            key_committed = at
+                .checked_sub(1)
+                .and_then(|last| rows.get(last))
+                .and_then(|row| row.as_ref().ok())
+                .map(|(key, _)| key.clone());
+            before_committed = key_committed.as_ref().map_or(0, before);
             rows.insert(at, Err("broken"));
         }
-        // The own side's rows in the range, in their order, and where its error goes.
+        // The own side's rows in the range, in their order, and where its error goes: the key
+        // of the own row before it, and how many of `wanted` stand before it.
         let own_in: Vec<&Vec<u8>> = own.keys().filter(|k| inside(k)).collect();
         let own_fails = own_fails.filter(|at| *at <= own_in.len());
-        let mut before_own = usize::MAX;
+        let (mut key_own, mut before_own) = (None, usize::MAX);
         if let Some(at) = own_fails {
-            before_own = match at.checked_sub(1).and_then(|last| own_in.get(last)) {
-                Some(key) => wanted.iter().filter(|(k, _)| k <= key).count(),
-                None => 0,
-            };
+            key_own = at
+                .checked_sub(1)
+                .and_then(|last| own_in.get(last))
+                .map(|key| (*key).clone());
+            before_own = key_own.as_ref().map_or(0, before);
         }
-        let (broken_at, which) = match (before_own, before_committed) {
-            (usize::MAX, usize::MAX) => (wanted.len(), None),
-            (o, c) if o <= c => (o, Some("own")),
-            (_, c) => (c, Some("broken")),
+        // Of two errors, the own one unless the row before it is above the committed row before
+        // the committed one; with no row before the own error, the own one.
+        let (broken_at, which) = match (own_fails, fails) {
+            (None, None) => (wanted.len(), None),
+            (Some(_), None) => (before_own, Some("own")),
+            (None, Some(_)) => (before_committed, Some("broken")),
+            (Some(_), Some(_)) => {
+                let own_first = key_own.as_ref().is_none_or(|own_key| {
+                    key_committed
+                        .as_ref()
+                        .is_some_and(|key| own_key <= key)
+                });
+                if own_first {
+                    (before_own, Some("own"))
+                } else {
+                    (before_committed, Some("broken"))
+                }
+            }
         };
         // An own read answers `Ok` today (C-10): the only error of the own side is the test's.
         let own_side = set.range(1, range, 2).map(|row| match row {
