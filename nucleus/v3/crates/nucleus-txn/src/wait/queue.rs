@@ -93,6 +93,20 @@ impl Lock {
         self.slot
     }
 }
+/// What one deadlock search has expanded already in one object (C-T0 §6.3 "Deadlock"): the
+/// search's number, so that the marks of an older search count for nothing; the modes the
+/// searcher itself holds there, which stand outside the marks; which modes' holders were
+/// expanded; and, for each mode, from which place on its requests still have to be looked at.
+/// The marks lie in the object and carry the search's number, so that a search allocates
+/// nothing.
+#[derive(Debug, Default)]
+pub(super) struct Marks {
+    pub(super) search: u64,
+    pub(super) mine: u8,
+    pub(super) holders: u8,
+    pub(super) requests: [u32; 8],
+}
+
 /// One lockable object of a table: who holds it and who asks for it. Its holders and its queue
 /// are two lists of the same small record (Q-3): a walk is one pass over them, and a grant
 /// moves a record from the queue to the end of the holders.
@@ -106,6 +120,8 @@ pub struct Object {
     pub(super) queue: Vec<Lock>,
     /// How many holders for each mode.
     pub(super) held: [u32; 8],
+    /// What the last search expanded here.
+    pub(super) marks: Marks,
 }
 
 impl Object {
@@ -120,6 +136,7 @@ impl Object {
             holders: Vec::new(),
             queue: Vec::new(),
             held: [0; 8],
+            marks: Marks::default(),
         }
     }
 
