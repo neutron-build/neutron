@@ -5,7 +5,8 @@
 //! locks: [`wait`]. Card B-1c-A builds the timeline of a store's commits, [`timeline`]:
 //! timestamps in WAL order, the contiguous visible prefix, `M` for the checkpoints and the
 //! registered snapshots. Nothing here writes to the WAL or to a tree; the lock tables
-//! themselves come with B-2a.
+//! themselves come with B-2a, beside the table of row locks that card B-1b-A builds,
+//! [`row_locks`].
 //!
 //! # Invariants this crate owns
 //!
@@ -33,6 +34,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod error;
+pub mod row_locks;
 pub mod timeline;
 pub mod wait;
 pub mod write_set;
