@@ -334,21 +334,27 @@ fn who<P: Primitives>(owner: &Arc<Owner<P>>) -> usize {
 }
 
 /// The 16 pairs through the table, two transactions with NOWAIT: 55P03, and `busy(false)`, iff
-/// C-T0 §6.1's table says so; each change's mode against each held mode; a mode taken again is
-/// granted; and after each pair's end and purge no key and no tree is left (mutants
-/// KEYSHARE-VS-NOKEY, KEY-UPDATE-AS-NOKEY).
+/// C-T0 §6.1's table, written out here, says so; each change's mode against each held mode; a
+/// mode taken again is granted; and after each pair's end and purge no key and no tree is left
+/// (mutants KEYSHARE-VS-NOKEY, KEY-UPDATE-AS-NOKEY). The oracle is the table as it is written
+/// out, not the code's own `against`: a test that asked the code would move with a mutant.
 #[test]
 fn t_lock_modes_rows() {
     in_time("t_lock_modes_rows", || -> Result<(), TxnError> {
         let (_pool, _waits, [a, b], table) =
             rig::<MemEnv, StdPrimitives, 2>(Arc::new(MemEnv::new(7)), 1);
         let (mut a, mut b) = (Txn::new(a, &table, BIG), Txn::new(b, &table, BIG));
-        // Each mode, and each change's, asked against each held mode.
-        let mut asked_all: Vec<RowMode> = MODES.to_vec();
-        asked_all.extend(CHANGES.iter().map(|(_, change, _)| RowMode::of(change)));
+        // Each mode, and each change's mode as the code reads it, asked against each held mode:
+        // (what is asked, the mode C-T0 §6.1 says it is).
+        let mut asked_all: Vec<(RowMode, RowMode)> = MODES.iter().map(|m| (*m, *m)).collect();
+        asked_all.extend(
+            CHANGES
+                .iter()
+                .map(|(_, change, mode)| (RowMode::of(change), *mode)),
+        );
         let mut n = 0;
         for held in MODES {
-            for asked in asked_all.iter().copied() {
+            for (asked, mode) in asked_all.iter().copied() {
                 n += 1;
                 let name = format!("k{n}");
                 let key = name.as_bytes();
@@ -370,11 +376,12 @@ fn t_lock_modes_rows() {
                         Ok(())
                     },
                 );
-                if conflicts(asked, held) {
+                // The table as it is written out says whether the pair conflicts.
+                if CONFLICTS.contains(&(mode, held)) {
                     assert_eq!(
                         got.err(),
                         Some(TxnError::LockNotAvailable),
-                        "{asked:?} against {held:?}"
+                        "{asked:?} ({mode:?}) against {held:?}"
                     );
                     assert_eq!(seen, [false], "{asked:?} against {held:?}");
                     assert_eq!(held_of(&table, 1, key, &owner_of_b), None);
@@ -383,7 +390,7 @@ fn t_lock_modes_rows() {
                 } else {
                     assert!(
                         matches!(got, Ok(Got::Held(_))),
-                        "{asked:?} against {held:?}: {got:?}"
+                        "{asked:?} ({mode:?}) against {held:?}: {got:?}"
                     );
                     assert!(seen.is_empty(), "{asked:?} against {held:?}");
                     assert_eq!(held_of(&table, 1, key, &owner_of_b), Some(asked as u8));
@@ -1391,6 +1398,14 @@ impl Plain {
         }
     }
 
+    /// Whether a holder of this stands in the way of `mode`: C-T0 §6.1's table as it is
+    /// written out, never the code's own `against`.
+    fn in_the_way_of(self, mode: RowMode) -> bool {
+        MODES
+            .iter()
+            .any(|held_mode| CONFLICTS.contains(&(mode, *held_mode)) && held(self, *held_mode))
+    }
+
     /// What `ROLLBACK TO s` leaves: the first seqs below `s`, the data flag too.
     fn left(self, s: Seq) -> Plain {
         Plain {
@@ -1435,7 +1450,9 @@ struct One {
 }
 
 /// The plain model: a list of (owner, tree, key, what is held), with what each transaction
-/// knows of its own.
+/// knows of its own. Its conflicts are C-T0 §6.1's table as it is written out in
+/// [`CONFLICTS`], never the code's `against`: a model that asked the code would move with a
+/// mutant.
 #[derive(Debug, Default)]
 struct Model {
     entries: BTreeMap<(usize, u64, Vec<u8>), Plain>,
@@ -1499,7 +1516,7 @@ impl Model {
                 *owner != who && *at == tree && k.as_slice() == key && self.ones[*owner].live
             })
             .map(|(_, plain)| *plain)
-            .filter(|plain| plain.modes() & mode.against() != 0)
+            .filter(|plain| plain.in_the_way_of(mode))
             .collect();
         if !in_the_way.is_empty() {
             return (
@@ -1646,7 +1663,7 @@ impl Model {
                         prop_assert!(
                             !held(live[a].1, mode_a)
                                 || !held(live[b].1, mode_b)
-                                || !conflicts(mode_a, mode_b),
+                                || !CONFLICTS.contains(&(mode_a, mode_b)),
                             "two live holders of {:?}: {:?} and {:?}",
                             live[a].0,
                             live[a].1,
@@ -2496,93 +2513,64 @@ fn contention() {
     }
 }
 
-/// One sampled form of the suite, as a body.
-type Form = Box<dyn Fn() -> Said + Send + Sync>;
-
 /// A place for `two_holders` to count into.
 static MORE: AtomicUsize = AtomicUsize::new(0);
 
 /// A measurement for a mutant run (card B-1b-A, "RESULT must say": for PCT, its share of
-/// 1,000): each form the suite samples, over `census`, which runs all 1,000 executions and
-/// counts the failing ones by class. In a correct build every line says 0 of 1,000. Run it
-/// with `--ignored --nocapture`.
-#[test]
-#[ignore = "a measurement"]
-fn shares_of_the_sampled_forms() {
-    let forms: Vec<(&str, Form)> = vec![
-        (
-            "t_trees_come_and_go (a)",
-            Box::new(|| trees_come_and_go::<Shuttle>(Shape::PurgeBesideTake)),
-        ),
-        (
-            "t_trees_come_and_go (b)",
-            Box::new(|| trees_come_and_go::<Shuttle>(Shape::TwoPurgeTogether)),
-        ),
-        (
-            "t_purge_beside_an_acquire",
-            Box::new(purge_beside_an_acquire::<Shuttle>),
-        ),
-        (
-            "t_acquire_waits",
-            Box::new(|| acquire_waits::<Shuttle>(Holder::Open)),
-        ),
-        (
-            "t_acquire_waits, Committed",
-            Box::new(|| acquire_waits::<Shuttle>(Holder::Committed)),
-        ),
-        (
-            "t_acquire_waits, end and purge",
-            Box::new(|| acquire_waits::<Shuttle>(Holder::EndsAndPurges)),
-        ),
-        (
-            "t_two_holders, 2",
-            Box::new(|| two_holders::<Shuttle>(2, &MORE)),
-        ),
-        (
-            "t_two_holders, 3",
-            Box::new(|| two_holders::<Shuttle>(3, &MORE)),
-        ),
-        (
-            "t_a_cycle_through_the_second_holder",
-            Box::new(a_cycle_through_the_second_holder::<Shuttle>),
-        ),
-        (
-            "t_gated_xx001_poisons_lock_waiter",
-            Box::new(poisoned_lock_waiters::<Shuttle>),
-        ),
-        ("t_undo_wakes", Box::new(|| undo_wakes::<Shuttle>(true))),
-        (
-            "t_undo_wakes, one thread",
-            Box::new(undo_one_thread::<Shuttle>),
-        ),
-        (
-            "t_rollback_wakes",
-            Box::new(|| rollback_wakes::<Shuttle>(true)),
-        ),
-        (
-            "t_every_way_out, Deadlock",
-            Box::new(|| way_out::<Shuttle>(Way::Deadlock)),
-        ),
-        (
-            "t_every_way_out, Poison",
-            Box::new(|| way_out::<Shuttle>(Way::Poison)),
-        ),
-    ];
-    println!("shares of the sampled forms at PCT, 1,000 schedules each:");
-    for (name, body) in forms {
-        let body: Arc<dyn Fn() -> Said + Send + Sync> = Arc::from(body);
-        let for_run = Arc::clone(&body);
-        let count =
-            census(PCT, move || for_run()).unwrap_or_else(|failure| panic!("{name}: {failure}"));
-        println!(
-            "share: {name}: {} of {} fail (violation {}, deadlock {}, step_limit {}, panic {}), meets the 5% share: {}",
-            count.failing,
-            count.executions,
-            count.violation,
-            count.deadlock,
-            count.step_limit,
-            count.panic,
-            count.meets_share()
-        );
-    }
+/// 1,000): one sampled form of the suite over `census`, which runs all 1,000 executions and
+/// counts the failing ones by class. In a correct build every line says 0 of 1,000. Run the
+/// `share_` tests with `--ignored --nocapture`; a mutant run names the forms it needs.
+fn share(name: &str, body: impl Fn() -> Said + Send + Sync + 'static) {
+    let count = census(PCT, body).unwrap_or_else(|failure| panic!("{name}: {failure}"));
+    println!(
+        "share: {name}: {} of {} fail (violation {}, deadlock {}, step_limit {}, panic {}), meets the 5% share: {}",
+        count.failing,
+        count.executions,
+        count.violation,
+        count.deadlock,
+        count.step_limit,
+        count.panic,
+        count.meets_share()
+    );
+}
+
+/// A share measurement.
+macro_rules! measured {
+    ($($fn:ident: $name:literal => $body:expr),* $(,)?) => {
+        $(
+            #[test]
+            #[ignore = "a measurement"]
+            fn $fn() {
+                share($name, $body);
+            }
+        )*
+    };
+}
+
+measured! {
+    share_t_trees_come_and_go_a: "t_trees_come_and_go (a)" =>
+        || trees_come_and_go::<Shuttle>(Shape::PurgeBesideTake),
+    share_t_trees_come_and_go_b: "t_trees_come_and_go (b)" =>
+        || trees_come_and_go::<Shuttle>(Shape::TwoPurgeTogether),
+    share_t_purge_beside_an_acquire: "t_purge_beside_an_acquire" =>
+        purge_beside_an_acquire::<Shuttle>,
+    share_t_acquire_waits: "t_acquire_waits" => || acquire_waits::<Shuttle>(Holder::Open),
+    share_t_acquire_waits_committed: "t_acquire_waits, Committed" =>
+        || acquire_waits::<Shuttle>(Holder::Committed),
+    share_t_acquire_waits_ends_and_purges: "t_acquire_waits, end and purge" =>
+        || acquire_waits::<Shuttle>(Holder::EndsAndPurges),
+    share_t_two_holders_2: "t_two_holders, 2" => || two_holders::<Shuttle>(2, &MORE),
+    share_t_two_holders_3: "t_two_holders, 3" => || two_holders::<Shuttle>(3, &MORE),
+    share_t_a_cycle_through_the_second_holder: "t_a_cycle_through_the_second_holder" =>
+        a_cycle_through_the_second_holder::<Shuttle>,
+    share_t_gated_xx001_poisons_lock_waiter: "t_gated_xx001_poisons_lock_waiter" =>
+        poisoned_lock_waiters::<Shuttle>,
+    share_t_undo_wakes: "t_undo_wakes" => || undo_wakes::<Shuttle>(true),
+    share_t_undo_wakes_one_thread: "t_undo_wakes, one thread" => undo_one_thread::<Shuttle>,
+    share_t_rollback_wakes: "t_rollback_wakes" => || rollback_wakes::<Shuttle>(true),
+    share_t_rollback_wakes_one_thread: "t_rollback_wakes, one thread" =>
+        rollback_nothing::<Shuttle>,
+    share_t_every_way_out_deadlock: "t_every_way_out, Deadlock" =>
+        || way_out::<Shuttle>(Way::Deadlock),
+    share_t_every_way_out_poison: "t_every_way_out, Poison" => || way_out::<Shuttle>(Way::Poison),
 }
