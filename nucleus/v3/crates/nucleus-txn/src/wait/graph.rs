@@ -66,12 +66,14 @@ struct Node {
     request: Option<Request>,
 }
 
-/// What tests count (never by time): the steps of a search and the visits of a walk.
+/// What tests count (never by time): the steps of a search, the visits of a walk, and each
+/// node's looks that found its request still waiting and nothing else.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(super) struct Count {
     steps: u64,
     visits: u64,
+    slept: Vec<u32>,
 }
 
 /// The graph is not as its calls leave it, or a caller asked for what cannot be: a node or an
@@ -108,7 +110,10 @@ impl Graph {
             queued: (0..nodes).map(|_| None).collect(),
             free: (0..nodes as u32).rev().collect(),
             #[cfg(test)]
-            count: Count::default(),
+            count: Count {
+                slept: vec![0; nodes],
+                ..Count::default()
+            },
         }
     }
 
@@ -361,6 +366,15 @@ impl Graph {
         self.searches
     }
 
+    /// For tests: count a look of `slot` that found its request still waiting, and nothing
+    /// else: a wake that changed nothing.
+    #[cfg(test)]
+    pub(super) fn count_slept(&mut self, slot: Slot) -> Result<(), Broken> {
+        let slept = self.count.slept.get_mut(slot as usize).ok_or(Broken)?;
+        *slept += 1;
+        Ok(())
+    }
+
     /// For tests: the steps of the searches since the last [`Graph::reset_count`].
     #[cfg(test)]
     pub(super) fn steps(&self) -> u64 {
@@ -374,10 +388,12 @@ impl Graph {
         self.count.visits
     }
 
-    /// For tests: count visits from zero again.
+    /// For tests: count steps and visits from zero again. The looks each node slept through
+    /// stay counted.
     #[cfg(test)]
     pub(super) fn reset_count(&mut self) {
-        self.count = Count::default();
+        self.count.steps = 0;
+        self.count.visits = 0;
     }
 
     /// For tests: the size of a node, for the memory figures a RESULT states.
@@ -396,14 +412,27 @@ impl Graph {
     }
 }
 
-/// The slab, and the queues of the objects in it (card B-2b-B). Until step 6's table calls
-/// them, only tests do.
-#[cfg_attr(not(test), expect(dead_code, reason = "step 6 calls it"))]
+/// The slab, and the queues of the objects in it (card B-2b-B).
 impl Graph {
     /// A free place of the slab, for an object that is about to have a queue. Broken if every
     /// session has one: more objects with a queue than sessions cannot be.
     pub(super) fn place(&mut self) -> Result<u32, Broken> {
         self.free.pop().ok_or(Broken)
+    }
+
+    /// Give a place back: the object that stood there has no queue any more.
+    pub(super) fn unplace(&mut self, place: u32) -> Result<(), Broken> {
+        if self
+            .queued
+            .get(place as usize)
+            .is_none_or(|slot| slot.is_some())
+            || self.free.len() == self.nodes.len()
+        {
+            return Err(Broken);
+        }
+        // The list had its full capacity from the start: this allocates nothing.
+        self.free.push(place);
+        Ok(())
     }
 
     /// The object at `place`, to read.
@@ -433,6 +462,16 @@ impl Graph {
         }
         *there = Some(object);
         Ok(())
+    }
+
+    /// How many requests the object at `place` has.
+    pub(super) fn requests(&self, place: u32) -> Result<usize, Broken> {
+        Ok(self.object(place)?.queue().len())
+    }
+
+    /// Whether `slot` has an edge of `wait_for`.
+    pub(super) fn is_waiting(&self, slot: Slot) -> Result<bool, Broken> {
+        Ok(self.nodes.get(slot as usize).ok_or(Broken)?.edges.is_some())
     }
 
     /// The request `slot` has in a queue, if any.

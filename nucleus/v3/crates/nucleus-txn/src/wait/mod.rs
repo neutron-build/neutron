@@ -22,7 +22,6 @@
 //! notifies. The session tests its predicate under that mutex and gives it up only by sleeping.
 
 mod graph;
-#[cfg_attr(not(test), expect(dead_code, reason = "step 6 calls it"))]
 mod queue;
 #[cfg(test)]
 mod queue_tests;
@@ -42,7 +41,9 @@ use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 
 use crate::TxnError;
 use graph::{Broken, Edge, Graph, Slot};
-pub use queue::{Lock, Mode, Modes, Object};
+#[cfg(test)]
+use queue::Hooks;
+pub use queue::{Answer, Lock, Mode, Modes, Object, Table};
 
 /// Why a session's work is to stop (C-T0 §6.3 "Cancellation").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +195,14 @@ pub struct Waits<E: Env, P: Primitives> {
     /// The slots that no session has.
     free: Mutex<P, Vec<Slot>>,
     sessions: u32,
+    /// For tests (S-STORE §15): whether a hook is set. A plain atomic, and not the sync
+    /// layer's: a hook must not add a scheduling point to the schedules of the tests that set
+    /// none.
+    #[cfg(test)]
+    hooked: std::sync::atomic::AtomicBool,
+    /// For tests: what runs at the hooks.
+    #[cfg(test)]
+    hooks: Mutex<P, Hooks>,
 }
 
 /// The store, if this thread began to panic after the value was made. A guard that is taken
@@ -307,6 +316,10 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             places,
             free: Mutex::new((0..sessions).rev().collect()),
             sessions,
+            #[cfg(test)]
+            hooked: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            hooks: Mutex::new(Hooks(None, None)),
         }))
     }
 

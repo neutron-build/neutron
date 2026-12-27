@@ -26,14 +26,14 @@ use super::graph::{Edge, Graph};
 use super::{Acquire, Blocker, Cancel, Owner, Session, Waits};
 use crate::TxnError;
 
-const NEVER: Duration = Duration::from_secs(1 << 30);
-const NOW: Duration = Duration::ZERO;
-const fn ms(n: u64) -> Duration {
+pub(super) const NEVER: Duration = Duration::from_secs(1 << 30);
+pub(super) const NOW: Duration = Duration::ZERO;
+pub(super) const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
 /// The harness's PCT preset with room for the broadcast's walk over the pool.
-const PCT: Bounds = Bounds {
+pub(super) const PCT: Bounds = Bounds {
     explore: Explore::Pct {
         seed: 0xB2B0_0001,
         depth: 3,
@@ -44,7 +44,7 @@ const PCT: Bounds = Bounds {
 
 /// For a scenario whose every schedule is more than a suite's run has time for. It passes only if
 /// the search ends. The suite samples the same scenario.
-const EVERY: Bounds = Bounds {
+pub(super) const EVERY: Bounds = Bounds {
     explore: Explore::Exhaustive {
         max_executions: 100_000_000,
     },
@@ -57,7 +57,7 @@ const EVERY: Bounds = Bounds {
 /// thread runs just before such a read and not already before the lock, the wait, the notify or
 /// the atomic write that this thread made last. A write must stay a point: without it a thread's
 /// first write came before anything that the thread it had just begun could do.
-struct Fewer;
+pub(super) struct Fewer;
 
 impl Primitives for Fewer {
     type RawMutex<T: Send> = <Shuttle as Primitives>::RawMutex<T>;
@@ -145,9 +145,9 @@ impl Primitives for Fewer {
     }
 }
 
-type Said = Result<(), String>;
+pub(super) type Said = Result<(), String>;
 
-fn text(e: impl std::fmt::Display) -> String {
+pub(super) fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
@@ -155,11 +155,15 @@ pub(super) fn memory(cap: usize) -> Arc<dyn Account> {
     Capped::new(cap, None)
 }
 
-fn acquire(lock_timeout: Option<Duration>, deadlock_timeout: Duration) -> Acquire {
+pub(super) fn acquire(lock_timeout: Option<Duration>, deadlock_timeout: Duration) -> Acquire {
     Acquire::new(lock_timeout, deadlock_timeout, &memory(1 << 20))
 }
 
-fn waits<E: Env, P: Primitives>(env: Arc<E>, sessions: u32, places: u32) -> Arc<Waits<E, P>> {
+pub(super) fn waits<E: Env, P: Primitives>(
+    env: Arc<E>,
+    sessions: u32,
+    places: u32,
+) -> Arc<Waits<E, P>> {
     let file = Arc::new(env.open("pages", OpenMode::CreateNew).unwrap());
     let config = PoolConfig {
         frames: 34,
@@ -171,7 +175,9 @@ fn waits<E: Env, P: Primitives>(env: Arc<E>, sessions: u32, places: u32) -> Arc<
 }
 
 /// `N` sessions, each in a transaction.
-fn sessions<E: Env, P: Primitives, const N: usize>(waits: &Arc<Waits<E, P>>) -> [Session<E, P>; N] {
+pub(super) fn sessions<E: Env, P: Primitives, const N: usize>(
+    waits: &Arc<Waits<E, P>>,
+) -> [Session<E, P>; N] {
     std::array::from_fn(|_| {
         let mut session = waits.session().unwrap();
         session.begin().unwrap();
@@ -179,14 +185,16 @@ fn sessions<E: Env, P: Primitives, const N: usize>(waits: &Arc<Waits<E, P>>) -> 
     })
 }
 
-fn model<P: Primitives, const N: usize>(places: u32) -> (Arc<ModelEnv>, [Session<ModelEnv, P>; N]) {
+pub(super) fn model<P: Primitives, const N: usize>(
+    places: u32,
+) -> (Arc<ModelEnv>, [Session<ModelEnv, P>; N]) {
     let env = ModelEnv::new();
     let waits = waits(Arc::clone(&env), N as u32, places);
     (env, sessions(&waits))
 }
 
 /// Wait for `on` until it has ended, as an acquire does that finds the same holder each time.
-fn until_ended<E: Env, P: Primitives>(
+pub(super) fn until_ended<E: Env, P: Primitives>(
     session: &mut Session<E, P>,
     mut acquire: Acquire,
     on: &Arc<Owner<P>>,
@@ -197,12 +205,12 @@ fn until_ended<E: Env, P: Primitives>(
     Ok(())
 }
 
-fn run(name: &str, bounds: Bounds, body: impl Fn() -> Said + Send + Sync + 'static) {
+pub(super) fn run(name: &str, bounds: Bounds, body: impl Fn() -> Said + Send + Sync + 'static) {
     let report = check(bounds, body).unwrap_or_else(|f| panic!("{name}: {f}"));
     println!("{name}: {} executions", report.executions);
 }
 
-fn expect(what: &str, got: Result<(), TxnError>, want: Result<(), TxnError>) -> Said {
+pub(super) fn expect(what: &str, got: Result<(), TxnError>, want: Result<(), TxnError>) -> Said {
     if got == want {
         return Ok(());
     }
@@ -210,12 +218,15 @@ fn expect(what: &str, got: Result<(), TxnError>, want: Result<(), TxnError>) -> 
 }
 
 /// How long a test of real threads gives a call that returns at once in a correct build.
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
 
 /// Runs `body` on a thread of its own and fails, naming `what`, if it has not returned in
 /// [`LIMIT`]: a wait that never returns on real threads is then a failure with a name, and not a
 /// suite that hangs. A panic of the body is unwound again here with its own text.
-fn in_time<R: Send + 'static>(what: &'static str, body: impl FnOnce() -> R + Send + 'static) -> R {
+pub(super) fn in_time<R: Send + 'static>(
+    what: &'static str,
+    body: impl FnOnce() -> R + Send + 'static,
+) -> R {
     let (to, from) = channel();
     std::thread::spawn(move || {
         let _ = to.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)));
@@ -774,7 +785,7 @@ fn a_release_follows_the_mark() {
 }
 
 /// The clock's next step reaches `want`, once `parked` waits have a deadline.
-fn step(env: &ModelEnv, parked: usize, want: Duration) -> Said {
+pub(super) fn step(env: &ModelEnv, parked: usize, want: Duration) -> Said {
     env.await_waiting(parked)?;
     let at = env.step()?;
     if at == Some(want) {

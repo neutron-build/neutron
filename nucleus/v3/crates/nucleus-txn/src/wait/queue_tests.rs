@@ -5,13 +5,23 @@
 #![allow(clippy::indexing_slicing)]
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
 
+use nucleus_env::{Env, MemEnv};
 use nucleus_mem::List;
+use nucleus_store::poison::ENGINE_INVARIANT;
+use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
+use nucleus_store_testkit::{Harness, Shuttle};
 use proptest::prelude::*;
 
 use super::graph::{Edge, Graph};
-use super::queue::{Lock, Mode, Modes, Object};
-use super::tests::memory;
+use super::queue::{Answer, Joined, Lock, Look, Mode, Modes, Object, Table};
+use super::tests::{
+    NEVER, NOW, PCT, Said, acquire, expect, memory, model, ms, run, step, text, until_ended, waits,
+};
+use super::{Session, Waits};
+use crate::TxnError;
 
 /// PostgreSQL 17's conflicts of the eight relation modes, weakest first: AS, RS, RE, SUE, S,
 /// SRE, E, AE (C-T0 §6.1 "Relation locks"). For each, a bit for each mode it conflicts with.
@@ -534,4 +544,582 @@ fn t_row_herd_count() {
         .unwrap();
     assert_eq!(graph.object(place).unwrap().queue().len(), N as usize);
     report(&mut graph, "at the end of a queue of 1,000");
+}
+/// The tests' rule (C-T0 §6.3 "Queueing", PostgreSQL 17's): a request of a transaction that
+/// holds a lock on the object goes before the first request that conflicts with a mode it
+/// holds, and at the end if there is none; it is held at once if its mode conflicts with
+/// nothing held by others and nothing asked for before that place. B-2a adds the early 40P01.
+fn postgres(mode: Mode, object: &Object, own: u8) -> Answer {
+    let at = object
+        .queue()
+        .iter()
+        .position(|q| object.conflicts(q.mode()) & own != 0)
+        .unwrap_or(object.queue().len());
+    if object.conflicts(mode) & (object.held_by_others(own) | object.asked_before(at)) == 0 {
+        Answer::Hold
+    } else {
+        Answer::Join(at)
+    }
+}
+
+/// The request is in the queue.
+fn asks(what: &str, joined: Result<Joined, TxnError>) -> Said {
+    if joined.map_err(text)? == Joined::Waits {
+        Ok(())
+    } else {
+        Err(format!("{what}: it holds the lock"))
+    }
+}
+
+/// Whether `slot` holds a lock on `key`, and whether it asks for one.
+fn state<K: Ord + Copy + Send, E: Env, P: Primitives>(
+    table: &Table<K, P>,
+    waits: &Waits<E, P>,
+    key: K,
+    slot: u32,
+) -> (bool, bool) {
+    table.state(&waits.graph, key, slot).unwrap()
+}
+
+/// What a session does once its wait answered, as B-2a will at commit and at abort: its locks
+/// go, and its transaction ends.
+fn finish<E: Env, P: Primitives, K: Ord + Copy + Send>(
+    session: &mut Session<E, P>,
+    locks: &[(&Table<K, P>, K, u8)],
+) -> Said {
+    for (table, key, mode) in locks {
+        session.release(table, *key, *mode).map_err(text)?;
+    }
+    session.end().map_err(text)
+}
+
+/// How many searches ran.
+fn searches<E: Env, P: Primitives>(waits: &Waits<E, P>) -> Result<u64, String> {
+    waits.on_graph(|g| Ok(g.searches())).map_err(text)
+}
+
+/// C-T0 §6.3's `t_queue_rule`, B-2b's part: the edges of the queues in the search (a), the
+/// walk at a leave (b), and the walk to the end of the queue (c).
+#[test]
+fn t_queue_rule_edges() {
+    run(
+        "t_queue_rule_edges (a), a cycle through a queue edge",
+        PCT,
+        rule_edges_a::<Shuttle>,
+    );
+    run(
+        "t_queue_rule_edges (b), the leave grants",
+        PCT,
+        rule_edges_b::<Shuttle>,
+    );
+    run(
+        "t_queue_rule_edges (c), the walk goes to the end",
+        PCT,
+        rule_edges_c::<Shuttle>,
+    );
+}
+
+/// (a) `T1` holds AS on `r`, `T2` waits for AE, `T3` holds advisory `a` and queues behind `T2`
+/// for AS, and `T1` then waits for `a`: all with `deadlock_timeout` 0. Exactly one 40P01, and
+/// the others go on once that one has ended.
+fn rule_edges_a<P: Primitives>() -> Said {
+    let (_env, [mut t1, mut t2, mut t3]) = model::<P, 3>(1);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let advisory: Arc<Table<u8, P>> = Arc::new(Table::new(&ADVISORY));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "T1 holds AS on r",
+        t1.acquire(&relation, b'r', mode(AS), &mut acq, |o, own| {
+            postgres(mode(AS), o, own)
+        }),
+        Ok(()),
+    )?;
+    asks(
+        "T2 queues for AE",
+        t2.join(&relation, b'r', mode(AE), |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+    )?;
+    expect(
+        "T3 holds a",
+        t3.acquire(&advisory, b'a', mode(1), &mut acq, |o, own| {
+            postgres(mode(1), o, own)
+        }),
+        Ok(()),
+    )?;
+    asks(
+        "T3 queues behind T2 for AS",
+        t3.join(&relation, b'r', mode(AS), |o, own| {
+            postgres(mode(AS), o, own)
+        }),
+    )?;
+    // Each session ends its transaction as its wait answers, as B-2a will: its locks go first.
+    let (for_2, for_3) = (
+        Arc::clone(&relation),
+        (Arc::clone(&relation), Arc::clone(&advisory)),
+    );
+    let (for_1, on) = (Arc::clone(&relation), Arc::clone(t3.owner()));
+    let second = Shuttle::spawn(move || {
+        let r = t2.wait_queued(&for_2, b'r', &mut acquire(None, NOW));
+        let done = finish(&mut t2, &[(&for_2, b'r', mode(AE).bit())]);
+        (r, done, t2)
+    });
+    let third = Shuttle::spawn(move || {
+        let (relation, advisory) = for_3;
+        let r = t3.wait_queued(&relation, b'r', &mut acquire(None, NOW));
+        let done = finish(
+            &mut t3,
+            &[
+                (&relation, b'r', mode(AS).bit()),
+                (&advisory, b'a', mode(1).bit()),
+            ],
+        );
+        (r, done, t3)
+    });
+    let first = Shuttle::spawn(move || {
+        let r = until_ended(&mut t1, acquire(None, NOW), &on);
+        let done = finish(&mut t1, &[(&for_1, b'r', mode(AS).bit())]);
+        (r, done, t1)
+    });
+    let mut victims = 0;
+    for waiter in [
+        Shuttle::join(first)?,
+        Shuttle::join(second)?,
+        Shuttle::join(third)?,
+    ] {
+        let (r, done, _session) = waiter;
+        done?;
+        match r {
+            Ok(()) => {}
+            Err(TxnError::Deadlock) => victims += 1,
+            r => return Err(format!("a member: {r:?}")),
+        }
+    }
+    if victims == 1 {
+        Ok(())
+    } else {
+        Err(format!("{victims} members got 40P01"))
+    }
+}
+
+/// (b) `T1` holds AS, `T2` waits for AE with a `lock_timeout`, `T3` for AS behind it: after the
+/// timeout `T3` holds (mutant QUEUE-LEAVE-NO-WAKE).
+fn rule_edges_b<P: Primitives>() -> Said {
+    let (env, [mut t1, mut t2, mut t3]) = model::<P, 3>(2);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "T1 holds AS",
+        t1.acquire(&relation, b'r', mode(AS), &mut acq, |o, own| {
+            postgres(mode(AS), o, own)
+        }),
+        Ok(()),
+    )?;
+    asks(
+        "T2 queues for AE",
+        t2.join(&relation, b'r', mode(AE), |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+    )?;
+    asks(
+        "T3 queues for AS behind T2",
+        t3.join(&relation, b'r', mode(AS), |o, own| {
+            postgres(mode(AS), o, own)
+        }),
+    )?;
+    let (clock, for_2) = (Arc::clone(&env), Arc::clone(&relation));
+    let second = Shuttle::spawn(move || {
+        let r = t2.wait_queued(&for_2, b'r', &mut acquire(Some(ms(100)), NEVER));
+        (r, clock.now(), t2)
+    });
+    step(&env, 1, ms(100))?;
+    let (r, at, _t2) = Shuttle::join(second)?;
+    expect("T2", r, Err(TxnError::LockTimeout))?;
+    if at != ms(100) {
+        return Err(format!("T2 left at {at:?}"));
+    }
+    let (holds, asks) = state(&relation, &t1.waits, b'r', t3.slot);
+    if !holds || asks {
+        return Err(format!(
+            "after the timeout T3 holds {holds} and asks {asks}"
+        ));
+    }
+    expect(
+        "T3's wait",
+        t3.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
+        Ok(()),
+    )
+}
+
+/// (c) `T9` holds RE; `T10` AE, `T11` S and `T12` AS wait in this order. `T10`'s `lock_timeout`
+/// passes: `T12` holds, and `T11` does not (mutant WALK-STOPS-AT-REFUSED).
+fn rule_edges_c<P: Primitives>() -> Said {
+    let (env, [mut t9, mut t10, mut t11, mut t12]) = model::<P, 4>(4);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "T9 holds RE",
+        t9.acquire(&relation, b'r', mode(RE), &mut acq, |o, own| {
+            postgres(mode(RE), o, own)
+        }),
+        Ok(()),
+    )?;
+    for (asked, waiter) in [(AE, &mut t10), (S, &mut t11), (AS, &mut t12)] {
+        asks(
+            "a request",
+            waiter.join(&relation, b'r', mode(asked), |o, own| {
+                postgres(mode(asked), o, own)
+            }),
+        )?;
+    }
+    let (clock, for_10) = (Arc::clone(&env), Arc::clone(&relation));
+    let tenth = Shuttle::spawn(move || {
+        let r = t10.wait_queued(&for_10, b'r', &mut acquire(Some(ms(100)), NEVER));
+        (r, clock.now(), t10)
+    });
+    step(&env, 1, ms(100))?;
+    let (r, at, _t10) = Shuttle::join(tenth)?;
+    expect("T10", r, Err(TxnError::LockTimeout))?;
+    if at != ms(100) {
+        return Err(format!("T10 left at {at:?}"));
+    }
+    let (holds, wants) = state(&relation, &t9.waits, b'r', t12.slot);
+    if !holds || wants {
+        return Err(format!(
+            "after the timeout T12 holds {holds} and asks {wants}"
+        ));
+    }
+    let (holds, wants) = state(&relation, &t9.waits, b'r', t11.slot);
+    if holds || !wants {
+        return Err(format!(
+            "after the timeout T11 holds {holds} and asks {wants}"
+        ));
+    }
+    expect(
+        "T12's wait",
+        t12.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
+        Ok(()),
+    )?;
+    expect(
+        "T9 releases RE",
+        t9.release(&relation, b'r', mode(RE).bit()),
+        Ok(()),
+    )?;
+    expect(
+        "T11's wait",
+        t11.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
+        Ok(()),
+    )
+}
+
+/// C-T0 §6.3's `t_queue_marks`: the search with its marks. The spec's case, where only the test
+/// of each reached request against the searcher's own locks finds the cycle (mutant
+/// MARK-HIDES-START); and S-2a-4-F3's case, where that test alone does not, and the loops must
+/// return when they meet the searcher (mutant START-PASSED-OVER).
+#[test]
+fn t_queue_marks() {
+    run(
+        "t_queue_marks, the spec's case",
+        PCT,
+        marks_of_the_spec::<Shuttle>,
+    );
+    run(
+        "t_queue_marks, S-2a-4-F3's case",
+        PCT,
+        marks_of_s_2a_4::<Shuttle>,
+    );
+}
+
+/// The spec's case: `T0` holds AE on `r2`, `T1` and `T2` hold S on `r`; `T0` asks RE on `r`
+/// and `T1` AE on `r2`, both with a long `deadlock_timeout`, and then `T2`, with 0, RE on `r`,
+/// which goes before `T0`'s. `T2` waits for `T1`, `T1` for `T0` and `T0` for `T2`'s S: `T2` gets
+/// 40P01 with no step of the clock.
+fn marks_of_the_spec<P: Primitives>() -> Said {
+    let (env, [mut t0, mut t1, mut t2]) = model::<P, 3>(3);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "T0 holds AE on r2",
+        t0.acquire(&relation, b'2', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+        Ok(()),
+    )?;
+    for holder in [&mut t1, &mut t2] {
+        expect(
+            "a holder of S on r",
+            holder.acquire(&relation, b'r', mode(S), &mut acq, |o, own| {
+                postgres(mode(S), o, own)
+            }),
+            Ok(()),
+        )?;
+    }
+    let long = || acquire(None, ms(10_000));
+    asks(
+        "T0 queues for RE on r",
+        t0.join(&relation, b'r', mode(RE), |o, own| {
+            postgres(mode(RE), o, own)
+        }),
+    )?;
+    let for_0 = Arc::clone(&relation);
+    let zeroth = Shuttle::spawn(move || (t0.wait_queued(&for_0, b'r', &mut long()), t0));
+    asks(
+        "T1 queues for AE on r2",
+        t1.join(&relation, b'2', mode(AE), |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+    )?;
+    let for_1 = Arc::clone(&relation);
+    let first = Shuttle::spawn(move || (t1.wait_queued(&for_1, b'2', &mut long()), t1));
+    // Then T2, whose request goes before T0's, since it holds S, which RE conflicts with.
+    asks(
+        "T2 queues for RE on r",
+        t2.join(&relation, b'r', mode(RE), |o, own| {
+            postgres(mode(RE), o, own)
+        }),
+    )?;
+    let (clock, for_2) = (Arc::clone(&env), Arc::clone(&relation));
+    let second = Shuttle::spawn(move || {
+        let r = t2.wait_queued(&for_2, b'r', &mut acquire(None, NOW));
+        (r, clock.now(), t2)
+    });
+    let (r, at, t2) = Shuttle::join(second)?;
+    expect("T2", r, Err(TxnError::Deadlock))?;
+    if at != Duration::ZERO {
+        return Err(format!(
+            "T2 got its 40P01 at {at:?}, after a step of the clock"
+        ));
+    }
+    // The other two wait for each other still: the poison ends them.
+    let waits = Arc::clone(&t2.waits);
+    drop(t2);
+    waits.pool.poison().mark(ENGINE_INVARIANT);
+    waits.pool.broadcast();
+    let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+    for waiter in [Shuttle::join(zeroth)?, Shuttle::join(first)?] {
+        expect("one who waits on", waiter.0, stopped.clone())?;
+    }
+    Ok(())
+}
+
+/// S-2a-4-F3's case, on one object `r`: `T1` holds RE and `T2` SUE.
+fn marks_of_s_2a_4<P: Primitives>() -> Said {
+    let (env, [mut t1, mut t2, mut t3]) = model::<P, 3>(3);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    for (holder, held) in [(&mut t1, RE), (&mut t2, SUE)] {
+        expect(
+            "a holder",
+            holder.acquire(&relation, b'r', mode(held), &mut acq, |o, own| {
+                postgres(mode(held), o, own)
+            }),
+            Ok(()),
+        )?;
+    }
+    let (waits, slots) = (Arc::clone(&t1.waits), [t1.slot, t3.slot]);
+    // 1. T3 asks SUE, which conflicts with T2's: the queue is T3.
+    asks(
+        "T3 queues",
+        t3.join(&relation, b'r', mode(SUE), |o, own| {
+            postgres(mode(SUE), o, own)
+        }),
+    )?;
+    let for_3 = Arc::clone(&relation);
+    let third = Shuttle::spawn(move || {
+        // Its search is long in coming, and does not matter here.
+        let r = t3.wait_queued(&for_3, b'r', &mut acquire(None, ms(10_000)));
+        (r, t3)
+    });
+    // 2. T1 asks S. No request conflicts with its RE, so it goes to the end: T3, T1. Its search
+    //    falls due now, and finds nothing, since T2 runs.
+    asks(
+        "T1 queues at the end",
+        t1.join(&relation, b'r', mode(S), |o, own| postgres(mode(S), o, own)),
+    )?;
+    let for_1 = Arc::clone(&relation);
+    let first = Shuttle::spawn(move || (t1.wait_queued(&for_1, b'r', &mut acquire(None, NOW)), t1));
+    while searches(&waits)? < 1 {
+        yield_now::<P>();
+    }
+    // 3. T2 asks S, with `deadlock_timeout` 100 ms. T3's SUE conflicts with its SUE, so it goes
+    //    first: T2, T3, T1. (No early 40P01: T3 holds nothing.)
+    asks(
+        "T2 queues first",
+        t2.join(&relation, b'r', mode(S), |o, own| postgres(mode(S), o, own)),
+    )?;
+    let (clock, for_2) = (Arc::clone(&env), Arc::clone(&relation));
+    let second = Shuttle::spawn(move || {
+        // 4. T1 and T2 wait for each other, and T1 will not search again.
+        let r = t2.wait_queued(&for_2, b'r', &mut acquire(None, ms(100)));
+        (r, clock.now(), t2)
+    });
+    // Two waits have a deadline now, T3's and T2's: the step goes to the earlier one.
+    step(&env, 2, ms(100))?;
+    let (r, at, mut t2) = Shuttle::join(second)?;
+    expect("T2", r, Err(TxnError::Deadlock))?;
+    if at != ms(100) {
+        return Err(format!("T2 got its 40P01 at {at:?}, not after 100 ms"));
+    }
+    // T1 and T3 still wait.
+    for asks in slots {
+        if !state(&relation, &waits, b'r', asks).1 {
+            return Err("one of T1 and T3 does not wait any more".into());
+        }
+    }
+    // 5. T2 releases SUE: T3 is granted, and T1 is not, since its S conflicts with SUE.
+    t2.release(&relation, b'r', mode(SUE).bit()).map_err(text)?;
+    let (r, mut t3) = Shuttle::join(third)?;
+    expect("T3", r, Ok(()))?;
+    let (holds, wants) = state(&relation, &waits, b'r', t3.slot);
+    if !holds || wants || !state(&relation, &waits, b'r', slots[0]).1 {
+        return Err(format!(
+            "after T2's release T3 holds {holds} and asks {wants}"
+        ));
+    }
+    // T3 releases: T1 is granted.
+    t3.release(&relation, b'r', mode(SUE).bit()).map_err(text)?;
+    let (r, _t1) = Shuttle::join(first)?;
+    expect("T1", r, Ok(()))
+}
+
+/// One session, in a transaction.
+fn one(waits: &Arc<Waits<MemEnv, StdPrimitives>>) -> Session<MemEnv, StdPrimitives> {
+    let mut session = waits.session().unwrap();
+    session.begin().unwrap();
+    session
+}
+
+/// Whether `slot`'s woken flag stands.
+fn flagged<P: Primitives>(waits: &Waits<MemEnv, P>, slot: u32) -> bool {
+    let (place, flag) = waits.place(slot).unwrap();
+    *place.woken.lock().unwrap().get(flag).unwrap()
+}
+
+/// `t_queue_cost`'s round for a pattern of modes: 1,000 requests behind one holder of AE, on
+/// the clock of `MemEnv`, which stands still, with one thread. Answers the worst search, the
+/// worst walk, and the searches there were.
+fn cost_of(of: &[Mode]) -> Result<(u64, u64, u64, u64), String> {
+    const N: u32 = 1_000;
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), N + 1, 1);
+    let mut all: Vec<Session<MemEnv, StdPrimitives>> = (0..=N).map(|_| one(&waits)).collect();
+    let (holder, rest) = all.split_last_mut().ok_or("no session")?;
+    let relation = Table::<u8, StdPrimitives>::new(&RELATION);
+    let mut acq = acquire(None, NEVER);
+    holder
+        .acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        })
+        .map_err(text)?;
+    for (n, session) in rest.iter_mut().enumerate() {
+        let asked = of[n % of.len()];
+        asks(
+            "a request",
+            session.join(&relation, b'r', asked, |o, own| postgres(asked, o, own)),
+        )
+        .map_err(|e| format!("{e} (slot {}, asks {})", session.slot, name(asked)))?;
+    }
+    // Every search is due at once, and every request looks twice, as a woken one does: one
+    // search for each, and none the second time.
+    let now = waits.env.now();
+    let mut worst = 0;
+    for session in rest.iter_mut() {
+        let mut search_at = Some(now);
+        waits
+            .on_graph(|g| {
+                g.reset_count();
+                Ok(())
+            })
+            .map_err(text)?;
+        for _ in 0..2 {
+            let looked = session
+                .look(&relation, b'r', None, &mut search_at)
+                .map_err(|e| format!("the look of slot {}: {e}", session.slot))?;
+            if looked != Look::Sleeps {
+                return Err(format!(
+                    "the look of slot {} answered {looked:?}, and not Sleeps",
+                    session.slot
+                ));
+            }
+        }
+        let took = waits.on_graph(|g| Ok(g.steps())).map_err(text)?;
+        worst = worst.max(took);
+    }
+    let searched = searches(&waits)?;
+    // Then the holders end in turn until the queue is empty: each release grants the front
+    // request, visits each request at most once, and wakes that one alone.
+    waits
+        .on_graph(|g| {
+            g.reset_count();
+            Ok(())
+        })
+        .map_err(text)?;
+    let (mut visits, mut signals) = (0, 0);
+    holder
+        .release(&relation, b'r', mode(AE).bit())
+        .map_err(|e| format!("the holder's release: {e}"))?;
+    let slots: Vec<u32> = rest.iter().map(|s| s.slot).collect();
+    let len = rest.len();
+    for (n, session) in rest.iter_mut().enumerate() {
+        // The walk's visits since the release: read, and counted from zero again.
+        let took = waits
+            .on_graph(|g| {
+                let took = g.visits();
+                g.reset_count();
+                Ok(took)
+            })
+            .map_err(text)?;
+        visits = visits.max(took);
+        let woken: Vec<u32> = slots
+            .iter()
+            .copied()
+            .filter(|slot| flagged(&waits, *slot))
+            .collect();
+        if woken != [session.slot] {
+            return Err(format!(
+                "after a release, {woken:?} are woken, not {:?}",
+                [session.slot]
+            ));
+        }
+        waits.set_woken(session.slot, false).map_err(text)?;
+        signals += 1;
+        if n + 1 < len {
+            session
+                .release(&relation, b'r', of[n % of.len()].bit())
+                .map_err(|e| format!("the release of slot {}: {e}", session.slot))?;
+        }
+    }
+    // The queue is empty: nobody asks, and the last one granted holds.
+    if slots
+        .iter()
+        .any(|slot| state(&relation, &waits, b'r', *slot).1)
+    {
+        return Err("requests are left in the queue".into());
+    }
+    if !state(&relation, &waits, b'r', slots[len - 1]).0 {
+        return Err("the last request granted does not hold".into());
+    }
+    Ok((worst, visits, searched, signals))
+}
+
+/// C-T0 §6.3's `t_queue_cost`, by a count and never by time: 1,000 requests behind one holder,
+/// all for AE and again for RE and S in turn, every one past `deadlock_timeout`; then each
+/// holder ends in turn until the queue is empty. A release visits each request at most once and
+/// wakes only those it grants; each acquire searches once; and a search takes at most eight
+/// steps for each holder and request, and one for each session ("What a search costs"). The
+/// model's worst: 2,002 and 3,000 of 9,009; without marks 502,501.
+#[test]
+fn t_queue_cost() {
+    const N: u64 = 1_000;
+    let bound = 8 * (N + 1) + N + 1;
+    for of in [[mode(AE)].as_slice(), [mode(RE), mode(S)].as_slice()] {
+        let (worst, visits, searched, signals) = cost_of(of).unwrap_or_else(|e| panic!("{e}"));
+        let pattern: Vec<&str> = of.iter().map(|m| name(*m)).collect();
+        println!(
+            "t_queue_cost, {pattern:?}: the worst search took {worst} steps of {bound}; the worst walk {visits} visits; {searched} searches for {N} requests; {signals} signals for {N} grants"
+        );
+        assert!(worst <= bound, "a search took {worst} steps of {bound}");
+        assert_eq!(searched, N, "one search for each request");
+        assert_eq!(signals, N, "one signal for each grant");
+        assert!(visits <= N, "a release visited {visits} requests");
+    }
 }
