@@ -429,11 +429,17 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             table,
             broadcast,
         };
-        // The section begins on a thread that is not panicking, so both guards hold the store
-        // here: each gives it up if nothing came of it, and each acts if a panic begins before
-        // the section ends. That panic's mark is made before the mutexes are let go, and its
-        // broadcast follows, by the order of the fields.
-        debug_assert!(both.mark.0.0.is_some() && both.broadcast.0.0.is_some());
+        // Both guards are armed when the section begins on a thread that is not panicking, so
+        // the store is held here: each gives it up if nothing came of it, and each acts if a
+        // panic begins before the section ends. That panic's mark is made before the mutexes
+        // are let go, and its broadcast follows, by the order of the fields. A thread that is
+        // unwinding already arms neither (decision D-6 of card B-2b-A): that panic's own
+        // guards have acted, and a guard taken while a panic unwinds marks nothing and
+        // broadcasts nothing, so a session that goes in somebody else's panic lets its locks
+        // go without stopping the store.
+        debug_assert!(
+            std::thread::panicking() || (both.mark.0.0.is_some() && both.broadcast.0.0.is_some())
+        );
         #[cfg(test)]
         {
             self.fire(Hook::InBoth);

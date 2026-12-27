@@ -687,6 +687,55 @@ fn a_mode_twice_with_a_queue() {
     assert_eq!(waits.pool.poison().class(), None);
 }
 
+/// A session goes while a panic from somewhere else unwinds, as a transaction's `Drop` will
+/// let go of its locks (B-2b-B-F1). With `queued`, another session's request waits for the
+/// lock, so the release's stage B runs: the section of both mutexes, the walk and the signals.
+/// Without, stage A alone does. The store is not stopped, and the waiter holds the lock.
+fn unwinding_release(queued: bool) {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 2, 2);
+    let [mut h, mut w] = sessions(&waits);
+    let r: Arc<Table<u8, StdPrimitives>> = Arc::new(Table::new(&RELATION));
+    take(&mut h, &r, b'r', AE).unwrap();
+    if queued {
+        ask(&mut w, &r, b'r', AE).unwrap();
+    }
+    struct Txn(
+        Session<MemEnv, StdPrimitives>,
+        Arc<Table<u8, StdPrimitives>>,
+    );
+    impl Drop for Txn {
+        fn drop(&mut self) {
+            let _ = self.0.release(&self.1, b'r', 0xFF);
+        }
+    }
+    let txn = Txn(h, Arc::clone(&r));
+    assert!(
+        std::thread::spawn(move || {
+            let _txn = txn;
+            panic!("somebody else's");
+        })
+        .join()
+        .is_err()
+    );
+    assert_eq!(waits.pool.poison().class(), None, "the store was stopped");
+    let (holds, asks) = state(&r, &waits, b'r', w.slot);
+    assert_eq!((holds, asks), (queued, false));
+}
+
+/// The gate's test (B-2b-B-F1): `release` on an object with a queue, called while the thread
+/// unwinds from a panic, neither aborts the process nor stops the store, and grants the one
+/// who waits.
+#[test]
+fn release_while_unwinding() {
+    unwinding_release(true);
+}
+
+/// The same for an object without a queue, where no section of both mutexes is entered.
+#[test]
+fn release_while_unwinding_without_a_queue() {
+    unwinding_release(false);
+}
+
 /// Whether `slot` holds a lock on `key`, and whether it asks for one.
 fn state<K: Ord + Copy + Send, E: Env, P: Primitives>(
     table: &Table<K, P>,
