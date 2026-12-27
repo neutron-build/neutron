@@ -1,6 +1,7 @@
 //! Card B-1c-A: the timeline by its public names, on real stores. The sequencer's section
 //! around the WAL's `append_commit` (C-T0 §3.1 step 1), the order of a failure's mark and
-//! broadcast, timestamps in WAL order, and the frontier `M` that a checkpoint takes.
+//! broadcast, timestamps in WAL order, and the frontier `M` that a checkpoint takes. Card
+//! B-1c-D: a section that is lost after its append stops the store.
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -19,13 +20,13 @@ use nucleus_store::recover::open::{OpenOptions, open};
 use nucleus_store::sync::{Primitives, StdPrimitives};
 use nucleus_store::wal::append::{Appended, Resume};
 use nucleus_store::wal::segment::{WalDir, create_wal};
-use nucleus_store::wal::store::{StoreWal, WalOptions};
+use nucleus_store::wal::store::{Room, StoreWal, WalOptions};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use nucleus_store_testkit::{Bounds, Explore, FLOOR_EXECUTIONS, Harness, Shuttle, check};
 use nucleus_txn::TxnError;
 use nucleus_txn::timeline::{Marks, Ticket, Timeline};
-use nucleus_txn::wait::{Session, Waits};
+use nucleus_txn::wait::{Owner, Session, Waits};
 
 /// The harness's segment, and the least buffer for it.
 const SMALL: u32 = 1024;
@@ -50,6 +51,11 @@ struct Small<P: Primitives> {
 
 impl<P: Primitives> Small<P> {
     fn new() -> Result<Self, StoreError> {
+        Self::with_frontier(0)
+    }
+
+    /// The same, with a WAL that starts after `frontier`, the last ts it was given.
+    fn with_frontier(frontier: u64) -> Result<Self, StoreError> {
         let env = Arc::new(MemEnv::new(7));
         let wal_key = WalKey::new([7; 16]);
         let dir = WalDir::of(&Identity {
@@ -81,7 +87,7 @@ impl<P: Primitives> Small<P> {
                 prev_crc: 0,
                 durable_end: 0,
             },
-            frontier: 0,
+            frontier,
             w_buf: buffer(SMALL),
         };
         let wal = StoreWal::new(
@@ -105,7 +111,12 @@ struct Txns<P: Primitives> {
 
 impl<P: Primitives> Txns<P> {
     fn new() -> Result<Self, String> {
-        let small = Small::new().map_err(said)?;
+        Self::over(Small::new().map_err(said)?)
+    }
+
+    /// The timeline and the waits over `small`, as the store's open makes them: the timeline
+    /// starts at the recovered frontier, here 0.
+    fn over(small: Small<P>) -> Result<Self, String> {
         let waits =
             Waits::new(Arc::clone(&small.env), Arc::clone(&small.pool), 4, 2).map_err(said)?;
         let marks: Arc<Marks<P>> = Marks::new();
@@ -280,6 +291,227 @@ fn step_one<P: Primitives>(
         return Err("the ticket's ts is not the appended one".into());
     }
     Ok((ticket, done))
+}
+
+/// How a section is lost after its append (card B-1c-D; follow-up B-1c-A-F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// Dropped where `append_commit` handed it back.
+    Dropped,
+    /// A step between the append and `committed` answers an error, and the caller returns on
+    /// it with a `?`.
+    QuestionMark,
+}
+use How::{Dropped, QuestionMark};
+
+/// The commit path from the append to `committed`, as B-1c-B will write it, with the step
+/// between failing: the `?` returns with the section, which is dropped with the frame.
+fn through_a_question_mark<G>(
+    wal: &StoreWal<MemEnv, StdPrimitives>,
+    timeline: &Arc<Timeline<MemEnv, StdPrimitives>>,
+    room: Room<'_, MemEnv>,
+    outer: G,
+    owner: &Owner<StdPrimitives>,
+) -> Result<(Ticket<MemEnv, StdPrimitives>, u64), String> {
+    let section = timeline.section(outer).map_err(said)?;
+    let (_done, ts, section) = wal
+        .append_commit(room, section, |s| s.next_ts())
+        .map_err(said)?;
+    // The step between: the SSI map's insert, one day. It fails here.
+    Err::<(), String>("the test's own, after the append".into())?;
+    let (ticket, _outer) = section.committed(owner).map_err(said)?;
+    Ok((ticket, ts))
+}
+
+/// A section that drew a ts and is lost after its append stops the store (card B-1c-D;
+/// follow-up B-1c-A-F1; mutants SECTION-LOST-SILENT, SECTION-LOST-NO-BROADCAST). Commit 1 is
+/// given and not done, so a waiter for 1 sleeps. Commit 2's record is appended through the
+/// sequencer, and the caller goes away with the section. The store is marked with XX000; one
+/// broadcast follows, and the waiter comes back with the mark's error; a later section and a
+/// snapshot are refused. `outer` is let go after the mark and before the broadcast, as in
+/// `t_section_order_of_a_failure`.
+fn lost_after_append(how: How) {
+    let txns = Txns::<StdPrimitives>::new().unwrap();
+    let mut session = txns.session().unwrap();
+    let (wal, timeline, pool) = (&txns.small.wal, &txns.timeline, &txns.small.pool);
+    let (first, _done) = step_one(wal, timeline, &mut session, txns.boot, 1, b"one").unwrap();
+    assert_eq!(first.ts(), 1);
+    let mut w = txns.session().unwrap();
+    let before = pool.broadcast_count();
+    let for_w = Arc::clone(timeline);
+    let waiter = std::thread::spawn(move || (for_w.wait_visible(&mut w, 1), w));
+    // Until it sleeps. Were it slower than this, it would see the mark before it sleeps, which
+    // a correct build answers in the same way.
+    std::thread::sleep(Duration::from_millis(300));
+    let rec = Record {
+        txn: TxnId {
+            boot: txns.boot,
+            n: 2,
+        },
+        body: Body::Commit {
+            commit_ts: 1,
+            ops: vec![Op::Ddl { bytes: b"two" }],
+        },
+    };
+    let room = wal.admit(&rec).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = Probe {
+        pool: Arc::clone(pool),
+        seen: Arc::clone(&seen),
+    };
+    match how {
+        Dropped => {
+            let section = timeline.section(probe).unwrap();
+            let (_done, ts, section) = wal.append_commit(room, section, |s| s.next_ts()).unwrap();
+            assert_eq!(ts, 2);
+            drop(section);
+        }
+        QuestionMark => {
+            let failed = through_a_question_mark(wal, timeline, room, probe, session.owner());
+            assert_eq!(
+                failed.err(),
+                Some("the test's own, after the append".into())
+            );
+        }
+    }
+    let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+    assert_eq!(
+        pool.poison().class(),
+        Some(ENGINE_INVARIANT),
+        "the store runs on"
+    );
+    assert_eq!(
+        (seen.lock().unwrap().clone(), pool.broadcast_count()),
+        (vec![(true, before)], before + 1),
+        "the mark and the broadcast about `outer`"
+    );
+    assert_eq!(waiter.join().unwrap().0, stopped, "the waiter");
+    assert!(matches!(
+        timeline.section(()),
+        Err(TxnError::Stopped(ENGINE_INVARIANT))
+    ));
+    assert!(matches!(
+        timeline.snapshot(),
+        Err(TxnError::Stopped(ENGINE_INVARIANT))
+    ));
+    assert!(matches!(
+        timeline.snapshot_at(0),
+        Err(TxnError::Stopped(ENGINE_INVARIANT))
+    ));
+    // The ticket of commit 1 stops nothing twice.
+    drop(first);
+    assert_eq!(pool.broadcast_count(), before + 1, "a second broadcast");
+}
+
+/// The section is dropped after the append: the store stops, and the waiter wakes.
+#[test]
+fn a_section_lost_after_its_append_stops_the_store() {
+    in_time("a_section_lost_after_its_append_stops_the_store", || {
+        lost_after_append(Dropped)
+    });
+}
+
+/// The same when the caller returns on a `?` between the append and `committed`.
+#[test]
+fn a_section_lost_to_a_question_mark_stops_the_store() {
+    in_time("a_section_lost_to_a_question_mark_stops_the_store", || {
+        lost_after_append(QuestionMark)
+    });
+}
+
+/// A section that is dropped before its draw marks nothing: the sequencer is let go and the
+/// store runs on, and the next commit takes the ts the section would have drawn (C-7; mutant
+/// SECTION-ALWAYS-STOPS).
+#[test]
+fn a_section_that_drew_nothing_marks_nothing() {
+    in_time("a_section_that_drew_nothing_marks_nothing", || {
+        let txns = Txns::<StdPrimitives>::new().unwrap();
+        let mut session = txns.session().unwrap();
+        let pool = &txns.small.pool;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let before = pool.broadcast_count();
+        drop(
+            txns.timeline
+                .section(Probe {
+                    pool: Arc::clone(pool),
+                    seen: Arc::clone(&seen),
+                })
+                .unwrap(),
+        );
+        assert_eq!(
+            (
+                seen.lock().unwrap().clone(),
+                pool.poison().class(),
+                pool.broadcast_count()
+            ),
+            (vec![(false, before)], None, before)
+        );
+        let (ticket, _done) = step_one(
+            &txns.small.wal,
+            &txns.timeline,
+            &mut session,
+            txns.boot,
+            1,
+            b"one",
+        )
+        .unwrap();
+        assert_eq!(ticket.ts(), 1);
+        assert!(txns.timeline.snapshot().is_ok());
+    });
+}
+
+/// The append fails after the draw (card B-1c-D): the WAL refuses the ts, as it does when its
+/// last ts and the timeline's do not start from one frontier. The append's failure has marked
+/// the store already: the class is its error's, the error is the append's, and one broadcast
+/// follows, after `outer`.
+#[test]
+fn a_failed_append_after_a_draw_keeps_its_own_mark() {
+    in_time("a_failed_append_after_a_draw_keeps_its_own_mark", || {
+        let txns = Txns::<StdPrimitives>::over(Small::with_frontier(1).unwrap()).unwrap();
+        let session = txns.session().unwrap();
+        let pool = &txns.small.pool;
+        let rec = Record {
+            txn: TxnId {
+                boot: txns.boot,
+                n: 1,
+            },
+            body: Body::Commit {
+                commit_ts: 1,
+                ops: Vec::new(),
+            },
+        };
+        let room = txns.small.wal.admit(&rec).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let before = pool.broadcast_count();
+        let section = txns
+            .timeline
+            .section(Probe {
+                pool: Arc::clone(pool),
+                seen: Arc::clone(&seen),
+            })
+            .unwrap();
+        let failed = txns
+            .small
+            .wal
+            .append_commit(room, section, |s| s.next_ts())
+            .err();
+        // The WAL's own refusal, whose class is XX000: it marked the store before the section
+        // was dropped.
+        assert!(matches!(failed, Some(StoreError::Invalid(_))), "{failed:?}");
+        assert_eq!(
+            (
+                seen.lock().unwrap().clone(),
+                pool.poison().class(),
+                pool.broadcast_count()
+            ),
+            (vec![(true, before)], Some(ENGINE_INVARIANT), before + 1)
+        );
+        assert!(matches!(
+            txns.timeline.section(()),
+            Err(TxnError::Stopped(ENGINE_INVARIANT))
+        ));
+        assert_eq!(session.owner().commit_ts(), None);
+    });
 }
 
 /// C-T0 §11's `t_wal_ts_order` (I-WAL-TS-ORDER; S-STORE §12.4; mutant TS-AFTER-APPEND): two

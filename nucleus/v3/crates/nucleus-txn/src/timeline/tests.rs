@@ -5,13 +5,14 @@
 //! admitted at out of all of them. It shares nothing with the code.
 #![allow(clippy::indexing_slicing)]
 
+use std::any::type_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nucleus_env::{Env, MemEnv, OpenMode};
 use nucleus_store::buf::{Pool, PoolConfig};
-use nucleus_store::poison::ENGINE_INVARIANT;
+use nucleus_store::poison::{ENGINE_INVARIANT, Sqlstate};
 use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
 use nucleus_store_testkit::clock::ModelEnv;
 use nucleus_store_testkit::{Bounds, Harness, Shuttle};
@@ -21,8 +22,8 @@ use proptest::test_runner::{RngSeed, TestRunner};
 use super::{Marks, Snapshot, Ticket, Timeline, Unfinalized};
 use crate::TxnError;
 use crate::wait::tests::{
-    EVERY, Fewer, NEVER, PCT, Said, acquire, expect, in_time, ms, run, sessions, text, until_ended,
-    waits,
+    AFTER, EVERY, Fewer, NEVER, PCT, Released, Said, acquire, expect, in_time, ms, run, sessions,
+    text, until_ended, waits,
 };
 use crate::wait::{Cancel, Owner, Session, Waits};
 
@@ -79,6 +80,16 @@ fn own_waits(
     Arc<Pool<<MemEnv as Env>::File, StdPrimitives>>,
     Arc<Waits<MemEnv, StdPrimitives>>,
 ) {
+    on_real_threads(sessions, places)
+}
+
+/// What [`own_waits`] makes, on `P`: [`StdPrimitives`], or [`Released`] where a test looks at
+/// the releases of the thread.
+#[allow(clippy::type_complexity, reason = "a test's fixture, in one tuple")]
+fn on_real_threads<P: Primitives>(
+    sessions: u32,
+    places: u32,
+) -> (Arc<Pool<<MemEnv as Env>::File, P>>, Arc<Waits<MemEnv, P>>) {
     let env = Arc::new(MemEnv::new(7));
     let file = Arc::new(env.open("pages", OpenMode::CreateNew).unwrap());
     let pool = Arc::new(
@@ -537,6 +548,125 @@ fn a_lost_ticket_stops_the_store() {
         for case in [Case::Ticket, Case::Unfinalized, Case::NoTs, Case::Twice] {
             lost(case);
         }
+    });
+}
+
+/// `outer` as a probe for a lost section: its `Drop` notes, at the moment the section lets it
+/// go, whether the store is marked, whether the sequencer is free already, and how many
+/// broadcasts the pool has made (S-STORE §9.2 item 4; card B-1c-D).
+struct AtOuter {
+    pool: Arc<Pool<<MemEnv as Env>::File, Released>>,
+    timeline: Arc<Timeline<MemEnv, Released>>,
+    seen: Arc<std::sync::Mutex<Vec<(bool, bool, u64)>>>,
+}
+
+impl Drop for AtOuter {
+    fn drop(&mut self) {
+        // The sequencer's guard, if it is free, is held while the note is made: its own
+        // release is not one of the thread's before it.
+        let sequencer = self.timeline.last.try_lock();
+        self.seen.lock().unwrap().push((
+            self.pool.poison().class().is_some(),
+            matches!(sequencer, Ok(Some(_))),
+            self.pool.broadcast_count(),
+        ));
+    }
+}
+
+/// A section that drew a ts and is dropped without `committed` stops the store in the order of
+/// a panic (card B-1c-D; S-STORE §9.2 item 4). The mark is made before the sequencer is let
+/// go, which [`Released`]'s hook sees at that release itself; `outer` is let go after the
+/// sequencer and before the broadcast, with the mark made; one broadcast follows. Mutants
+/// SECTION-LOST-SILENT, SECTION-MARK-LATE and SECTION-LOST-NO-BROADCAST.
+#[test]
+fn a_lost_section_marks_before_it_lets_go() {
+    in_time("a_lost_section_marks_before_it_lets_go", || {
+        let (pool, waits) = on_real_threads::<Released>(1, 1);
+        let marks: Arc<Marks<Released>> = Marks::new();
+        let _ = (marks.frontier())(0);
+        let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+        let releases = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let before = pool.broadcast_count();
+        let mut section = timeline
+            .section(AtOuter {
+                pool: Arc::clone(&pool),
+                timeline: Arc::clone(&timeline),
+                seen: Arc::clone(&seen),
+            })
+            .unwrap();
+        assert_eq!(section.next_ts().unwrap(), 1);
+        // From here on, every release of this thread notes the mark as it was then.
+        let looks = Arc::clone(&releases);
+        let marked = Arc::clone(&pool);
+        AFTER.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |held: &'static str| {
+                looks
+                    .lock()
+                    .unwrap()
+                    .push((held, marked.poison().class().is_some()));
+            }));
+        });
+        drop(section);
+        let releases = releases.lock().unwrap();
+        let sequencer = releases
+            .iter()
+            .find(|(held, _)| *held == type_name::<u64>());
+        assert_eq!(
+            sequencer,
+            Some(&("u64", true)),
+            "the sequencer was let go before the mark: {releases:?}"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![(true, true, before)]);
+        assert_eq!(
+            (pool.poison().class(), pool.broadcast_count()),
+            (Some(ENGINE_INVARIANT), before + 1)
+        );
+    });
+}
+
+/// A mark made already stays, with its class, and its maker's broadcast is the one (card
+/// B-1c-D): the store is stopped by an I/O error elsewhere while a drawn section is held, and
+/// the section is dropped after it. The class is still 58030, the section broadcasts nothing,
+/// and the waiter gets that mark's error.
+#[test]
+fn a_lost_section_after_another_mark_changes_nothing() {
+    in_time("a_lost_section_after_another_mark_changes_nothing", || {
+        let (pool, waits) = own_waits(2, 1);
+        let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+        let _ = (marks.frontier())(0);
+        let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+        let [mut w, a] = sessions(&waits);
+        let first = give(&timeline, a.owner());
+        let mut section = timeline.section(()).unwrap();
+        assert_eq!(section.next_ts().unwrap(), 2);
+        let before = pool.broadcast_count();
+        let slot = w.slot();
+        let for_w = Arc::clone(&timeline);
+        let waiter = std::thread::spawn(move || (for_w.wait_visible(&mut w, 1), w));
+        // Until it sleeps. Were it slower than this, it would see the mark before it sleeps,
+        // which a correct build answers in the same way.
+        while waits.slept(slot) == 0 {
+            std::thread::sleep(ms(1));
+        }
+        // The store stops elsewhere, by an I/O error: the mark, and its broadcast once its
+        // maker holds nothing more.
+        assert!(pool.poison().mark(Sqlstate::IoError));
+        drop(section);
+        let stopped = Err(TxnError::Stopped(Sqlstate::IoError));
+        assert_eq!(
+            (pool.poison().class(), pool.broadcast_count()),
+            (Some(Sqlstate::IoError), before),
+            "the lost section marked or broadcast"
+        );
+        assert!(matches!(
+            timeline.section(()),
+            Err(TxnError::Stopped(Sqlstate::IoError))
+        ));
+        pool.broadcast();
+        assert_eq!(waiter.join().unwrap().0, stopped);
+        drop(first);
+        assert_eq!(pool.broadcast_count(), before + 1);
     });
 }
 
