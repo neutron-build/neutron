@@ -35,7 +35,7 @@ mod queue;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -153,7 +153,6 @@ impl<P: Primitives> Owner<P> {
     /// The record is appended: from here on the owner is `Committed(ts)` (C-T0 §3.1 step 1).
     /// It has not ended: its locks count until [`Session::end`], since nothing visible may be
     /// released before it is (C-COMMIT-ORDER).
-    #[expect(dead_code, reason = "card B-1c-A, step 4: the section calls it")]
     pub(crate) fn set_committed(&self, ts: u64) {
         self.committed.store(ts);
     }
@@ -539,10 +538,6 @@ impl<E: Env, P: Primitives> Session<E, P> {
     #[allow(
         clippy::wrong_self_convention,
         reason = "the card's name for the field's bits"
-    )]
-    #[expect(
-        dead_code,
-        reason = "card B-1c-A, step 4: the timeline's prefix sets them"
     )]
     pub(crate) fn to_wake(&mut self) -> &mut [u64] {
         &mut self.to_wake

@@ -9,12 +9,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nucleus_store::sync::StdPrimitives;
+use nucleus_env::{Env, MemEnv, OpenMode};
+use nucleus_store::buf::{Pool, PoolConfig};
+use nucleus_store::poison::ENGINE_INVARIANT;
+use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
+use nucleus_store_testkit::clock::ModelEnv;
+use nucleus_store_testkit::{Bounds, Harness, Shuttle};
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
 
-use super::{Marks, Prefix, Registry};
+use super::{Marks, Snapshot, Ticket, Timeline, Unfinalized};
 use crate::TxnError;
+use crate::wait::tests::{
+    EVERY, Fewer, NEVER, PCT, Said, acquire, expect, in_time, ms, run, sessions, text, until_ended,
+    waits,
+};
+use crate::wait::{Owner, Session, Waits};
 
 /// The cases, over one run of [`the_prefix_is_the_plain_one`], in which a hole stood: a commit
 /// done above `visible_ts`, behind one that was not.
@@ -24,12 +34,80 @@ static UNFINALIZED: AtomicUsize = AtomicUsize::new(0);
 /// The cases in which `W` started above 0 (mutant W-FLOOR-ZERO needs them).
 static FLOORED: AtomicUsize = AtomicUsize::new(0);
 
-/// A commit that has its ts and is not over: a small one waiting to be done, or a large one
-/// waiting to be finalized.
+/// A timeline at `frontier` for `N` sessions over `places`, and its clock: the marks as `open`
+/// leaves them, the timeline as the commit path makes it after the open.
+#[allow(clippy::type_complexity, reason = "a test's fixture, in one tuple")]
+fn timeline<P: Primitives, const N: usize>(
+    places: u32,
+    frontier: u64,
+    gc_w: u64,
+) -> (
+    Arc<ModelEnv>,
+    Arc<Timeline<ModelEnv, P>>,
+    [Session<ModelEnv, P>; N],
+) {
+    let env = ModelEnv::new();
+    let waits: Arc<Waits<ModelEnv, P>> = waits(Arc::clone(&env), N as u32, places);
+    let marks: Arc<Marks<P>> = Marks::new();
+    let _ = (marks.frontier())(frontier);
+    let timeline = Timeline::new(Arc::clone(&waits), marks, gc_w).unwrap();
+    (env, timeline, sessions(&waits))
+}
+
+/// A pool and its waits, as `wait::tests::waits` makes them, on real threads: the pool is
+/// kept, since only it tells the mark and the broadcasts.
+#[allow(clippy::type_complexity, reason = "a test's fixture, in one tuple")]
+fn own_waits(
+    sessions: u32,
+    places: u32,
+) -> (
+    Arc<Pool<<MemEnv as Env>::File, StdPrimitives>>,
+    Arc<Waits<MemEnv, StdPrimitives>>,
+) {
+    let env = Arc::new(MemEnv::new(7));
+    let file = Arc::new(env.open("pages", OpenMode::CreateNew).unwrap());
+    let pool = Arc::new(
+        Pool::new_with(
+            file,
+            PoolConfig {
+                frames: 34,
+                page_size: 4096,
+                callers: 1,
+            },
+        )
+        .unwrap(),
+    );
+    let waits = Waits::new(env, Arc::clone(&pool), sessions, places).unwrap();
+    (pool, waits)
+}
+
+/// C-T0 §3.1 step 1 without a WAL: the section, `next_ts`, and `committed`, which sets the
+/// owner and lets the sequencer go.
+fn give<E: Env, P: Primitives>(timeline: &Arc<Timeline<E, P>>, owner: &Owner<P>) -> Ticket<E, P> {
+    let mut section = timeline.section(()).unwrap();
+    let ts = section.next_ts().unwrap();
+    let (ticket, ()) = section.committed(owner).unwrap();
+    assert_eq!(ticket.ts(), ts);
+    ticket
+}
+
+/// A commit that has its ts and is not over: what the code holds, and what kind the model
+/// says it is.
+struct Entry<E: Env, P: Primitives> {
+    ts: u64,
+    kind: Live,
+    hold: Option<Held<E, P>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Live {
     Ticket,
     Flipped,
+}
+
+enum Held<E: Env, P: Primitives> {
+    Ticket(Ticket<E, P>),
+    Flipped(Unfinalized<E, P>),
 }
 
 #[derive(Debug, Clone)]
@@ -69,8 +147,6 @@ fn step() -> impl Strategy<Value = Step> {
 struct Plain {
     /// The sequencer's last ts.
     last: u64,
-    /// What has its ts and is not over.
-    live: Vec<(u64, Live)>,
     done: BTreeSet<u64>,
     large: BTreeSet<u64>,
     held: BTreeMap<u64, u64>,
@@ -99,11 +175,15 @@ impl Plain {
 }
 
 /// The `at`th of `live`'s entries of `kind`, if any.
-fn pick(live: &[(u64, Live)], at: prop::sample::Index, kind: Live) -> Option<usize> {
+fn pick<E: Env, P: Primitives>(
+    live: &[Entry<E, P>],
+    at: prop::sample::Index,
+    kind: Live,
+) -> Option<usize> {
     let mine: Vec<usize> = live
         .iter()
         .enumerate()
-        .filter(|(_, (_, k))| *k == kind)
+        .filter(|(_, e)| e.kind == kind)
         .map(|(n, _)| n)
         .collect();
     mine.get(at.index(mine.len().max(1))).copied()
@@ -123,90 +203,121 @@ fn plain(
         (marks.visible.load(), marks.materialized.load()),
         (frontier, frontier)
     );
-    let mut prefix = Prefix {
-        done: BTreeSet::new(),
-        large: BTreeSet::new(),
-        waiting: BTreeSet::new(),
-    };
-    let mut registry = Registry {
-        held: BTreeMap::new(),
-        watermark: gc_w,
-    };
-    let mut to_wake = [0u64; 1];
+    let env = MemEnv::new(7);
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(env), 1, 1);
+    let made = Timeline::new(Arc::clone(&waits), marks, gc_w);
+    prop_assert!(made.is_ok(), "the timeline was refused");
+    let timeline = made.ok().unwrap();
+    let [mut a] = sessions(&waits);
+    let owner = Arc::clone(a.owner());
+    let mut live: Vec<Entry<MemEnv, StdPrimitives>> = Vec::new();
     let mut model = Plain {
         last: frontier,
-        live: Vec::new(),
         done: BTreeSet::new(),
         large: BTreeSet::new(),
         held: BTreeMap::new(),
         watermark: gc_w,
     };
-    let mut held = Vec::new();
+    let mut held: Vec<Snapshot<MemEnv, StdPrimitives>> = Vec::new();
     let (mut was_v, mut was_m, mut was_w) = (frontier, frontier, gc_w);
     let (mut hole, mut unfinalized) = (false, false);
     for step in steps {
         match step {
             Step::Give => {
+                let section = timeline.section(());
+                prop_assert!(section.is_ok(), "the section was refused");
+                let mut section = section.ok().unwrap();
+                // The owner is `Committed` by `committed` alone: neither the section nor the
+                // ts changes it (I-VIS).
+                let was = owner.commit_ts();
+                // The sequencer is held from here to `committed`.
+                prop_assert!(
+                    matches!(timeline.last.try_lock(), Ok(None)),
+                    "the sequencer was not held"
+                );
+                let ts = section.next_ts().ok();
+                prop_assert_eq!(ts, Some(model.last + 1));
+                prop_assert_eq!(owner.commit_ts(), was, "next_ts committed the owner");
+                let committed = section.committed(&owner);
+                prop_assert!(committed.is_ok(), "committed was refused");
+                let (ticket, ()) = committed.ok().unwrap();
+                prop_assert_eq!(ticket.ts(), model.last + 1);
+                prop_assert_eq!(owner.commit_ts(), Some(model.last + 1));
+                prop_assert!(
+                    timeline.last.try_lock().is_ok_and(|held| held.is_some()),
+                    "the sequencer was not let go"
+                );
+                prop_assert_eq!(*timeline.last.lock().unwrap(), model.last + 1);
                 model.last += 1;
-                model.live.push((model.last, Live::Ticket));
+                live.push(Entry {
+                    ts: model.last,
+                    kind: Live::Ticket,
+                    hold: Some(Held::Ticket(ticket)),
+                });
             }
             Step::Done(at) => {
-                if let Some(n) = pick(&model.live, at, Live::Ticket) {
-                    let ts = model.live[n].0;
-                    let landed = prefix.land(&marks, ts, false, &mut to_wake);
-                    prop_assert!(landed.is_ok(), "a small commit's done was Broken");
+                if let Some(n) = pick(&live, at, Live::Ticket)
+                    && let Some(Held::Ticket(ticket)) = live[n].hold.take()
+                {
+                    let ts = live[n].ts;
+                    let done = ticket.done(&mut a);
+                    prop_assert!(done.is_ok(), "a small commit's done was Broken");
                     model.done.insert(ts);
-                    model.live.swap_remove(n);
+                    live.swap_remove(n);
                 }
             }
             Step::Flip(at) => {
-                if let Some(n) = pick(&model.live, at, Live::Ticket) {
-                    let ts = model.live[n].0;
-                    let landed = prefix.land(&marks, ts, true, &mut to_wake);
-                    prop_assert!(landed.is_ok(), "a flip was Broken");
+                if let Some(n) = pick(&live, at, Live::Ticket)
+                    && let Some(Held::Ticket(ticket)) = live[n].hold.take()
+                {
+                    let ts = live[n].ts;
+                    let flipped = ticket.flipped(&mut a);
+                    prop_assert!(flipped.is_ok(), "a flip was Broken");
                     model.done.insert(ts);
                     model.large.insert(ts);
-                    model.live[n].1 = Live::Flipped;
+                    live[n].kind = Live::Flipped;
+                    live[n].hold = Some(Held::Flipped(flipped.ok().unwrap()));
                 }
             }
             Step::Finalize(at) => {
-                if let Some(n) = pick(&model.live, at, Live::Flipped) {
-                    let ts = model.live[n].0;
-                    let finalized = prefix.finalize(&marks, ts);
+                if let Some(n) = pick(&live, at, Live::Flipped)
+                    && let Some(Held::Flipped(unfinalized)) = live[n].hold.take()
+                {
+                    let ts = live[n].ts;
+                    let finalized = unfinalized.finalized();
                     prop_assert!(finalized.is_ok(), "a finalize was Broken");
                     model.large.remove(&ts);
-                    model.live.swap_remove(n);
+                    live.swap_remove(n);
                 }
             }
             Step::Snapshot => {
-                let s = marks.visible.load();
-                let got = registry.register(&marks, s);
-                prop_assert!(got.is_ok(), "a snapshot of visible_ts was refused: {got:?}");
+                let got = timeline.snapshot();
+                prop_assert!(got.is_ok(), "a snapshot of visible_ts was refused");
+                let snap = got.ok().unwrap();
+                let s = snap.ts();
+                prop_assert_eq!(s, model.visible(frontier));
                 *model.held.entry(s).or_default() += 1;
-                held.push(s);
+                held.push(snap);
             }
             Step::At(t) => {
-                let got = registry.register(&marks, t);
+                let got = timeline.snapshot_at(t);
                 if model.accepts(t, frontier) {
-                    prop_assert!(
-                        got.is_ok(),
-                        "a ts between W and visible_ts was refused: {got:?}"
-                    );
+                    prop_assert!(got.is_ok(), "a ts between W and visible_ts was refused");
                     *model.held.entry(t).or_default() += 1;
-                    held.push(t);
+                    held.push(got.ok().unwrap());
                 } else {
                     prop_assert!(
                         matches!(got, Err(TxnError::NoSnapshot { ts, low, high })
                             if (ts, low, high) == (t, model.watermark, model.visible(frontier))),
-                        "a ts outside W..=visible_ts: {got:?}"
+                        "a ts outside W..=visible_ts: {:?}",
+                        got.as_ref().map(|_| ())
                     );
                 }
             }
             Step::Drop(at) => {
                 if !held.is_empty() {
                     let n = at.index(held.len());
-                    let ts = held.swap_remove(n);
-                    registry.release(ts);
+                    let ts = held.swap_remove(n).ts();
                     if let Some(at) = model.held.get_mut(&ts)
                         && *at > 1
                     {
@@ -217,7 +328,8 @@ fn plain(
                 }
             }
             Step::Publish => {
-                registry.publish_watermark(&marks);
+                let published = timeline.publish_w();
+                prop_assert!(published.is_ok());
                 let least = model.held.keys().next().map_or(u64::MAX, |t| *t);
                 let computed = least
                     .min(model.materialized(frontier))
@@ -231,36 +343,40 @@ fn plain(
             model.watermark,
         );
         prop_assert_eq!(
-            (marks.visible.load(), marks.materialized.load()),
+            (timeline.visible_ts(), timeline.materialized()),
             (v, m),
             "visible_ts and M after {:?}",
             step
         );
-        prop_assert_eq!(registry.watermark, w, "W after {:?}", step);
-        prop_assert_eq!(&registry.held, &model.held, "the registry after {:?}", step);
+        let registry = timeline.watermark().ok();
+        prop_assert_eq!(registry, Some(w), "W after {:?}", step);
+        {
+            let registry = timeline.registry.lock().unwrap();
+            prop_assert_eq!(&registry.held, &model.held, "the registry after {:?}", step);
+            for t in 0..=frontier + 14 {
+                prop_assert_eq!(
+                    registry.accepts(timeline.visible_ts(), t),
+                    model.accepts(t, frontier),
+                    "snapshot_at({}) after {:?}",
+                    t,
+                    step
+                );
+            }
+        }
         prop_assert!(w <= m && m <= v, "W {w}, M {m}, visible_ts {v}");
         prop_assert!(
             v >= was_v && m >= was_m && w >= was_w,
             "a frontier fell: visible_ts {was_v} -> {v}, M {was_m} -> {m}, W {was_w} -> {w}"
         );
         (was_v, was_m, was_w) = (v, m, w);
-        for t in 0..=frontier + 14 {
-            prop_assert_eq!(
-                registry.accepts(marks.visible.load(), t),
-                model.accepts(t, frontier),
-                "snapshot_at({}) after {:?}",
-                t,
-                step
-            );
-        }
         hole |= model.done.iter().any(|&t| t > v);
         unfinalized |= model.large.first().is_some_and(|&c| c <= v);
     }
     // The snapshots that were never dropped.
     for at in snapshots {
         if !held.is_empty() {
-            let ts = held.swap_remove(at.index(held.len()));
-            registry.release(ts);
+            let n = at.index(held.len());
+            let ts = held.swap_remove(n).ts();
             if let Some(at) = model.held.get_mut(&ts)
                 && *at > 1
             {
@@ -268,8 +384,13 @@ fn plain(
             } else {
                 model.held.remove(&ts);
             }
+            let registry = timeline.registry.lock().unwrap();
             prop_assert_eq!(&registry.held, &model.held);
         }
+    }
+    // What is left over would stop the store when dropped: it is the test's, not a commit's.
+    for e in &mut live {
+        e.hold = None;
     }
     if hole {
         HOLES.fetch_add(1, Ordering::SeqCst);
@@ -283,12 +404,13 @@ fn plain(
     Ok(())
 }
 
-/// The prefix, `M` and the registry against the plain model, in one thread: every run of
-/// commits done and flipped in any order, finalized, snapshots taken, let go, `W` published
-/// (I-M, C-VISIBLE-PREFIX, I-SNAP-ORDER, I-W-FLOOR's bounds; mutants PREFIX-SKIPS-HOLE,
-/// M-IGNORES-LARGE, M-AT-LARGE, LARGE-LATE, W-FLOOR-ZERO, SNAP-NOT-COUNTED). Seeded: 1,000
-/// cases. The run must have reached a case with a hole and one with an unfinalized commit below
-/// `visible_ts`, and one with `W` starting above 0.
+/// The prefix, `M` and the registry against the plain model, in one thread, through the
+/// timeline's own calls: every run of the sequencer's section, of commits done and flipped in
+/// any order, finalized, snapshots taken, let go, `W` published (I-M, C-VISIBLE-PREFIX,
+/// I-SNAP-ORDER, I-W-FLOOR's bounds, I-VIS; mutants PREFIX-SKIPS-HOLE, M-IGNORES-LARGE,
+/// M-AT-LARGE, W-FLOOR-ZERO, SNAP-NOT-COUNTED). Seeded: 1,000 cases. The run must have reached
+/// a case with a hole and one with an unfinalized commit below `visible_ts`, and one with `W`
+/// starting above 0.
 #[test]
 fn the_prefix_is_the_plain_one() {
     for c in [&HOLES, &UNFINALIZED, &FLOORED] {
@@ -327,4 +449,224 @@ fn the_prefix_is_the_plain_one() {
         "in no case was a flipped commit below visible_ts unfinalized"
     );
     assert!(floored > 0, "in no case did W start above 0");
+}
+
+/// A commit of ts `ts + 1` is given to `session`'s owner through the sequencer and appended
+/// by `append`: what B-1c-B's commit path will be.
+fn lost(case: Case) {
+    let (pool, waits) = own_waits(3, 1);
+    let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+    let _ = (marks.frontier())(5);
+    let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+    let [mut w, h, mut a] = sessions(&waits);
+    let on = Arc::clone(h.owner());
+    let waiter = std::thread::spawn(move || (until_ended(&mut w, acquire(None, NEVER), &on), w));
+    // Until it sleeps. Were it slower than this, it would see the mark before it sleeps,
+    // which a correct build answers in the same way.
+    std::thread::sleep(ms(300));
+    let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+    match case {
+        Case::Ticket => drop(give(&timeline, a.owner())),
+        Case::Unfinalized => {
+            let unfinalized = give(&timeline, a.owner()).flipped(&mut a).unwrap();
+            drop(unfinalized);
+        }
+        Case::NoTs => {
+            let committed = timeline.section(()).unwrap().committed(a.owner());
+            expect(
+                "committed without a ts",
+                committed.map(|_| ()),
+                stopped.clone(),
+            )
+            .unwrap();
+            // The sequencer was let go: it is free, and not poisoned.
+            assert!(timeline.last.try_lock().is_ok_and(|held| held.is_some()));
+        }
+        Case::Twice => {
+            let ticket = give(&timeline, a.owner());
+            let ts = ticket.ts();
+            ticket.done(&mut a).unwrap();
+            let again = Ticket {
+                timeline: Some(Arc::clone(&timeline)),
+                ts,
+            };
+            expect("done twice", again.done(&mut a), stopped.clone()).unwrap();
+        }
+    }
+    assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
+    assert!(pool.broadcast_count() >= 1, "nothing was broadcast");
+    expect(
+        "still stopped",
+        timeline.snapshot().map(|_| ()),
+        stopped.clone(),
+    )
+    .unwrap();
+    let (r, _w) = waiter.join().unwrap();
+    assert_eq!(r, stopped, "the waiter");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Ticket,
+    Unfinalized,
+    NoTs,
+    Twice,
+}
+
+/// A commit that has its ts must be made visible, or the store stops: a dropped ticket, a
+/// dropped unfinalized commit, a section that ends without a ts, and a commit done twice each
+/// stop the store with XX000 and wake a waiter (C-6, C-VISIBLE-PREFIX; mutant TICKET-LOST).
+#[test]
+fn a_lost_ticket_stops_the_store() {
+    in_time("a_lost_ticket_stops_the_store", || {
+        for case in [Case::Ticket, Case::Unfinalized, Case::NoTs, Case::Twice] {
+            lost(case);
+        }
+    });
+}
+
+/// C-T0 §11's `t_snap_order` (I-SNAP-ORDER; mutant SNAP-TWO-STEP): the frontier is 5; one
+/// thread takes a snapshot; the other finishes commit 6 and publishes
+/// `W := max(W, min(registered, M, visible_ts))` under the registry's mutex. Then `W ≤ S`, and
+/// `snapshot_at(S)` is accepted. The atomic counts, in plain `std` (the harness's model
+/// threads share one), the schedules in which `W` had risen to 6 before the snapshot was
+/// registered: the publisher was through, so nothing was registered when it published.
+fn snap_order<P: Primitives>(rose: &Arc<AtomicUsize>) -> Said {
+    let (_env, timeline, [s, mut w]) = timeline::<P, 2>(1, 5, 5);
+    let ticket = give(&timeline, s.owner());
+    let published = Arc::new(AtomicUsize::new(0));
+    let (for_taker_flag, for_publisher_flag) = (Arc::clone(&published), Arc::clone(&published));
+    let rose = Arc::clone(rose);
+    let for_taker = Arc::clone(&timeline);
+    let taker = Shuttle::spawn(move || {
+        let late = for_taker_flag.load(Ordering::SeqCst);
+        let snap = for_taker.snapshot().map_err(text)?;
+        if late == 1 {
+            rose.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok::<_, String>(snap)
+    });
+    let for_publisher = Arc::clone(&timeline);
+    let publisher = Shuttle::spawn(move || {
+        ticket.done(&mut w).map_err(text)?;
+        for_publisher.publish_w().map_err(text)?;
+        for_publisher_flag.store(1, Ordering::SeqCst);
+        Ok::<_, String>(())
+    });
+    Shuttle::join(publisher)?.map_err(text)?;
+    let snap = Shuttle::join(taker)??;
+    let (s, w) = (snap.ts(), timeline.watermark().map_err(text)?);
+    if w > s {
+        return Err(format!("W {w} is above the snapshot {s}"));
+    }
+    let at = timeline.snapshot_at(s);
+    expect(
+        "snapshot_at(S)",
+        at.map(|at| assert_eq!(at.ts(), s)),
+        Ok(()),
+    )
+}
+
+fn snap_order_forms<P: Primitives>(bounds: Bounds, every: bool) {
+    let rose = Arc::new(AtomicUsize::new(0));
+    let for_run = Arc::clone(&rose);
+    run("t_snap_order", bounds, move || snap_order::<P>(&for_run));
+    let rose = rose.load(Ordering::SeqCst);
+    println!(
+        "t_snap_order{}: W had risen to 6 before the snapshot was registered in {rose} schedules",
+        if every { ", every schedule" } else { "" }
+    );
+    assert!(
+        rose > 0,
+        "in no schedule did W rise before the snapshot was registered"
+    );
+}
+
+/// C-T0 §11's `t_snap_order`, sampled at PCT, depth 3, 1,000 schedules, a fixed seed.
+#[test]
+fn t_snap_order() {
+    snap_order_forms::<Shuttle>(PCT, false);
+}
+
+/// The every-schedule form of `t_snap_order` (ruled 12-26): `Fewer` with `EVERY`; it passes
+/// only if the search ended.
+#[test]
+#[ignore = "every schedule"]
+fn t_snap_order_every_schedule() {
+    snap_order_forms::<Fewer>(EVERY, true);
+}
+
+/// I-M's other half: `M` never falls, whoever reads it and whenever (mutant LARGE-LATE: a
+/// flip's `large` is written in a second hold, after `publish`, and `M` passes the flip for a
+/// moment). The frontier is 5; one thread flips commit 6 and finalizes it; the other reads
+/// `visible_ts` and `M` six times, yielding between reads, and keeps the most of `M` it saw.
+/// `M` goes from 5 to 5 (the flip: visible, not materialized) and then to 6 (the finalize),
+/// and never back. The atomic counts, in plain `std`, the schedules in which the reader read
+/// between the flip and the finalize: `visible_ts` 6 and `M` 5.
+fn m_during_a_flip<P: Primitives>(between: &Arc<AtomicUsize>) -> Said {
+    let (_env, timeline, [mut a, _r]) = timeline::<P, 2>(2, 5, 5);
+    let ticket = give(&timeline, a.owner());
+    let for_reader = Arc::clone(&timeline);
+    let seen = Arc::clone(between);
+    let reader = Shuttle::spawn(move || {
+        let (mut most, mut between) = (5u64, 0u32);
+        for _ in 0..6 {
+            let (v, m) = (for_reader.visible_ts(), for_reader.materialized());
+            if m < most {
+                return Err(format!("M fell from {most} to {m}"));
+            }
+            most = m;
+            if (v, m) == (6, 5) {
+                between += 1;
+            }
+            yield_now::<P>();
+        }
+        if between > 0 {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok::<_, String>(())
+    });
+    let unfinalized = ticket.flipped(&mut a).map_err(text)?;
+    unfinalized.finalized().map_err(text)?;
+    Shuttle::join(reader)?.map_err(text)?;
+    if (timeline.visible_ts(), timeline.materialized()) != (6, 6) {
+        return Err(format!(
+            "at the end visible_ts is {} and M {}",
+            timeline.visible_ts(),
+            timeline.materialized()
+        ));
+    }
+    Ok(())
+}
+
+fn m_forms<P: Primitives>(bounds: Bounds, every: bool) {
+    let between = Arc::new(AtomicUsize::new(0));
+    let for_run = Arc::clone(&between);
+    run("t_m_during_a_flip", bounds, move || {
+        m_during_a_flip::<P>(&for_run)
+    });
+    let between = between.load(Ordering::SeqCst);
+    println!(
+        "t_m_during_a_flip{}: the reader read between the flip and the finalize in {between} schedules",
+        if every { ", every schedule" } else { "" }
+    );
+    assert!(
+        between > 0,
+        "in no schedule did the reader read between the flip and the finalize"
+    );
+}
+
+/// `M` as another thread reads it through a flip and its finalize (mutant LARGE-LATE),
+/// sampled at PCT, depth 3, 1,000 schedules, a fixed seed.
+#[test]
+fn t_m_during_a_flip() {
+    m_forms::<Shuttle>(PCT, false);
+}
+
+/// The every-schedule form of `t_m_during_a_flip`: `Fewer` with `EVERY`; it passes only if
+/// the search ended.
+#[test]
+#[ignore = "every schedule"]
+fn t_m_during_a_flip_every_schedule() {
+    m_forms::<Fewer>(EVERY, true);
 }
