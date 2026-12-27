@@ -1,21 +1,30 @@
 //! Waiting for another transaction (C-T0 §6.3): the wait-for graph, the parking places, the
-//! deadlock search, `lock_timeout`, the cancel flag and the poison's broadcast.
+//! deadlock search, `lock_timeout`, the cancel flag, the poison's broadcast, and the queue of
+//! relation and advisory locks.
 //!
 //! Card B-2b-A builds [`Session::wait_for`], the wait of row locks, prefix ranges and
-//! `wait_for_lockers`. The queues of relation and advisory locks come with card B-2b-B, the lock
-//! tables with B-1b and B-2a.
+//! `wait_for_lockers`. Card B-2b-B builds [`queue`]: the queue of relation and advisory locks
+//! ([`Session::acquire`], [`Session::release`]) over a table of conflicts and a rule that a
+//! test brings. The lock tables themselves come with B-1b and B-2a.
 //!
 //! Invariants owned:
-//! - **I-LIVE**: (a) nobody stays asleep once the one who blocked it has unblocked its waiters;
-//!   (b) one member of a cycle, and one only, gets 40P01; (c) nobody gets it without a cycle of
-//!   current waits; (d) a waiter returns once it is cancelled or its `lock_timeout` has passed,
-//!   and searches once its acquire has waited for `deadlock_timeout`, however often it was woken.
+//! - **I-LIVE**: (a) nobody stays asleep once the one who blocked it has unblocked its waiters
+//!   or, for a request in a queue, once a walk has granted it; (b) one member of a cycle, and
+//!   one only, gets 40P01, a cycle through queues included; (c) nobody gets it without a cycle
+//!   of current waits, the edges a queued request stands for included; (d) a waiter returns
+//!   once it is cancelled or its `lock_timeout` has passed, and searches once its acquire has
+//!   waited for `deadlock_timeout`, however often it was woken; a queued request is granted by
+//!   its look before any of these is answered.
 //! - **I-FAIL-STOP** (docs/S-STORE.md §9.2), this layer's part: every wait has the poison mark in
 //!   its predicate and wakes at the broadcast. A panic under one of this module's mutexes makes
-//!   the mark before the mutex is released, and broadcasts after.
+//!   the mark before the mutex is released, and broadcasts after; so does a panic between a
+//!   walk and the signals of those it granted.
 //!
 //! **Order.** The mutex of the graph and that of a place are leaves: neither is held while
-//! anything else is taken, the other one included.
+//! anything else is taken, the other one included. One exception, for an object that has a
+//! queue (C-T0 §2.6, §6.3 "Queueing"): a table's mutex, then the graph's, in this order and
+//! never two tables'; what holds both may read and change the object's holders and its queue
+//! ([`queue`]'s invariants). The graph's alone still serves a search.
 //!
 //! **A signal is never lost.** Whoever wakes a session sets something that its predicate reads
 //! (its woken flag, its cancel flag, the mark) and then takes the mutex of its place and
