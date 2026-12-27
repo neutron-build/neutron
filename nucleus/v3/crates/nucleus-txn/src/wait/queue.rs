@@ -463,7 +463,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
     /// # Errors
     ///
     /// In this order: the poison's error; what [`Answer::Refuse`] gave; then from the wait, as
-    /// [`Session::wait_queued`] answers. The poison's error and the cancel's error come from
+    /// `Session::wait_queued` answers. The poison's error and the cancel's error come from
     /// stage B of the join, and so may a refusal: a lock that is free, or held already in this
     /// mode, is granted by stage A, which looks at neither the poison mark nor the cancel
     /// flag.
@@ -785,7 +785,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
     }
 
     /// Let go of this transaction's locks on `key` whose modes are in `modes` (C-T0 §6.1
-    /// "Release"). As in [`Session::join`], first under the table's mutex alone if the object
+    /// "Release"). As in `Session::join`, first under the table's mutex alone if the object
     /// has no queue; else under both, where the queue is walked and those who can go now are
     /// granted, and woken once the mutexes are let go. Bumps nothing: B-2a does.
     ///
