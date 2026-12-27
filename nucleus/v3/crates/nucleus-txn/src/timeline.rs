@@ -334,6 +334,47 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
         })
     }
 
+    /// Sleep until `visible_ts ≥ ts`: the wait of a commit for its own visibility (C-T0 §3.4
+    /// I-ACK; S-STORE §9.2 item 3's "commit-ack and visibility waiters"). The wait sleeps in
+    /// the session's own parking place of `wait`, and its predicate is woken or poisoned
+    /// (card B-1c-A, C-5 and rule 3): the poison mark is looked at under the place's mutex, and
+    /// the store's one broadcast reaches the place, so no waiter sleeps through the poison. A
+    /// cancel and the timeouts do not end it: after §3.1 step 1 a commit never aborts. The
+    /// caller holds no latch, pin, room or mutex.
+    ///
+    /// Each turn: the woken flag is cleared under the place's mutex and let go; the mark is
+    /// looked at; under the prefix's mutex, `visible_ts ≥ ts` answers, or the session is
+    /// entered in `waiting`, where whoever advances the prefix past `ts` finds it and names it
+    /// in `to_wake`; then the session sleeps until woken or poisoned, with no look at a cancel
+    /// or a deadline. The flag is cleared before the look, so a signal that comes after the
+    /// look is for this wait; and the look is made under the same mutex as the advance, so a
+    /// signal for an earlier wait is never mistaken for this one.
+    ///
+    /// # Errors
+    /// The poison's error.
+    pub fn wait_visible(&self, session: &mut Session<E, P>, ts: u64) -> Result<(), TxnError> {
+        let waits = &*self.waits;
+        let slot = session.slot();
+        loop {
+            waits.set_woken(slot, false)?;
+            waits.check()?;
+            let reached = {
+                let mut prefix = waits.hold(&self.prefix)?;
+                if self.marks.visible.load() >= ts {
+                    true
+                } else {
+                    // Already there, if a wake without a look brought the session here again.
+                    prefix.waiting.insert((ts, slot));
+                    false
+                }
+            };
+            if reached {
+                return Ok(());
+            }
+            session.park_until_woken()?;
+        }
+    }
+
     /// A commit is done, or flipped: the prefix's step under its mutex, then the signals with
     /// nothing held. The guards are declared `_broadcast` first and then `_mark`, so that they
     /// live until the signals are sent: a panic between the two makes the mark, then the

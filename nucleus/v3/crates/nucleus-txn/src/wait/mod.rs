@@ -428,6 +428,14 @@ impl<E: Env, P: Primitives> Waits<E, P> {
         Ok((place, slot / places))
     }
 
+    /// For tests (card B-1c-A): how often `slot` slept in [`Session::park_until_woken`].
+    #[cfg(test)]
+    pub(crate) fn slept(&self, slot: Slot) -> usize {
+        self.slept
+            .get(slot as usize)
+            .map_or(0, |slept| slept.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// Set a session's woken flag. With `true`, signal it as well.
     pub(crate) fn set_woken(&self, slot: Slot, to: bool) -> Result<(), TxnError> {
         let (place, flag) = self.place(slot)?;
@@ -524,10 +532,6 @@ impl<E: Env, P: Primitives> Session<E, P> {
     }
 
     /// The session's number: its place's, and what a waker names in [`Session::to_wake`].
-    #[expect(
-        dead_code,
-        reason = "card B-1c-A, step 5: the timeline's waits name it"
-    )]
     pub(crate) fn slot(&self) -> Slot {
         self.slot
     }
@@ -713,10 +717,6 @@ impl<E: Env, P: Primitives> Session<E, P> {
     ///
     /// # Errors
     /// The poison's error.
-    #[expect(
-        dead_code,
-        reason = "card B-1c-A, step 5: the timeline's wait calls it"
-    )]
     pub(crate) fn park_until_woken(&self) -> Result<(), TxnError> {
         let waits = &*self.waits;
         let (place, flag) = waits.place(self.slot)?;

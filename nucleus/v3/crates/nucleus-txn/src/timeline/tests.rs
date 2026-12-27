@@ -24,7 +24,7 @@ use crate::wait::tests::{
     EVERY, Fewer, NEVER, PCT, Said, acquire, expect, in_time, ms, run, sessions, text, until_ended,
     waits,
 };
-use crate::wait::{Owner, Session, Waits};
+use crate::wait::{Cancel, Owner, Session, Waits};
 
 /// The cases, over one run of [`the_prefix_is_the_plain_one`], in which a hole stood: a commit
 /// done above `visible_ts`, behind one that was not.
@@ -34,8 +34,9 @@ static UNFINALIZED: AtomicUsize = AtomicUsize::new(0);
 /// The cases in which `W` started above 0 (mutant W-FLOOR-ZERO needs them).
 static FLOORED: AtomicUsize = AtomicUsize::new(0);
 
-/// A timeline at `frontier` for `N` sessions over `places`, and its clock: the marks as `open`
-/// leaves them, the timeline as the commit path makes it after the open.
+/// A timeline at `frontier` for `N` sessions over `places`, with its clock and its pool: the
+/// marks as `open` leaves them, the waits and the timeline as the commit path makes them
+/// after the open.
 #[allow(clippy::type_complexity, reason = "a test's fixture, in one tuple")]
 fn timeline<P: Primitives, const N: usize>(
     places: u32,
@@ -43,15 +44,29 @@ fn timeline<P: Primitives, const N: usize>(
     gc_w: u64,
 ) -> (
     Arc<ModelEnv>,
+    Arc<Pool<<ModelEnv as Env>::File, P>>,
     Arc<Timeline<ModelEnv, P>>,
     [Session<ModelEnv, P>; N],
 ) {
     let env = ModelEnv::new();
-    let waits: Arc<Waits<ModelEnv, P>> = waits(Arc::clone(&env), N as u32, places);
+    let file = Arc::new(env.open("pages", OpenMode::CreateNew).unwrap());
+    let pool = Arc::new(
+        Pool::new_with(
+            file,
+            PoolConfig {
+                frames: 34,
+                page_size: 4096,
+                callers: 1,
+            },
+        )
+        .unwrap(),
+    );
+    let waits: Arc<Waits<ModelEnv, P>> =
+        Waits::new(Arc::clone(&env), Arc::clone(&pool), N as u32, places).unwrap();
     let marks: Arc<Marks<P>> = Marks::new();
     let _ = (marks.frontier())(frontier);
     let timeline = Timeline::new(Arc::clone(&waits), marks, gc_w).unwrap();
-    (env, timeline, sessions(&waits))
+    (env, pool, timeline, sessions(&waits))
 }
 
 /// A pool and its waits, as `wait::tests::waits` makes them, on real threads: the pool is
@@ -532,7 +547,7 @@ fn a_lost_ticket_stops_the_store() {
 /// threads share one), the schedules in which `W` had risen to 6 before the snapshot was
 /// registered: the publisher was through, so nothing was registered when it published.
 fn snap_order<P: Primitives>(rose: &Arc<AtomicUsize>) -> Said {
-    let (_env, timeline, [s, mut w]) = timeline::<P, 2>(1, 5, 5);
+    let (_env, _pool, timeline, [s, mut w]) = timeline::<P, 2>(1, 5, 5);
     let ticket = give(&timeline, s.owner());
     let published = Arc::new(AtomicUsize::new(0));
     let (for_taker_flag, for_publisher_flag) = (Arc::clone(&published), Arc::clone(&published));
@@ -604,7 +619,7 @@ fn t_snap_order_every_schedule() {
 /// and never back. The atomic counts, in plain `std`, the schedules in which the reader read
 /// between the flip and the finalize: `visible_ts` 6 and `M` 5.
 fn m_during_a_flip<P: Primitives>(between: &Arc<AtomicUsize>) -> Said {
-    let (_env, timeline, [mut a, _r]) = timeline::<P, 2>(2, 5, 5);
+    let (_env, _pool, timeline, [mut a, _r]) = timeline::<P, 2>(2, 5, 5);
     let ticket = give(&timeline, a.owner());
     let for_reader = Arc::clone(&timeline);
     let seen = Arc::clone(between);
@@ -669,4 +684,264 @@ fn t_m_during_a_flip() {
 #[ignore = "every schedule"]
 fn t_m_during_a_flip_every_schedule() {
     m_forms::<Fewer>(EVERY, true);
+}
+
+/// The forms of [`t_ack_waits_for_the_prefix`]: who waits, and for what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ack {
+    /// Two threads: `B` does 2 and waits for 2; `A` does 1 later.
+    TwoThreads,
+    /// As that, and `C` waits for 3 in `B`'s parking place: `B`'s signal wakes `C` without a
+    /// grant, and `C` must sleep on until 3 is done.
+    HigherInOnePlace,
+    /// `B` and `C` both wait for 2, in one parking place: one advance wakes them both.
+    BothInOnePlace,
+}
+use Ack::{BothInOnePlace, HigherInOnePlace, TwoThreads};
+
+/// I-ACK's wait and C-VISIBLE-PREFIX (C-T0 §11's `t_ack_after_visible`; I-ACK-PREFIX over
+/// visibility): commits 1 and 2 are given, thread `B` does 2 and waits for 2, and thread `A`
+/// does 1 later. `B` returns only with `visible_ts ≥ 2`, and always returns (mutants
+/// PREFIX-SKIPS-HOLE, WAIT-NO-LOOK, CLEARED-AFTER-LOOK). The atomic counts, in plain `std`
+/// (the harness's model threads share one), the schedules in which `B` slept.
+fn ack_waits<P: Primitives>(form: Ack, slept: &Arc<AtomicUsize>) -> Said {
+    match form {
+        TwoThreads => {
+            let (_env, _pool, timeline, [mut a, mut b]) = timeline::<P, 2>(2, 0, 0);
+            let (first, second) = (give(&timeline, a.owner()), give(&timeline, b.owner()));
+            let (for_b, waits, slot) =
+                (Arc::clone(&timeline), Arc::clone(&timeline.waits), b.slot());
+            let of_b = Shuttle::spawn(move || {
+                second.done(&mut b).map_err(text)?;
+                let waited = for_b.wait_visible(&mut b, 2);
+                Ok::<_, String>((waited, for_b.visible_ts(), b))
+            });
+            // A does 1 later.
+            first.done(&mut a).map_err(text)?;
+            let (waited, visible, _b) = Shuttle::join(of_b)??;
+            expect("B's wait", waited, Ok(()))?;
+            if visible < 2 {
+                return Err(format!("B returned with visible_ts {visible}"));
+            }
+            if waits.slept(slot) > 0 {
+                slept.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        HigherInOnePlace | BothInOnePlace => {
+            let (_env, _pool, timeline, [mut a, mut b, mut c]) = timeline::<P, 3>(1, 0, 0);
+            let (first, second, third) = (
+                give(&timeline, a.owner()),
+                give(&timeline, b.owner()),
+                give(&timeline, c.owner()),
+            );
+            let (waits, slot, c_slot) = (Arc::clone(&timeline.waits), b.slot(), c.slot());
+            let for_b = Arc::clone(&timeline);
+            let of_b = Shuttle::spawn(move || {
+                second.done(&mut b).map_err(text)?;
+                let waited = for_b.wait_visible(&mut b, 2);
+                Ok::<_, String>((waited, for_b.visible_ts(), b))
+            });
+            // Whether 3 was begun before `C` returned: a waiter that came back without a look
+            // may still read a `visible_ts` that rose meanwhile.
+            let third_begun = Arc::new(AtomicUsize::new(0));
+            let (seen, for_c) = (Arc::clone(&third_begun), Arc::clone(&timeline));
+            let for_what = if form == HigherInOnePlace { 3 } else { 2 };
+            let of_c = Shuttle::spawn(move || {
+                let waited = for_c.wait_visible(&mut c, for_what);
+                Ok::<_, String>((waited, seen.load(Ordering::SeqCst), for_c.visible_ts(), c))
+            });
+            if form == HigherInOnePlace {
+                // Until C sleeps, so that `B`'s signal finds it asleep in every schedule: the
+                // case is the wake without a grant. It yields, and this form is sampled only.
+                while waits.slept(c_slot) == 0 {
+                    yield_now::<P>();
+                }
+            }
+            // A does 1: `B`'s signal wakes `C` too, as both sleep in one place.
+            first.done(&mut a).map_err(text)?;
+            if form == HigherInOnePlace {
+                // C is still asleep or back asleep: it can only return once 3 is done.
+                third_begun.store(1, Ordering::SeqCst);
+                third.done(&mut a).map_err(text)?;
+            }
+            let (waited, visible, _b) = Shuttle::join(of_b)??;
+            expect("B's wait", waited, Ok(()))?;
+            if visible < 2 {
+                return Err(format!("B returned with visible_ts {visible}"));
+            }
+            let (waited, begun, visible, _c) = Shuttle::join(of_c)??;
+            expect("C's wait", waited, Ok(()))?;
+            if form == HigherInOnePlace && begun == 0 {
+                return Err("C returned before 3 was done".into());
+            }
+            if visible < for_what {
+                return Err(format!("C returned with visible_ts {visible}"));
+            }
+            if waits.slept(slot) > 0 {
+                slept.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ack_waits_forms<P: Primitives>(bounds: Bounds, every: bool) {
+    // Every form must have reached its case: B slept in some schedule of each.
+    for form in [TwoThreads, HigherInOnePlace, BothInOnePlace] {
+        let slept = Arc::new(AtomicUsize::new(0));
+        let for_run = Arc::clone(&slept);
+        run(
+            &format!("t_ack_waits_for_the_prefix, {form:?}"),
+            bounds,
+            move || ack_waits::<P>(form, &for_run),
+        );
+        let slept = slept.load(Ordering::SeqCst);
+        println!(
+            "t_ack_waits_for_the_prefix, {form:?}{}: B slept in {slept} schedules",
+            if every { ", every schedule" } else { "" }
+        );
+        assert!(slept > 0, "{form:?}: in no schedule did B sleep");
+    }
+}
+
+/// C-T0 §11's `t_ack_after_visible` over the prefix: `B`'s wait for its own commit returns
+/// only once the prefix reached it (I-ACK; I-ACK-PREFIX over visibility). Three forms at PCT,
+/// depth 3, 1,000 schedules, a fixed seed.
+#[test]
+fn t_ack_waits_for_the_prefix() {
+    ack_waits_forms::<Shuttle>(PCT, false);
+}
+
+/// The every-schedule form of `t_ack_waits_for_the_prefix` (ruled 12-26): the two threads
+/// alone, on `Fewer` with `EVERY`. It leaves out the third session of the other two forms,
+/// whose search does not end in the cap: a waiter woken without a grant in one place, and two
+/// waiters for one ts. Both are sampled by the suite's form.
+#[test]
+#[ignore = "every schedule"]
+fn t_ack_waits_for_the_prefix_every_schedule() {
+    let slept = Arc::new(AtomicUsize::new(0));
+    let for_run = Arc::clone(&slept);
+    run("t_ack_waits_for_the_prefix, TwoThreads", EVERY, move || {
+        ack_waits::<Fewer>(TwoThreads, &for_run)
+    });
+    let slept = slept.load(Ordering::SeqCst);
+    println!(
+        "t_ack_waits_for_the_prefix, TwoThreads, every schedule: B slept in {slept} schedules"
+    );
+    assert!(slept > 0, "in no schedule did B sleep");
+}
+
+/// I-ACK: a commit that has its ts never aborts (C-T0 §3.1 "No abort, no skipping"; card
+/// B-1c-A, C-5; mutant CANCEL-ENDS-COMMIT). `B`'s cancel flag is set before it waits, and
+/// the canceller signals it again while it waits (a notify that sets no woken flag): `B`
+/// returns `Ok` once 1 is done, and `check_cancelled` still says so after. The atomic counts,
+/// in plain `std`, the schedules in which `B` slept before `A`'s commit was done.
+fn cancel_does_not_end_a_commit<P: Primitives>(slept: &Arc<AtomicUsize>) -> Said {
+    let (_env, _pool, timeline, [mut a, mut b]) = timeline::<P, 2>(1, 0, 0);
+    let (first, second) = (give(&timeline, a.owner()), give(&timeline, b.owner()));
+    let canceller = b.canceller();
+    // Before: the flag is set.
+    canceller.cancel(Cancel::Request).map_err(text)?;
+    let (for_b, waits, slot) = (Arc::clone(&timeline), Arc::clone(&timeline.waits), b.slot());
+    let of_b = Shuttle::spawn(move || {
+        second.done(&mut b).map_err(text)?;
+        let waited = for_b.wait_visible(&mut b, 2);
+        Ok::<_, String>((waited, b))
+    });
+    // While: a cancel again, which notifies the place and leaves the cause as it was.
+    canceller.cancel(Cancel::StatementTimeout).map_err(text)?;
+    first.done(&mut a).map_err(text)?;
+    let (waited, b) = Shuttle::join(of_b)??;
+    expect("B's wait", waited, Ok(()))?;
+    expect(
+        "B's cancel flag",
+        b.check_cancelled(),
+        Err(TxnError::Canceled(Cancel::Request)),
+    )?;
+    if waits.slept(slot) > 0 {
+        slept.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// A cancel does not end a commit's wait for its visibility (mutant CANCEL-ENDS-COMMIT).
+#[test]
+fn a_cancel_does_not_end_a_commit() {
+    let slept = Arc::new(AtomicUsize::new(0));
+    let for_run = Arc::clone(&slept);
+    run("a_cancel_does_not_end_a_commit", PCT, move || {
+        cancel_does_not_end_a_commit::<Shuttle>(&for_run)
+    });
+    let slept = slept.load(Ordering::SeqCst);
+    println!("a_cancel_does_not_end_a_commit: B slept in {slept} of 1,000 schedules");
+    assert!(slept > 0, "in no schedule did B sleep");
+}
+
+/// One waiter asleep and one beginning, while the test marks and broadcasts: both get the
+/// mark's error (S-STORE §9.2 items 3 and 4; mutant POISON-LOST-WAKEUP).
+fn commit_wait_poison<P: Primitives>() -> Said {
+    let (env, pool, timeline, [a, mut b, mut c]) = timeline::<P, 3>(1, 0, 0);
+    let (first, second, third) = (
+        give(&timeline, a.owner()),
+        give(&timeline, b.owner()),
+        give(&timeline, c.owner()),
+    );
+    // 2 and 3 are done above a hole at 1: nobody's ts is visible.
+    second.done(&mut b).map_err(text)?;
+    third.done(&mut c).map_err(text)?;
+    let (for_b, slot, waits) = (Arc::clone(&timeline), b.slot(), Arc::clone(&timeline.waits));
+    let parked = Shuttle::spawn(move || (for_b.wait_visible(&mut b, 2), b));
+    // Until it sleeps: no spin without a yield, and only under PCT.
+    while waits.slept(slot) == 0 {
+        yield_now::<P>();
+    }
+    let for_c = Arc::clone(&timeline);
+    let beginning = Shuttle::spawn(move || (for_c.wait_visible(&mut c, 3), c));
+    let _ = first;
+    let _ = env;
+    pool.poison().mark(ENGINE_INVARIANT);
+    pool.broadcast();
+    let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+    expect("the parked one", Shuttle::join(parked)?.0, stopped.clone())?;
+    expect("the beginning one", Shuttle::join(beginning)?.0, stopped)
+}
+
+/// C-T0 §6.3's `t_wait_poison` for the wait on `visible_ts`, and `t_poison_wakeup_race`
+/// (POISON-LOST-WAKEUP): under PCT, one waiter asleep and one beginning while the test marks
+/// and broadcasts, both get XX000; on real threads within a time limit, a panic while the
+/// prefix mutex is held gives the waiter XX000.
+#[test]
+fn t_commit_wait_poison() {
+    run("t_commit_wait_poison", PCT, || {
+        commit_wait_poison::<Shuttle>()
+    });
+    in_time("t_commit_wait_poison, a panic under the prefix", || {
+        let (pool, waits) = own_waits(2, 1);
+        let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+        let _ = (marks.frontier())(0);
+        let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+        let [a, mut b] = sessions(&waits);
+        let (first, second) = (give(&timeline, a.owner()), give(&timeline, b.owner()));
+        second.done(&mut b).unwrap();
+        let for_b = Arc::clone(&timeline);
+        let waiter = std::thread::spawn(move || (for_b.wait_visible(&mut b, 2), b));
+        // Until it sleeps. Were it slower than this, it would see the mark before it sleeps,
+        // which a correct build answers in the same way.
+        std::thread::sleep(ms(300));
+        let dies = Arc::clone(&timeline);
+        let died = std::thread::spawn(move || {
+            let _held = dies.waits.hold(&dies.prefix).unwrap();
+            panic!("the test's own, under the prefix mutex");
+        });
+        assert!(died.join().is_err());
+        assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
+        // The broadcast is the panicking thread's, and nobody makes a second one.
+        assert_eq!(
+            (waiter.join().unwrap().0, pool.broadcast_count()),
+            (Err(TxnError::Stopped(ENGINE_INVARIANT)), 1)
+        );
+        // Nothing more is done: the first commit's ticket would stop the store again, which
+        // is no longer anyone's to judge.
+        drop(first);
+    });
 }
