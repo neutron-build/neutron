@@ -2,12 +2,38 @@
 //!
 //! Card B-1a-A builds the write set of a transaction, in memory: [`write_set`]. Card B-2b-A
 //! builds the waits for other transactions, and card B-2b-B the queue of relation and advisory
-//! locks: [`wait`]. Nothing here writes to the WAL or to a tree; the lock tables themselves
-//! come with B-2a.
+//! locks: [`wait`]. Card B-1c-A builds the timeline of a store's commits, [`timeline`]:
+//! timestamps in WAL order, the contiguous visible prefix, `M` for the checkpoints and the
+//! registered snapshots. Nothing here writes to the WAL or to a tree; the lock tables
+//! themselves come with B-2a.
+//!
+//! # Invariants this crate owns
+//!
+//! Each module's header states the ones it keeps and cites the text. By name:
+//! - **C-VISIBLE-PREFIX** (docs/C-T0-txn-protocol.md §3.1 step 3) and **I-M** (§3.5), which is
+//!   I-CKPT-AT-T's `M` (docs/S-STORE.md §13 step 0 takes `T := M`): [`timeline`]'s prefix.
+//! - **I-ACK's wait** (§3.4: COMMIT returns only once `visible_ts ≥ c`):
+//!   [`timeline::Timeline::wait_visible`], in the parking places of [`wait`], with the poison
+//!   mark in its predicate and reached by the one broadcast.
+//! - **I-VIS** (§2.2) and **I-WAL-TS-ORDER** (S-STORE §12.4): the sequencer's section
+//!   ([`timeline::Section`]) and its ticket.
+//! - **I-SNAP-ORDER** (§3.6) and **I-W-FLOOR's bounds** (§3.7): the snapshot registry.
+//! - **I-LIVE** (§6.3) and **I-FAIL-STOP's part** (S-STORE §9.2): [`wait`].
+//! - **I-HALLOWEEN**, **I-KEY-SIZE**, **I-RECORD-FIT** and **I-WS-SPILL's "or an error"**:
+//!   [`write_set`].
+//!
+//! # Order of the mutexes (§2.6 "Short internal mutexes")
+//!
+//! The SSI mutex (a later card), then the sequencer of [`timeline`], then the WAL's two
+//! sections. The graph's mutex and every parking place of [`wait`], and the prefix and the
+//! registry of [`timeline`], are leaves: each is held alone, and nothing of this crate is held
+//! while a record waits for room in the WAL's buffer, nor while a latch, the gate, a stripe or
+//! a table is taken. `Waits::stop` and every signal are made with none held.
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 pub mod error;
+pub mod timeline;
 pub mod wait;
 pub mod write_set;
 

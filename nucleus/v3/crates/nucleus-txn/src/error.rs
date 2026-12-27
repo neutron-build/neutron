@@ -45,6 +45,17 @@ pub enum TxnError {
     /// 25001: the session has a transaction already.
     #[error("there is already a transaction in progress")]
     Begun,
+    /// 72000: a caller-chosen ts does not lie between the published `W` and `visible_ts`
+    /// (C-T0 §3.6; card B-1c-A).
+    #[error("no snapshot at {ts}: it must lie between {low} and {high}")]
+    NoSnapshot {
+        /// The ts asked for.
+        ts: u64,
+        /// The published `W`: nothing below it may be read (I-W-FLOOR).
+        low: u64,
+        /// `visible_ts`.
+        high: u64,
+    },
     /// 40P01: the wait closed a cycle, and this member of it is the one to give way.
     #[error("deadlock detected")]
     Deadlock,
@@ -71,6 +82,7 @@ impl TxnError {
             TxnError::Limits(_) => "22023",
             TxnError::TooManySessions => "53300",
             TxnError::Begun => "25001",
+            TxnError::NoSnapshot { .. } => "72000",
             TxnError::Deadlock => "40P01",
             TxnError::LockTimeout => "55P03",
             TxnError::Canceled(why) => why.sqlstate(),

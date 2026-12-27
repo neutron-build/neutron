@@ -20,6 +20,11 @@
 //!   the mark before the mutex is released, and broadcasts after; so does a panic between a
 //!   walk and the signals of those it granted.
 //!
+//! Card B-1c-A's [`timeline`](crate::timeline) uses the same parking places for a commit's wait
+//! for its visibility (`Session::park_until_woken`: woken or poisoned, no cancel and no
+//! deadline), the same guards for a panic (`MarkOnPanic`, `BroadcastOnPanic`, `Held`) and the
+//! same `stop`, so that it has no joiner and no condition variable of its own.
+//!
 //! **Order.** The mutex of the graph and that of a place are leaves: neither is held while
 //! anything else is taken, the other one included. One exception, for an object that has a
 //! queue (C-T0 §2.6, §6.3 "Queueing"): a table's mutex, then the graph's, in this order and
@@ -35,7 +40,7 @@ mod queue;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -49,7 +54,7 @@ use nucleus_store::poison::ENGINE_INVARIANT;
 use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 
 use crate::TxnError;
-use graph::{Broken, Edge, Graph, Slot};
+use graph::{Broken, Edge, Graph};
 #[cfg(test)]
 use queue::Hooks;
 pub use queue::{Answer, Lock, Mode, Modes, Object, Table};
@@ -110,10 +115,16 @@ pub struct Owner<P: Primitives> {
     /// The wake generation in the upper bits, and 1 in the lowest once the transaction has
     /// ended. One word, so that one read tells both.
     word: AtomicU64<P>,
+    /// The ts of its commit, or 0 (card B-1c-A, C-6): set by the sequencer's section once its
+    /// record is appended, before anything makes that ts visible (C-T0 §3.1 step 1, I-VIS).
+    committed: AtomicU64<P>,
 }
 
 const ENDED: u64 = 1;
 const BUMP: u64 = 2;
+
+/// A session's number, which its transaction has for as long as it lives.
+pub(crate) type Slot = graph::Slot;
 
 /// Somebody to wait for, as it was when its lock was found to be in the way. It must be read
 /// under the mutex that guards that lock (C-T0 §6.3, WAIT-NO-GEN-RECHECK).
@@ -135,6 +146,20 @@ impl<P: Primitives> Owner<P> {
             owner: Arc::clone(self),
             seen,
         })
+    }
+
+    /// The ts at which the transaction committed; `None` until it has, after an abort, and for
+    /// a commit without data layers (C-T0 §3.1 step 0).
+    pub fn commit_ts(&self) -> Option<u64> {
+        let ts = self.committed.load();
+        (ts != 0).then_some(ts)
+    }
+
+    /// The record is appended: from here on the owner is `Committed(ts)` (C-T0 §3.1 step 1).
+    /// It has not ended: its locks count until [`Session::end`], since nothing visible may be
+    /// released before it is (C-COMMIT-ORDER).
+    pub(crate) fn set_committed(&self, ts: u64) {
+        self.committed.store(ts);
     }
 }
 
@@ -204,6 +229,10 @@ pub struct Waits<E: Env, P: Primitives> {
     /// The slots that no session has.
     free: Mutex<P, Vec<Slot>>,
     sessions: u32,
+    /// For tests (card B-1c-A): how often each slot slept in [`Session::park_until_woken`]. A
+    /// plain atomic, and not the sync layer's: it adds no scheduling point.
+    #[cfg(test)]
+    slept: Box<[std::sync::atomic::AtomicUsize]>,
     /// For tests (S-STORE §15): whether a hook is set. A plain atomic, and not the sync
     /// layer's: a hook must not add a scheduling point to the schedules of the tests that set
     /// none.
@@ -216,10 +245,10 @@ pub struct Waits<E: Env, P: Primitives> {
 
 /// The store, if this thread began to panic after the value was made. A guard that is taken
 /// while a panic unwinds guards nothing that the panic can have left half done.
-struct OnPanic<'a, E: Env, P: Primitives>(Option<&'a Waits<E, P>>);
+pub(crate) struct OnPanic<'a, E: Env, P: Primitives>(pub(crate) Option<&'a Waits<E, P>>);
 
 impl<'a, E: Env, P: Primitives> OnPanic<'a, E, P> {
-    fn new(waits: &'a Waits<E, P>) -> Self {
+    pub(crate) fn new(waits: &'a Waits<E, P>) -> Self {
         OnPanic((!std::thread::panicking()).then_some(waits))
     }
 
@@ -231,9 +260,9 @@ impl<'a, E: Env, P: Primitives> OnPanic<'a, E, P> {
 }
 
 /// Makes the mark. It goes before the mutex is released.
-struct MarkOnPanic<'a, E: Env, P: Primitives>(OnPanic<'a, E, P>);
+pub(crate) struct MarkOnPanic<'a, E: Env, P: Primitives>(pub(crate) OnPanic<'a, E, P>);
 /// Broadcasts. It goes after the mutex is released.
-struct BroadcastOnPanic<'a, E: Env, P: Primitives>(OnPanic<'a, E, P>);
+pub(crate) struct BroadcastOnPanic<'a, E: Env, P: Primitives>(pub(crate) OnPanic<'a, E, P>);
 
 impl<E: Env, P: Primitives> Drop for MarkOnPanic<'_, E, P> {
     fn drop(&mut self) {
@@ -252,7 +281,7 @@ impl<E: Env, P: Primitives> Drop for BroadcastOnPanic<'_, E, P> {
 }
 
 /// One of this module's mutexes, held. The fields drop in this order.
-struct Held<'a, E: Env, P: Primitives, T: Send> {
+pub(crate) struct Held<'a, E: Env, P: Primitives, T: Send> {
     mark: MarkOnPanic<'a, E, P>,
     guard: MutexGuard<'a, P, T>,
     broadcast: BroadcastOnPanic<'a, E, P>,
@@ -326,6 +355,10 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             free: Mutex::new((0..sessions).rev().collect()),
             sessions,
             #[cfg(test)]
+            slept: (0..sessions)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+            #[cfg(test)]
             hooked: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             hooks: Mutex::new(Hooks(None, None)),
@@ -347,13 +380,17 @@ impl<E: Env, P: Primitives> Waits<E, P> {
             owner: Arc::new(Owner {
                 slot,
                 word: AtomicU64::new(ENDED),
+                committed: AtomicU64::new(0),
             }),
             to_wake: vec![0; self.sessions.div_ceil(u64::BITS) as usize].into(),
         })
     }
 
     /// Take one of this module's mutexes. The caller holds none of them.
-    fn hold<'a, T: Send>(&'a self, mutex: &'a Mutex<P, T>) -> Result<Held<'a, E, P, T>, TxnError> {
+    pub(crate) fn hold<'a, T: Send>(
+        &'a self,
+        mutex: &'a Mutex<P, T>,
+    ) -> Result<Held<'a, E, P, T>, TxnError> {
         let broadcast = BroadcastOnPanic(OnPanic::new(self));
         let guard = mutex.lock().map_err(|_| self.stop())?;
         Ok(Held {
@@ -364,7 +401,7 @@ impl<E: Env, P: Primitives> Waits<E, P> {
     }
 
     /// The poison's error, after making the mark if nobody has. The caller holds no mutex.
-    fn stop(&self) -> TxnError {
+    pub(crate) fn stop(&self) -> TxnError {
         let poison = self.pool.poison();
         if poison.mark(ENGINE_INVARIANT) {
             self.pool.broadcast();
@@ -372,7 +409,8 @@ impl<E: Env, P: Primitives> Waits<E, P> {
         TxnError::Stopped(poison.class().unwrap_or(ENGINE_INVARIANT))
     }
 
-    fn check(&self) -> Result<(), TxnError> {
+    /// The poison's error, if the store has stopped (S-STORE §9.2 item 2).
+    pub(crate) fn check(&self) -> Result<(), TxnError> {
         let class = self.pool.poison().class();
         class.map_or(Ok(()), |c| Err(TxnError::Stopped(c)))
     }
@@ -395,8 +433,16 @@ impl<E: Env, P: Primitives> Waits<E, P> {
         Ok((place, slot / places))
     }
 
+    /// For tests (card B-1c-A): how often `slot` slept in [`Session::park_until_woken`].
+    #[cfg(test)]
+    pub(crate) fn slept(&self, slot: Slot) -> usize {
+        self.slept
+            .get(slot as usize)
+            .map_or(0, |slept| slept.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// Set a session's woken flag. With `true`, signal it as well.
-    fn set_woken(&self, slot: Slot, to: bool) -> Result<(), TxnError> {
+    pub(crate) fn set_woken(&self, slot: Slot, to: bool) -> Result<(), TxnError> {
         let (place, flag) = self.place(slot)?;
         let mut woken = self.hold(&place.woken)?;
         if let Some(woken) = woken.get_mut(flag) {
@@ -412,7 +458,7 @@ impl<E: Env, P: Primitives> Waits<E, P> {
 
 /// Note in `to_wake` that `waiter` is to be woken: one bit for each slot, as [`Session`] keeps
 /// them. Whoever filled `to_wake` under its mutex calls [`Session::signal`] once it is let go.
-fn wake(to_wake: &mut Box<[u64]>, waiter: Slot) {
+pub(crate) fn wake(to_wake: &mut [u64], waiter: Slot) {
     if let Some(word) = to_wake.get_mut((waiter / u64::BITS) as usize) {
         *word |= 1 << (waiter % u64::BITS);
     }
@@ -480,6 +526,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
         self.owner = Arc::new(Owner {
             slot: self.slot,
             word: AtomicU64::new(0),
+            committed: AtomicU64::new(0),
         });
         Ok(&self.owner)
     }
@@ -487,6 +534,22 @@ impl<E: Env, P: Primitives> Session<E, P> {
     /// The session's transaction, or its last one, which has ended.
     pub fn owner(&self) -> &Arc<Owner<P>> {
         &self.owner
+    }
+
+    /// The session's number: its place's, and what a waker names in [`Session::to_wake`].
+    pub(crate) fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    /// The bits of those whom the caller has to wake, one for each slot (C-T0 §6.3 "Waking",
+    /// "The releaser grants"). Whoever sets them under a mutex calls [`Session::signal`] once it
+    /// has let go of every mutex. The name is the field's, not a conversion.
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "the card's name for the field's bits"
+    )]
+    pub(crate) fn to_wake(&mut self) -> &mut [u64] {
+        &mut self.to_wake
     }
 
     /// The transaction let go of something and lives on: wake those who wait for it, so that
@@ -532,7 +595,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
     ///
     /// # Errors
     /// The poison's error.
-    fn signal(&mut self) -> Result<(), TxnError> {
+    pub(crate) fn signal(&mut self) -> Result<(), TxnError> {
         let Session { waits, to_wake, .. } = self;
         for (n, word) in to_wake.iter_mut().enumerate() {
             while *word != 0 {
@@ -648,6 +711,29 @@ impl<E: Env, P: Primitives> Session<E, P> {
             }
         }
         Ok(false)
+    }
+
+    /// Sleep until woken, or until the store stops (card B-1c-A: the wait of a commit for
+    /// `visible_ts`, C-T0 §3.4). Under the place's mutex, it returns if the woken flag is set
+    /// or the store is marked, and otherwise sleeps untimed; the flag is what [`Self::signal`]
+    /// sets, and the poison's broadcast reaches the place (S-STORE §9.2 items 3 and 4). No
+    /// cancel and no deadline end it: after §3.1 step 1 a commit never aborts. The caller holds
+    /// no latch, pin, room or mutex.
+    ///
+    /// # Errors
+    /// The poison's error.
+    pub(crate) fn park_until_woken(&self) -> Result<(), TxnError> {
+        let waits = &*self.waits;
+        let (place, flag) = waits.place(self.slot)?;
+        let mut woken = waits.hold(&place.woken)?;
+        while woken.get(flag).is_none_or(|w| !*w) && waits.check().is_ok() {
+            #[cfg(test)]
+            if let Some(slept) = waits.slept.get(self.slot as usize) {
+                slept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            woken = woken.sleep(&place.signal, None).map_err(|_| waits.stop())?;
+        }
+        waits.check()
     }
 
     /// Park until the wait is over (`false`) or the search is due (`true`).
