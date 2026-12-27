@@ -15,7 +15,7 @@ use nucleus_store::buf::{Pool, PoolConfig};
 use nucleus_store::poison::ENGINE_INVARIANT;
 use nucleus_store::sync::{Primitives, StdPrimitives};
 use nucleus_store_testkit::clock::ModelEnv;
-use nucleus_store_testkit::{Bounds, EXHAUSTIVE, Harness, Shuttle};
+use nucleus_store_testkit::{Bounds, EXHAUSTIVE, Harness, Shuttle, census};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, RngSeed, TestRunner};
 
@@ -2311,4 +2311,199 @@ fn t_every_way_out() {
         });
     }
     in_time("t_every_way_out, a refused charge", refused_charges);
+}
+
+/// The sizes the card's prices rest on (card B-1b-A "Memory"): on a 64-bit host an `Entry`, a
+/// `Holders` and a `Held` are 32 bytes each, so an entry pays 176 bytes and a lock on a 40-byte
+/// key 216, beside its 32-byte record. R-1-memory counts a lock entry as 128 (C-T0 §6.1).
+#[test]
+fn the_sizes_the_prices_rest_on() {
+    let entry = super::Tree::<StdPrimitives>::ENTRY;
+    println!(
+        "sizes: Entry {} bytes, Holders {} bytes, Held {} bytes, Blocker {} bytes, a tree's table {TREE} bytes; a lock on a 40-byte key {} bytes and its {}-byte record",
+        size_of::<Entry<StdPrimitives>>(),
+        size_of::<Holders<StdPrimitives>>(),
+        size_of::<super::Held>(),
+        size_of::<crate::wait::Blocker<StdPrimitives>>(),
+        entry + 40,
+        size_of::<super::Held>(),
+    );
+    assert_eq!(
+        entry,
+        3 * size_of::<(Arc<[u8]>, Holders<StdPrimitives>)>() + 32
+    );
+    if size_of::<usize>() == 8 {
+        assert_eq!(
+            (
+                size_of::<Entry<StdPrimitives>>(),
+                size_of::<Holders<StdPrimitives>>(),
+                size_of::<super::Held>()
+            ),
+            (32, 32, 32)
+        );
+        assert_eq!(entry, 176);
+        assert_eq!(entry + 40, 216);
+    }
+}
+
+/// A measurement (card B-1b-A, L-1: what a hot table costs is UNMEASURED): 1, 2, 4 and 8 real
+/// threads, each locking its own 50,000 keys with NOWAIT, all in one tree, so on one shard and
+/// one partition, and then in one tree each; it prints acquires per second and judges nothing.
+/// Run it with `--ignored --nocapture`. A timing on a shared host is not evidence (COMMON).
+#[test]
+#[ignore = "a measurement"]
+fn contention() {
+    const KEYS: usize = 50_000;
+    for threads in [1usize, 2, 4, 8] {
+        for one_tree in [true, false] {
+            let waits: Arc<Waits<MemEnv, StdPrimitives>> =
+                waits(Arc::new(MemEnv::new(7)), threads as u32, 4);
+            let table = RowLocks::new(Arc::clone(&waits));
+            let begun = Instant::now();
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (table, waits) = (Arc::clone(&table), Arc::clone(&waits));
+                    std::thread::spawn(move || {
+                        let mut session = waits.session().unwrap();
+                        session.begin().unwrap();
+                        let account: Arc<dyn Account> = Capped::new(usize::MAX, None);
+                        let mut locks = TxnLocks::new(&table, session.owner(), &account);
+                        let mut acquire = acquire(None, NEVER);
+                        for i in 0..KEYS {
+                            let key = [
+                                t as u8,
+                                (i >> 24) as u8,
+                                (i >> 16) as u8,
+                                (i >> 8) as u8,
+                                i as u8,
+                            ];
+                            let want = Want {
+                                tree: if one_tree { 1 } else { t as u64 + 1 },
+                                key: &key,
+                                mode: U,
+                                seq: 1,
+                                writes: false,
+                            };
+                            match locks.acquire(
+                                &mut session,
+                                want,
+                                Otherwise::NoWait,
+                                &mut acquire,
+                                |_| Ok(()),
+                            ) {
+                                Ok(Got::Held(taken)) => drop(taken),
+                                other => panic!("a free key was not granted: {other:?}"),
+                            }
+                        }
+                        session.end().unwrap();
+                        locks.purge().unwrap();
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            let secs = begun.elapsed().as_secs_f64();
+            let n = (KEYS * threads) as f64;
+            println!(
+                "contention: {threads} threads, {}: {:.0} acquires per second ({:.2} us each; {} acquires in {:.2} s)",
+                if one_tree {
+                    "one tree"
+                } else {
+                    "one tree each"
+                },
+                n / secs,
+                secs / n * 1e6,
+                KEYS * threads,
+                secs
+            );
+        }
+    }
+}
+
+/// One sampled form of the suite, as a body.
+type Form = Box<dyn Fn() -> Said + Send + Sync>;
+
+/// A place for `two_holders` to count into.
+static MORE: AtomicUsize = AtomicUsize::new(0);
+
+/// A measurement for a mutant run (card B-1b-A, "RESULT must say": for PCT, its share of
+/// 1,000): each form the suite samples, over `census`, which runs all 1,000 executions and
+/// counts the failing ones by class. In a correct build every line says 0 of 1,000. Run it
+/// with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn shares_of_the_sampled_forms() {
+    let forms: Vec<(&str, Form)> = vec![
+        (
+            "t_trees_come_and_go (a)",
+            Box::new(|| trees_come_and_go::<Shuttle>(Shape::PurgeBesideTake)),
+        ),
+        (
+            "t_trees_come_and_go (b)",
+            Box::new(|| trees_come_and_go::<Shuttle>(Shape::TwoPurgeTogether)),
+        ),
+        (
+            "t_purge_beside_an_acquire",
+            Box::new(purge_beside_an_acquire::<Shuttle>),
+        ),
+        (
+            "t_acquire_waits",
+            Box::new(|| acquire_waits::<Shuttle>(Holder::Open)),
+        ),
+        (
+            "t_acquire_waits, Committed",
+            Box::new(|| acquire_waits::<Shuttle>(Holder::Committed)),
+        ),
+        (
+            "t_acquire_waits, end and purge",
+            Box::new(|| acquire_waits::<Shuttle>(Holder::EndsAndPurges)),
+        ),
+        (
+            "t_two_holders, 2",
+            Box::new(|| two_holders::<Shuttle>(2, &MORE)),
+        ),
+        (
+            "t_two_holders, 3",
+            Box::new(|| two_holders::<Shuttle>(3, &MORE)),
+        ),
+        (
+            "t_a_cycle_through_the_second_holder",
+            Box::new(a_cycle_through_the_second_holder::<Shuttle>),
+        ),
+        (
+            "t_gated_xx001_poisons_lock_waiter",
+            Box::new(poisoned_lock_waiters::<Shuttle>),
+        ),
+        ("t_undo_wakes", Box::new(|| undo_wakes::<Shuttle>(true))),
+        (
+            "t_rollback_wakes",
+            Box::new(|| rollback_wakes::<Shuttle>(true)),
+        ),
+        (
+            "t_every_way_out, Deadlock",
+            Box::new(|| way_out::<Shuttle>(Way::Deadlock)),
+        ),
+        (
+            "t_every_way_out, Poison",
+            Box::new(|| way_out::<Shuttle>(Way::Poison)),
+        ),
+    ];
+    println!("shares of the sampled forms at PCT, 1,000 schedules each:");
+    for (name, body) in forms {
+        let body: Arc<dyn Fn() -> Said + Send + Sync> = Arc::from(body);
+        let for_run = Arc::clone(&body);
+        let count =
+            census(PCT, move || for_run()).unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        println!(
+            "share: {name}: {} of {} fail (violation {}, deadlock {}, step_limit {}, panic {}), meets the 5% share: {}",
+            count.failing,
+            count.executions,
+            count.violation,
+            count.deadlock,
+            count.step_limit,
+            count.panic,
+            count.meets_share()
+        );
+    }
 }

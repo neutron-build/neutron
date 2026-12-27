@@ -1,9 +1,63 @@
 //! The table of row locks (card B-1b-A): for each key of a tree, who holds it, in which of the
-//! four modes, and the seq at which each mode and the data flag was first held. C-T0 §2.2 "Lock
-//! table", §5.1 "Undo-acquire", §5.5 step 3 and §6.1 "Modes, conflicts, release" are its text.
+//! four modes, and the seq at which each mode and the data flag was first held; and the locks of
+//! one transaction, how it acquires, lets go, rolls back and purges. All of it is in memory. C-T0
+//! §2.2 "Lock table", §5.1 "The loop" and "Undo-acquire", §5.5 step 3, §6.1 "Modes, conflicts,
+//! release" and §6.3 "Waiting" are its text.
 //!
-//! Card B-1b-B puts the runs of an escalation beside a tree's keys, B-2a the relation and advisory
-//! locks, B-2c the look for data holders, and B-1c-C the operations' own rules.
+//! Card B-1b-B puts the runs of an escalation beside a tree's keys, B-2a the relation and
+//! advisory locks, B-2c the look for data holders, and B-1c-C the operations' own rules (40001,
+//! 23505, EvalPlanQual).
+//!
+//! # Invariants this module owns
+//!
+//! - **I-LOCK** (C-T0 §2.2): no two live holders hold conflicting modes on one key. A look
+//!   counts only live entries, each by one read of its owner's word where the entry stands (§2.2
+//!   "a committed owner that is not yet released is a live holder"; never `has_ended` and then
+//!   `blocker`), and a mode its own entry covers is granted without a look at others, since a
+//!   transaction's own modes never conflict (§6.1). A free lock is granted with no look at the
+//!   poison mark or the cancel flag.
+//! - **An ended owner is free** (§2.2; §3.3 "Purge"): its entry conflicts with nothing, the
+//!   next acquirer that adds an entry to the key replaces the ended ones, and a purge takes out
+//!   only what is its owner's, by the owner's pointer and never by the key alone.
+//! - **The wake rule** (§6.3 "The wake generation", §5.5 "Waking"; the card's rule 2): whoever
+//!   weakens or removes a live owner's entry does so under the entry's partition mutex, lets go,
+//!   and only then bumps and wakes. A blocker's word is read under the mutex where its entry
+//!   stands, so `Session::wait_for` finds either a changed word or puts in an edge whose
+//!   removal that bump's walk sees. A rollback or an undo that released nothing bumps nothing.
+//!   Nothing seen under a mutex counts once it is let go: after `More`, after `busy` and after a
+//!   wait the acquire makes a whole new look (the card's rule 1).
+//! - **First seqs** (§5.5; card B-1b-A L-4, L-5): an entry keeps the first seq of each of its
+//!   modes and of its data flag, the lower one when a seq comes again, and [`TxnLocks::rollback_to`]
+//!   lets go of exactly what was first held at `seq ≥ s`, of every mode and of the data flag,
+//!   asking nothing of the layers. So an UPDATE that has pushed no layer yet keeps the lock its
+//!   BEFORE trigger's rollback would otherwise take (§5.5 "Why step 3 does not ask the layers").
+//! - **Undo-acquire** (§5.1; L-8): an operation that ends with no write and no lock gets back
+//!   what its acquire changed, unless the transaction has used the key since.
+//! - **Memory** (§6.1 "Memory"; L-6, L-7, the card's rule 5): every charge is made outside the
+//!   mutexes, and every price that was not used goes back on every way out. Each entry pays as
+//!   if it were alone on its key, so a holder that leaves never leaves a debt; a tree's table
+//!   stays in the transaction's list, and paid for, until its purge, whatever its acquires
+//!   answered; after the purge the account is where it was, but for the lists' buffers, which go
+//!   with the [`TxnLocks`].
+//! - **The directory's count** (L-3; the card's rule 4): a tree's `Arc` is cloned only under its
+//!   shard's mutex and leaves a transaction's list under it, so a purge that finds two holders
+//!   there, the directory's and its own clone, is the last, and takes the tree out.
+//! - **A live owner's locks stay** (L-12): a purge before the end, and a [`TxnLocks`] dropped
+//!   with its entries while its owner lives, stop the store, since without them its writes
+//!   would have no lock.
+//!
+//! # Order of the mutexes (C-T0 §2.6 "Short internal mutexes")
+//!
+//! A shard of the directory and the partition of a tree are each held alone: never two of them,
+//! and neither with the graph's or a parking place's, nor while room is waited for or a
+//!   transaction. `Tree::partition` is the one place a partition's mutex is taken and
+//!   `RowLocks::shard` the one place a shard's is. Under them only an owner's word is read, an
+//!   atomic: nothing is charged, stopped, asked (`busy`) or woken under them, and a `Broken`
+//!   state lets go first and stops the store after. The graph's mutex and a place's are taken by
+//!   `wait` with none of this module's held. A panic under one of them makes the mark before it
+//!   is let go and broadcasts after, through `wait`'s guard. A commit takes nothing here but
+//!   `purge`: the owner's end is one bump and one walk over the waiters, and the purge, which
+//!   follows the wake, holds each key's partition once, shortly, and nobody waits for it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
