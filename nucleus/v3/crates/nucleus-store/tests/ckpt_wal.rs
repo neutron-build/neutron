@@ -711,7 +711,8 @@ fn rest_of_a_step(begins: &[&'static str]) -> bool {
         && matches!(rest, [] | ["write_at"] | ["sync_data"])
 }
 
-/// Writes begun after the failure, with the store not stopped.
+/// Writes whose beginning was noted after the failure, with the store not
+/// stopped when they began.
 fn fresh(ops: &[Did]) -> usize {
     let at = ops
         .iter()

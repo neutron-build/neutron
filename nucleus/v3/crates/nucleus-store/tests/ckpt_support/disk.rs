@@ -101,9 +101,8 @@ struct Log {
     during: Vec<(When, Box<dyn FnOnce() + Send>)>,
     /// Called inside each call that acts.
     pause: Option<fn()>,
-    /// Whether each call that acts notes its beginning, and what tells
-    /// whether the store has stopped then ([`LogEnv::begins`]).
-    begins: bool,
+    /// What tells whether the store has stopped, once each call that acts is
+    /// to note its beginning ([`LogEnv::begins`]).
     stopped: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Runs on the thread of the call that failed, once the failure is in the
     /// log ([`LogEnv::after_failure`]).
@@ -136,17 +135,20 @@ pub struct LogFile {
 /// Count a call, run what the test placed in it, and fail it if it is the one.
 /// The answer is the length of the log when it began.
 fn enter(log: &Mutex<Log>, op: &'static str, acts: bool) -> Result<usize, EnvError> {
-    // The beginning of a call that acts, for a test that judges by it. Asked
-    // before the log is taken: the answer may wait for a lock of the store's.
-    let stopped = acts.then(|| {
-        let l = lock(log);
-        l.begins.then(|| l.stopped.clone()).flatten()
-    });
-    if let Some(stopped) = stopped.flatten() {
+    // The beginning of a call that acts, for a test that judges by it. The
+    // answer is taken before the log is, and with nothing held: it may wait
+    // for a lock of the store's, or drop the store. Another thread's entry may
+    // lie between the answer and the note, so a note is true to the moment
+    // its call began, not to its place in the log.
+    let stopped = acts
+        .then(|| lock(log).stopped.clone())
+        .flatten()
+        .map(|stopped| stopped());
+    if let Some(stopped) = stopped {
         let thread = std::thread::current().id();
         lock(log)
             .ops
-            .push(Op::Note(Note::Began(op, stopped(), thread)));
+            .push(Op::Note(Note::Began(op, stopped, thread)));
     }
     let (from, n, of, run, pause) = {
         let mut l = lock(log);
@@ -243,11 +245,10 @@ impl LogEnv {
     /// the failure by what was begun once the store had stopped, not by where
     /// a call ended in the log: a call the failure overtook ends after it, and
     /// until the failing thread has stopped the store, others may still begin
-    /// calls.
+    /// calls. `stopped` is asked with nothing of the log's held, by the thread
+    /// that makes the call.
     pub fn begins(&self, stopped: impl Fn() -> bool + Send + Sync + 'static) {
-        let mut l = lock(&self.log);
-        l.begins = true;
-        l.stopped = Some(Arc::new(stopped));
+        lock(&self.log).stopped = Some(Arc::new(stopped));
     }
 
     /// Run `f` on the thread of the call that is made to fail, after the
