@@ -1146,7 +1146,8 @@ where
     /// syncs come before the `Close` as they come before any first write (§12.5).
     ///
     /// The caller has ended whatever appends. An append that comes all the same is
-    /// before the `Close` or refused.
+    /// before the `Close` or refused. A [`Room`] that is still held is not waited
+    /// for, and its append is refused.
     ///
     /// # Errors
     /// The stop or the store's mark, and then no `Close` is written; a failure of

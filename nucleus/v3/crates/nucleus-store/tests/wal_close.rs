@@ -248,6 +248,29 @@ fn t_wal_close() {
     assert_eq!(looks, 3 * (5 * 4 * 2 + 1));
 }
 
+/// Two rooms (card T-0) held over a clean close: it waits for neither, and what they
+/// were given for never comes behind it.
+#[test]
+fn a_room_held_over_the_close() {
+    let l = life(&[200, 200], Did::Commit, 1);
+    let admit = |n| {
+        let txn = TxnId { boot: BOOT, n };
+        let body = body(Did::Commit, 150);
+        l.writer.admit(&Record { txn, body }).unwrap()
+    };
+    let (one, two) = (admit(2), admit(3));
+    assert_eq!(l.writer.close().unwrap(), Some(l.end));
+    let closed = l.disk.snapshot();
+    let ts = l.commits + 1;
+    let e = l.writer.append_admitted(one, || Ok(ts)).unwrap_err();
+    assert!(matches!(&e, StoreError::Invalid(s) if s.contains("clean close")));
+    drop(two);
+    assert_eq!(l.writer.position().unwrap(), l.end);
+    assert_eq!(l.disk.snapshot(), closed);
+    let p = whole(&l.disk, &meta0(), &[0]);
+    assert_eq!((p.end, p.frontier()), (l.end, l.commits));
+}
+
 fn disk_with(files: &ckpt_support::disk::Files) -> Disk {
     let mut files = files.clone();
     // A valid end at a segment's start leaves no file for it.
