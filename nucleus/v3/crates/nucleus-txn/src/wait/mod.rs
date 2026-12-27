@@ -239,10 +239,13 @@ impl<E: Env, P: Primitives, T: Send> DerefMut for Held<'_, E, P, T> {
 impl<E: Env, P: Primitives, T: Send> Held<'_, E, P, T> {
     /// Sleep under this mutex until somebody notifies, or for at most `left`.
     fn sleep(self, signal: &Condvar<P>, left: Option<Duration>) -> Result<Self, StoreError> {
+        // Bound in the reverse of `Held`'s order. Locals drop in the reverse of theirs, so the
+        // mark goes before the broadcast here as the struct's own drops do, if the wait itself
+        // panics; the guard is the wait's by then, and is let go there.
         let Held {
-            mark,
-            guard,
             broadcast,
+            guard,
+            mark,
         } = self;
         let guard = match left {
             None => signal.wait(guard)?,
