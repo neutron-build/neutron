@@ -27,7 +27,7 @@ use crate::wait::tests::{
     EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, ms, run, sessions, step, text,
     waits,
 };
-use crate::wait::{Cancel, Owner, Session, Waits};
+use crate::wait::{Blocker, Cancel, Owner, Session, Waits};
 use crate::write_set::{Change, Exclusive};
 
 const KS: RowMode = RowMode::KeyShare;
@@ -918,8 +918,8 @@ fn t_gated_xx001_poisons_lock_waiter() {
     in_time(
         "t_gated_xx001_poisons_lock_waiter, a panic under a partition's mutex",
         || {
-            let (pool, waits, [h, w], table) =
-                rig::<MemEnv, StdPrimitives, 2>(Arc::new(MemEnv::new(7)), 1);
+            let (pool, waits, [h, w, c], table) =
+                rig::<MemEnv, StdPrimitives, 3>(Arc::new(MemEnv::new(7)), 1);
             let mut h = Txn::new(h, &table, BIG);
             h.take(1, b"k", U, 1);
             // The tree's partition, as the directory holds it.
@@ -951,6 +951,22 @@ fn t_gated_xx001_poisons_lock_waiter() {
             );
             assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
             // One broadcast, the panicking thread's.
+            assert_eq!(pool.broadcast_count(), 1);
+            // A look that finds the partition's mutex poisoned answers the poison's error and
+            // gives the price back (the card's rule 5): the tree stays in the asker's list, and
+            // it has no entry.
+            let mut c = Txn::new(c, &table, BIG);
+            let want = c.want(1, b"k", U, 1);
+            let got = c.locks.acquire(
+                &mut c.session,
+                want,
+                Otherwise::NoWait,
+                &mut acquire(None, NEVER),
+                |_| Ok(()),
+            );
+            assert_eq!(got.err(), Some(TxnError::Stopped(ENGINE_INVARIANT)));
+            assert_eq!(c.locks.account(), TREE);
+            assert!(c.locks.held.is_empty());
             assert_eq!(pool.broadcast_count(), 1);
         },
     );
@@ -999,32 +1015,16 @@ fn undo_wakes<P: Primitives>(parked: bool) -> Said {
     Ok(())
 }
 
-/// One thread, for `undo`: an acquire that changed nothing leaves the wake generation as it was,
-/// so a waiter that read the holder's word before the undo still sleeps on it (mutant
-/// UNDO-BUMPS-UNCHANGED: the word is bumped, the waiter returns at once, nothing registers on the
-/// clock, and the harness reports a deadlock); the undo of a strengthening gives the old mode
-/// back; and the undo after a second use of the key keeps the lock (mutant UNDO-IGNORES-USES:
-/// the lock goes). The record of an acquisition that was undone goes with it, and the undo of a
-/// receipt whose entry is gone changes nothing and bumps nothing.
-fn undo_one_thread<P: Primitives>() -> Said {
-    let env = ModelEnv::new();
-    let (_pool, _waits, [h, o, w], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 3);
-    let mut h = Txn::new(h, &table, BIG);
-    let owner_of_h = Arc::clone(h.session.owner());
-    // (a) An acquire that changed nothing: one record, since the second acquire noted none.
-    h.take(1, b"a", U, 1);
-    let again = h.take(1, b"a", U, 2);
-    assert_eq!(h.locks.held.len(), 1);
-    // The word a waiter would read now.
-    let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
-    h.locks.undo(&mut h.session, again).map_err(text)?;
-    assert_eq!(held_of(&table, 1, b"a", &owner_of_h), Some(U as u8));
-    assert_eq!(h.locks.account(), TREE + super::Tree::<P>::ENTRY + 1);
-    // A wait on the holder sleeps: the word still stands.
-    let mut w = Txn::new(w, &table, BIG);
-    let canceller = w.session.canceller();
+/// A wait of `w` on `blocker`, a word read before: it must sleep, since the word still stands.
+/// The waiter is cancelled and the session comes back.
+fn sleeps_on<P: Primitives>(
+    env: &ModelEnv,
+    blocker: Blocker<P>,
+    mut w: Session<ModelEnv, P>,
+) -> Result<Session<ModelEnv, P>, String> {
+    let canceller = w.canceller();
     let waiting = Shuttle::spawn(move || {
-        let waited = w.session.wait_for(&mut acquire(None, NEVER), &[blocker]);
+        let waited = w.wait_for(&mut acquire(None, NEVER), &[blocker]);
         (waited, w)
     });
     env.await_waiting(1)?;
@@ -1035,7 +1035,35 @@ fn undo_one_thread<P: Primitives>() -> Said {
         waited,
         Err(TxnError::Canceled(Cancel::Request)),
     )?;
-    w.session.clear_cancelled();
+    w.clear_cancelled();
+    Ok(w)
+}
+
+/// One thread, for `undo`: an acquire that changed nothing leaves the wake generation as it was,
+/// so a waiter that read the holder's word before the undo still sleeps on it (mutant
+/// UNDO-BUMPS-UNCHANGED: the word is bumped, the waiter returns at once, nothing registers on the
+/// clock, and the harness reports a deadlock); the undo of a strengthening gives the old mode
+/// back; and the undo after a second use of the key keeps the lock (mutant UNDO-IGNORES-USES:
+/// the lock goes), and bumps nothing then either. The record of an acquisition that was undone
+/// goes with it, and the undo of a receipt whose entry is gone changes nothing and bumps
+/// nothing. Sampled: its waits keep its search of every schedule from ending in the cap.
+fn undo_one_thread<P: Primitives>() -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, o, w], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 3);
+    let mut h = Txn::new(h, &table, BIG);
+    let owner_of_h = Arc::clone(h.session.owner());
+    let mut w = w;
+    // (a) An acquire that changed nothing: one record, since the second acquire noted none.
+    h.take(1, b"a", U, 1);
+    let again = h.take(1, b"a", U, 2);
+    assert_eq!(h.locks.held.len(), 1);
+    // The word a waiter would read now.
+    let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
+    h.locks.undo(&mut h.session, again).map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"a", &owner_of_h), Some(U as u8));
+    assert_eq!(h.locks.account(), TREE + super::Tree::<P>::ENTRY + 1);
+    // The word still stands: a wait on the holder sleeps.
+    w = sleeps_on(&env, blocker, w)?;
     // (b) The undo of a strengthening gives the old mode back, and the record of the
     // acquisition that was undone goes.
     h.take(1, b"b", KS, 1);
@@ -1047,12 +1075,14 @@ fn undo_one_thread<P: Primitives>() -> Said {
     assert!(o.refused(1, b"b", U, 1), "KEY SHARE is held");
     o.take(1, b"b", NKU, 1);
     assert_eq!(held_of(&table, 1, b"b", o.session.owner()), Some(NKU as u8));
-    // (c) The undo after a second use of the key keeps the lock (card B-1b-A, L-8).
+    // (c) The undo after a second use of the key keeps the lock (card B-1b-A, L-8), and the
+    // word read before it still stands.
     let used = h.take(1, b"c", U, 1);
     h.take(1, b"c", U, 2);
     assert_eq!(h.locks.held.len(), 3, "a re-take notes no record");
     let later = h.take(1, b"c", S, 3);
     assert_eq!(h.locks.held.len(), 4);
+    let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
     h.locks.undo(&mut h.session, used).map_err(text)?;
     assert_eq!(
         held_of(&table, 1, b"c", &owner_of_h),
@@ -1060,6 +1090,7 @@ fn undo_one_thread<P: Primitives>() -> Said {
     );
     assert_eq!(h.locks.held.len(), 4, "a kept entry keeps its records");
     assert!(o.refused(1, b"c", KS, 1));
+    w = sleeps_on(&env, blocker, w)?;
     // The undo of the last acquire, with no use since, restores what the use before left.
     h.locks.undo(&mut h.session, later).map_err(text)?;
     assert_eq!(held_of(&table, 1, b"c", &owner_of_h), Some(U as u8));
@@ -1076,20 +1107,7 @@ fn undo_one_thread<P: Primitives>() -> Said {
     let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
     h.locks.undo(&mut h.session, stale).map_err(text)?;
     assert_eq!(held_of(&table, 1, b"d", &owner_of_h), None);
-    let mut w = w;
-    let canceller = w.session.canceller();
-    let waiting = Shuttle::spawn(move || {
-        let waited = w.session.wait_for(&mut acquire(None, NEVER), &[blocker]);
-        (waited, w)
-    });
-    env.await_waiting(1)?;
-    canceller.cancel(Cancel::Request).map_err(text)?;
-    let (waited, _w) = Shuttle::join(waiting)?;
-    expect(
-        "the waiter",
-        waited,
-        Err(TxnError::Canceled(Cancel::Request)),
-    )?;
+    sleeps_on(&env, blocker, w)?;
     Ok(())
 }
 
