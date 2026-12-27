@@ -1,11 +1,13 @@
 //! `nucleus-txn`: the transaction layer of Nucleus v3 (docs/C-T0-txn-protocol.md, PLAN-v3 §3.4).
 //!
-//! Card B-1a-A builds the write set of a transaction, in memory: [`write_set`]. Nothing here
-//! writes to the WAL or to a tree, takes a lock or waits.
+//! Card B-1a-A builds the write set of a transaction, in memory: [`write_set`]. Card B-2b-A
+//! builds the waits for other transactions: [`wait`]. Nothing here writes to the WAL or to a
+//! tree, or has a lock table yet.
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 pub mod error;
+pub mod wait;
 pub mod write_set;
 
 pub use error::TxnError;
