@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nucleus_env::{Env, MemEnv};
 use nucleus_mem::List;
@@ -993,7 +993,7 @@ fn one(waits: &Arc<Waits<MemEnv, StdPrimitives>>) -> Session<MemEnv, StdPrimitiv
 }
 
 /// Whether `slot`'s woken flag stands.
-fn flagged<P: Primitives>(waits: &Waits<MemEnv, P>, slot: u32) -> bool {
+fn flagged<E: Env, P: Primitives>(waits: &Waits<E, P>, slot: u32) -> bool {
     let (place, flag) = waits.place(slot).unwrap();
     *place.woken.lock().unwrap().get(flag).unwrap()
 }
@@ -1159,12 +1159,14 @@ enum Race {
 use Race::{CancelledAfter, CancelledBefore, SearchDue, TimedOut};
 
 /// C-T0 §6.3's `t_queue_grant_race`, on a filled queue: one holder of AE, `R1` behind it for
-/// AE and `R2` behind `R1`. `R1` waits in its own thread while the main thread releases and
-/// then waits as `R2`. `R1` holds the lock when its wait ends if and only if it got `Ok`, or
-/// was cancelled after the grant; then it releases if it holds, and `R2` gets `Ok`. The atomics
-/// count, in plain `std` (the harness's model threads share one), the schedules in which the
-/// walk granted `R1`, those in which it did not, and those in which `R1` looked before the
-/// release and found nothing.
+/// AE and `R2` behind `R1`. `R1` waits in its own thread while the main thread releases. Once
+/// `R1`'s wait has answered, the main thread releases `R1`'s lock for it if it holds one, and
+/// waits as `R2`: the race is between `R1`'s look and the release, and what follows the look
+/// is one thread's work, so that the every-schedule form ends. `R1` holds the lock when its
+/// wait ends if and only if it got `Ok`, or was cancelled after the grant; then it releases if
+/// it holds, and `R2` gets `Ok`. The atomics count, in plain `std` (the harness's model
+/// threads share one), the schedules in which the walk granted `R1`, those in which it did
+/// not, and those in which `R1` looked before the release and found nothing.
 fn grant_race<P: Primitives>(
     form: Race,
     granted: &Arc<AtomicUsize>,
@@ -1174,20 +1176,14 @@ fn grant_race<P: Primitives>(
     let (_env, [mut holder, mut r1, mut r2]) = model::<P, 3>(1);
     let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
     let mut acq = acquire(None, NEVER);
+    let of = |o: &Object, own: u8| postgres(mode(AE), o, own);
     expect(
         "the holder",
-        holder.acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
-            postgres(mode(AE), o, own)
-        }),
+        holder.acquire(&relation, b'r', mode(AE), &mut acq, of),
         Ok(()),
     )?;
     for asked in [&mut r1, &mut r2] {
-        asks(
-            "a request",
-            asked.join(&relation, b'r', mode(AE), |o, own| {
-                postgres(mode(AE), o, own)
-            }),
-        )?;
+        asks("a request", asked.join(&relation, b'r', mode(AE), of))?;
     }
     let mut first = match form {
         TimedOut => passed(),
@@ -1195,32 +1191,11 @@ fn grant_race<P: Primitives>(
         _ => acquire(None, NEVER),
     };
     let cancel = matches!(form, CancelledBefore | CancelledAfter).then(|| r1.canceller());
-    let (for_1, waits) = (Arc::clone(&relation), Arc::clone(&r1.waits));
-    let (looked, granted, left) = (Arc::clone(looked), Arc::clone(granted), Arc::clone(left));
-    let one = Shuttle::spawn(move || {
-        let slot = r1.slot;
-        let before = slept(&waits, slot)?;
-        let r = r1.wait_queued(&for_1, b'r', &mut first);
-        let again = slept(&waits, slot)? > before;
-        // What the object says of R1 now.
-        let holds = state(&for_1, &waits, b'r', slot).0;
-        match (&r, holds) {
-            (Ok(()), true) => {}
-            (Err(TxnError::Canceled(_)), _) => {}
-            (Err(TxnError::LockTimeout), false) if form == TimedOut => {}
-            _ => return Err(format!("R1 got {r:?}, and holds {holds}")),
-        }
-        if again {
-            looked.fetch_add(1, Ordering::SeqCst);
-        }
-        if holds {
-            granted.fetch_add(1, Ordering::SeqCst);
-            r1.release(&for_1, b'r', mode(AE).bit()).map_err(text)?;
-        } else {
-            left.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok::<_, String>((r, holds))
-    });
+    let for_1 = Arc::clone(&relation);
+    // R1's thread does one thing: its wait. (A read of the object's state in it would be a
+    // take of a mutex more for the every-schedule search to interleave.)
+    let one =
+        Shuttle::spawn(move || Ok::<_, String>((r1.wait_queued(&for_1, b'r', &mut first), r1)));
     if let Some(cancel) = cancel.clone().filter(|_| form == CancelledBefore) {
         cancel.cancel(Cancel::Request).map_err(text)?;
     }
@@ -1232,12 +1207,25 @@ fn grant_race<P: Primitives>(
     if let Some(cancel) = cancel.filter(|_| form == CancelledAfter) {
         cancel.cancel(Cancel::Request).map_err(text)?;
     }
-    expect(
-        "R2",
-        r2.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
-        Ok(()),
-    )?;
-    let (r, holds) = Shuttle::join(one)??;
+    let (r, mut r1) = Shuttle::join(one)??;
+    let (slot, waits) = (r1.slot, Arc::clone(&r1.waits));
+    // What the object says of R1 now, and whether its look found nothing. R1 had no earlier
+    // look, so one look that found no answer is the look before the release.
+    let holds = state(&relation, &waits, b'r', slot).0;
+    if slept(&waits, slot)? > 0 {
+        looked.fetch_add(1, Ordering::SeqCst);
+    }
+    match (&r, holds) {
+        (Ok(()), true) => {}
+        (Err(TxnError::Canceled(_)), _) => {}
+        (Err(TxnError::LockTimeout), false) if form == TimedOut => {}
+        _ => return Err(format!("R1 got {r:?}, and holds {holds}")),
+    }
+    if holds {
+        granted.fetch_add(1, Ordering::SeqCst);
+    } else {
+        left.fetch_add(1, Ordering::SeqCst);
+    }
     if form == CancelledAfter && !holds {
         return Err(format!(
             "cancelled after the grant, R1 got {r:?} and does not hold the lock"
@@ -1246,7 +1234,15 @@ fn grant_race<P: Primitives>(
     if form != TimedOut && r == Err(TxnError::LockTimeout) {
         return Err(format!("R1 got {r:?}"));
     }
-    Ok(())
+    // It releases if it holds, and R2 gets Ok.
+    if holds {
+        r1.release(&relation, b'r', mode(AE).bit()).map_err(text)?;
+    }
+    expect(
+        "R2",
+        r2.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
+        Ok(()),
+    )
 }
 
 /// Three counts of schedules, in plain atomics.
@@ -1314,37 +1310,30 @@ fn t_queue_grant_race_every_schedule() {
 /// session holds and releases last. The signal of the first grant may arrive in `R1`'s second
 /// wait: it ends that wait under no schedule. When the second wait returns `Ok`, `R1` is among
 /// the second object's holders. The atomic counts, in plain `std`, the schedules in which the
-/// second wait was woken without a grant.
+/// second wait was woken without a grant. (Sampled: the suite runs this whole case.)
 fn late_signal<P: Primitives>(woken: &Arc<AtomicUsize>) -> Said {
     let (env, [mut holder, mut r1, mut r2, mut other]) = model::<P, 4>(1);
     let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
     let mut acq = acquire(None, NEVER);
+    let of = |o: &Object, own: u8| postgres(mode(AE), o, own);
     expect(
         "the holder",
-        holder.acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
-            postgres(mode(AE), o, own)
-        }),
+        holder.acquire(&relation, b'r', mode(AE), &mut acq, of),
         Ok(()),
     )?;
     for asked in [&mut r1, &mut r2] {
-        asks(
-            "a request",
-            asked.join(&relation, b'r', mode(AE), |o, own| {
-                postgres(mode(AE), o, own)
-            }),
-        )?;
+        asks("a request", asked.join(&relation, b'r', mode(AE), of))?;
     }
     expect(
         "the other holder",
-        other.acquire(&relation, b's', mode(AE), &mut acq, |o, own| {
-            postgres(mode(AE), o, own)
-        }),
+        other.acquire(&relation, b's', mode(AE), &mut acq, of),
         Ok(()),
     )?;
-    let (for_1, waits) = (Arc::clone(&relation), Arc::clone(&r1.waits));
-    let woken = Arc::clone(woken);
+    let for_1 = Arc::clone(&relation);
+    // R1's thread: the first wait, the release, the second request, the second wait. (A read
+    // in it of the object's state or of the look counter would be a take of a mutex more for
+    // a search to interleave: the main thread makes them once R1 is back.)
     let one = Shuttle::spawn(move || {
-        let slot = r1.slot;
         // As the first form: R1's `lock_timeout` has passed, so its look is due at once.
         let mut first = passed();
         match r1.wait_queued(&for_1, b'r', &mut first) {
@@ -1353,24 +1342,9 @@ fn late_signal<P: Primitives>(woken: &Arc<AtomicUsize>) -> Said {
             r => return Err(format!("R1's first wait: {r:?}")),
         }
         // It queues at once for the second object.
-        asks(
-            "R1 queues for s",
-            r1.join(&for_1, b's', mode(AE), |o, own| postgres(mode(AE), o, own)),
-        )?;
-        let before = slept(&waits, slot)?;
-        expect(
-            "R1's second wait",
-            r1.wait_queued(&for_1, b's', &mut acquire(None, NEVER)),
-            Ok(()),
-        )?;
-        if slept(&waits, slot)? > before {
-            woken.fetch_add(1, Ordering::SeqCst);
-        }
-        if !state(&for_1, &waits, b's', slot).0 {
-            return Err("R1's second wait ended, and it is not among the holders".into());
-        }
-        r1.release(&for_1, b's', mode(AE).bit()).map_err(text)?;
-        Ok::<_, String>(r1)
+        asks("R1 queues for s", r1.join(&for_1, b's', mode(AE), of))?;
+        let waited = r1.wait_queued(&for_1, b's', &mut acquire(None, NEVER));
+        Ok::<_, String>((waited, r1))
     });
     expect(
         "the release",
@@ -1382,8 +1356,8 @@ fn late_signal<P: Primitives>(woken: &Arc<AtomicUsize>) -> Said {
         r2.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
         Ok(()),
     )?;
-    // R1 is parked in its second wait, so its request is in the queue of `s`: the clock says so,
-    // since that wait is the one with a deadline now. No thread spins.
+    // R1 is parked in its second wait, so its request is in the queue of `s`: the clock says
+    // so, since that wait is the one with a deadline now. No thread spins.
     env.await_waiting(1)?;
     // The signal of R1's grant may have reached it already: that is the race.
     expect(
@@ -1391,28 +1365,149 @@ fn late_signal<P: Primitives>(woken: &Arc<AtomicUsize>) -> Said {
         other.release(&relation, b's', mode(AE).bit()),
         Ok(()),
     )?;
-    drop(Shuttle::join(one)??);
+    let (waited, r1) = Shuttle::join(one)??;
+    let (slot, waits) = (r1.slot, Arc::clone(&r1.waits));
+    // R1 had no look that found nothing before its second wait (its first wait ended at its
+    // first look), so each one it had was in the second wait: a wake without a grant.
+    if slept(&waits, slot)? > 0 {
+        woken.fetch_add(1, Ordering::SeqCst);
+    }
+    expect("R1's second wait", waited, Ok(()))?;
+    let (holds, wants) = state(&relation, &waits, b's', slot);
+    if !holds || wants {
+        return Err(format!(
+            "R1's second wait ended with it holding {holds} and asking {wants}"
+        ));
+    }
+    Ok(())
+}
+
+/// The every-schedule form of the late signal is two searches, each of one race. In one
+/// search the whole case is a product of two races' schedules, and did not end in 23 minutes
+/// on one test machine (nor in 21 without the second request, nor in 18 with `R1` keeping
+/// the first object, nor in 18 with the second wait on a thread of its own, nor in 18 with
+/// `R1` begun by a hook at the release's signal). Each race alone is the grant race's size.
+/// That leaves out the second request `R2` and the main thread's wait as `R2`, and that the
+/// flag the first race leaves was left in the same execution as the second wait: the second
+/// search sets it as the first leaves it. What stays, under every schedule, is the race
+/// itself: the signal may come after `R1` cleared its woken flag for the first wait, and a
+/// woken flag then wakes `R1`'s second wait, which must sleep on until it is granted.
+///
+/// The first race: `R1`'s first wait against the release's walk and signal. `R1`'s thread
+/// does that wait only, as in `t_queue_grant_race`. The atomic counts, in plain `std`, the
+/// schedules in which the signal came after `R1` cleared its flag: the late signal.
+fn first_wait<P: Primitives>(late: &Arc<AtomicUsize>) -> Said {
+    let (_env, [mut holder, mut r1]) = model::<P, 2>(1);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    let of = |o: &Object, own: u8| postgres(mode(AE), o, own);
+    expect(
+        "the holder",
+        holder.acquire(&relation, b'r', mode(AE), &mut acq, of),
+        Ok(()),
+    )?;
+    asks("R1 queues for r", r1.join(&relation, b'r', mode(AE), of))?;
+    let for_1 = Arc::clone(&relation);
+    let one = Shuttle::spawn(move || {
+        let waited = r1.wait_queued(&for_1, b'r', &mut passed());
+        Ok::<_, String>((waited, r1))
+    });
+    expect(
+        "the release",
+        holder.release(&relation, b'r', mode(AE).bit()),
+        Ok(()),
+    )?;
+    let (waited, r1) = Shuttle::join(one)??;
+    match waited {
+        Ok(()) | Err(TxnError::LockTimeout) => {}
+        r => return Err(format!("R1's first wait: {r:?}")),
+    }
+    // R1 cleared its flag for the first wait before the release's signal came, and nothing
+    // has cleared it since: the signal is late, and will wake R1's next wait.
+    if flagged(&r1.waits, r1.slot) {
+        late.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// The second race: `R1`'s second wait, woken by the late signal, against the last release.
+/// `R1` asks for the second object, its woken flag stands as the first race leaves it, and
+/// its second wait runs on a thread of its own.
+fn second_wait<P: Primitives>() -> Said {
+    let (env, [mut r1, mut other]) = model::<P, 2>(1);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    let of = |o: &Object, own: u8| postgres(mode(AE), o, own);
+    expect(
+        "the other holder",
+        other.acquire(&relation, b's', mode(AE), &mut acq, of),
+        Ok(()),
+    )?;
+    asks("R1 queues for s", r1.join(&relation, b's', mode(AE), of))?;
+    let (waits, slot) = (Arc::clone(&r1.waits), r1.slot);
+    // The late signal, as the first race leaves it.
+    waits.set_woken(slot, true).map_err(text)?;
+    let for_1 = Arc::clone(&relation);
+    let two = Shuttle::spawn(move || {
+        let waited = r1.wait_queued(&for_1, b's', &mut acquire(None, NEVER));
+        Ok::<_, String>(waited)
+    });
+    // R1 is parked, so its request is in the queue of `s`: the clock says so, since that
+    // wait is the one with a deadline now. No thread spins.
+    env.await_waiting(1)?;
+    expect(
+        "the release",
+        other.release(&relation, b's', mode(AE).bit()),
+        Ok(()),
+    )?;
+    let waited = Shuttle::join(two)??;
+    // The wake by the late signal found no grant, and the wait slept on.
+    if slept(&waits, slot)? == 0 {
+        return Err("the late signal did not wake the second wait".into());
+    }
+    expect("R1's second wait", waited, Ok(()))?;
+    let (holds, wants) = state(&relation, &waits, b's', slot);
+    if !holds || wants {
+        return Err(format!(
+            "R1's second wait ended with it holding {holds} and asking {wants}"
+        ));
+    }
     Ok(())
 }
 
 fn late_signal_forms<P: Primitives>(bounds: Bounds, every: bool) {
     let woken = Arc::new(AtomicUsize::new(0));
+    if every {
+        let for_run = Arc::clone(&woken);
+        run(
+            "t_queue_late_signal, the signal against the first wait",
+            bounds,
+            move || first_wait::<P>(&for_run),
+        );
+        more_than_zero(
+            &woken,
+            "signalled after clearing the flag for the first wait",
+        );
+        run(
+            "t_queue_late_signal, the second wait that the late signal wakes",
+            bounds,
+            second_wait::<P>,
+        );
+        println!(
+            "t_queue_late_signal, every schedule (two searches): the signal came late in {} schedules; the second wait, woken by it, slept on until its grant in every one of its schedules",
+            woken.load(Ordering::SeqCst)
+        );
+        return;
+    }
     let for_run = Arc::clone(&woken);
     run("t_queue_late_signal", bounds, move || {
         late_signal::<P>(&for_run)
     });
     more_than_zero(&woken, "woken without a grant in its second wait");
-    if every {
-        println!(
-            "t_queue_late_signal, every schedule: the second wait was woken without a grant in {} schedules",
-            woken.load(Ordering::SeqCst)
-        );
-    } else {
-        println!(
-            "t_queue_late_signal: the second wait was woken without a grant in {} of 1,000 schedules",
-            woken.load(Ordering::SeqCst)
-        );
-    }
+    println!(
+        "t_queue_late_signal: the second wait was woken without a grant in {} of 1,000 schedules",
+        woken.load(Ordering::SeqCst)
+    );
 }
 
 #[test]
@@ -1420,7 +1515,8 @@ fn t_queue_late_signal() {
     late_signal_forms::<Shuttle>(PCT, false);
 }
 
-/// The every-schedule form of `t_queue_late_signal` (ruled 12-26): `Fewer` with `EVERY`.
+/// The every-schedule form of `t_queue_late_signal` (ruled 12-26): `Fewer` with `EVERY`, in
+/// two searches.
 #[test]
 #[ignore = "every schedule"]
 fn t_queue_late_signal_every_schedule() {
@@ -1588,4 +1684,55 @@ fn a_panic_inside_both() {
         !seen.is_empty() && seen.iter().all(|seen| *seen == (true, true, true)),
         "the probe saw {seen:?}"
     );
+}
+
+/// The gate wants the number: how long one search of `t_queue_cost`'s queues takes, since a
+/// queued request's search holds its table's mutex while it runs (C-T0 §6.3 "Deadlock": "so a
+/// queued request takes its table's mutex before the graph's for its search"). The last
+/// request's search, which reaches every other: the best and the median of 100, in
+/// nanoseconds, under the graph's mutex as the wait holds both. A test build counts the
+/// search's steps beside, so a build without the count is a little faster. Run with
+/// `CARGO_PROFILE_TEST_OPT_LEVEL=3`. It prints and asserts nothing.
+#[test]
+#[ignore = "prints a time; asserts nothing"]
+fn search_holds_the_mutex() {
+    const N: u32 = 1_000;
+    for of in [[mode(AE)].as_slice(), [mode(RE), mode(S)].as_slice()] {
+        let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), N + 1, 1);
+        let mut all: Vec<Session<MemEnv, StdPrimitives>> = (0..=N).map(|_| one(&waits)).collect();
+        let (holder, rest) = all.split_last_mut().unwrap();
+        let relation = Table::<u8, StdPrimitives>::new(&RELATION);
+        let mut acq = acquire(None, NEVER);
+        holder
+            .acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+                postgres(mode(AE), o, own)
+            })
+            .unwrap();
+        for (n, session) in rest.iter_mut().enumerate() {
+            let asked = of[n % of.len()];
+            session
+                .join(&relation, b'r', asked, |o, own| postgres(asked, o, own))
+                .unwrap();
+        }
+        let last = rest.last().unwrap().slot;
+        let mut took: Vec<(bool, u128)> = (0..100)
+            .map(|_| {
+                waits
+                    .on_graph(|g| {
+                        let begun = Instant::now();
+                        let found = g.on_cycle(last)?;
+                        Ok((found, begun.elapsed().as_nanos()))
+                    })
+                    .unwrap()
+            })
+            .collect();
+        took.sort_by_key(|(_, ns)| *ns);
+        let pattern: Vec<&str> = of.iter().map(|m| name(*m)).collect();
+        println!(
+            "one search of the last of 1,000 requests, {pattern:?}: best {} ns, median {} ns (100 searches; {} found a cycle)",
+            took[0].1,
+            took[50].1,
+            took.iter().filter(|(found, _)| *found).count()
+        );
+    }
 }
