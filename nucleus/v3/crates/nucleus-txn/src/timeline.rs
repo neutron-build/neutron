@@ -20,8 +20,9 @@
 //!   §12.4): the ts is drawn and the owner set in the sequencer's critical section, around the
 //!   append ([`Section`]; card B-1c-A, C-6, C-7). Only a [`Ticket`] makes a commit visible, and
 //!   only [`Section::committed`] gives a ticket, after the owner's state is set. A section that
-//!   ends without `committed` leaves no ts given; a ticket that is dropped unused stops the
-//!   store, since the commit it stands for would stall every later one in silence.
+//!   ends before its draw leaves no ts given (C-7); one that has drawn a ts and is dropped
+//!   without `committed` stops the store, as a [`Ticket`] dropped unused does (C-6), since the
+//!   commit it drew would stall every later one in silence (card B-1c-D).
 //! - **I-ACK's wait** (§3.4: COMMIT returns only once `visible_ts ≥ c`; S-STORE §9.2 item 3's
 //!   "commit-ack and visibility waiters"): [`Timeline::wait_visible`] returns only then, or
 //!   with the poison's error. It sleeps in a parking place of `wait`; its predicate is woken
@@ -52,7 +53,9 @@
 //! §9.2, XX000): the mutex is let go first, then the store stops. A panic while a mutex of this
 //! module is held makes the mark before the mutex is released and broadcasts after (the
 //! `Held` guard of `wait`, and [`Section`]'s fields in their order); a panic between the
-//! prefix's release and the signals of those it woke does the same.
+//! prefix's release and the signals of those it woke does the same. So does a [`Section`] that
+//! drew a ts and is lost, dropped without `committed` by an early return, a `?` or a panic:
+//! its record may be in the WAL, and no later commit may go past it (card B-1c-D).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -63,6 +66,8 @@ use nucleus_store::sync::{AtomicU64, Mutex, MutexGuard, Primitives};
 use nucleus_store::wal::store::Frontier;
 
 use crate::TxnError;
+#[cfg(test)]
+use crate::wait::Hook;
 use crate::wait::{BroadcastOnPanic, MarkOnPanic, OnPanic, Owner, Session, Slot, Waits, wake};
 
 /// What other threads may read of the timeline without a mutex (card B-1c-A, C-2): the store
@@ -88,6 +93,11 @@ impl<P: Primitives> Marks<P> {
 
     /// What `open` takes (C-T0 §3.7 step 2): it sets both to the recovered apply frontier and
     /// answers with `M`'s reader, which the store's checkpoints ask for `T` (S-STORE §13 step 0).
+    ///
+    /// It is called once, for the one open of the store whose marks these are: the closure it
+    /// answers with is used once, but `frontier` can be called again, and two timelines can
+    /// share one `Marks`; either would set both marks back to what it is given, under nobody's
+    /// mutex, while the store runs.
     pub fn frontier(self: &Arc<Self>) -> impl FnOnce(u64) -> Frontier + use<P> {
         let marks = Arc::clone(self);
         move |recovered| {
@@ -230,6 +240,11 @@ pub struct Timeline<E: Env, P: Primitives> {
     last: Mutex<P, u64>,
     prefix: Mutex<P, Prefix>,
     registry: Mutex<P, Registry>,
+    /// Whether a lost section made the store's mark, so that the broadcast after `outer` is
+    /// its own and not a second one beside the maker's (card B-1c-D). It is set at most once:
+    /// only the first mark of a store can be a lost section's. A plain atomic, and not the sync
+    /// layer's: it is read on the thread that wrote it, and adds no scheduling point.
+    lost_marked: std::sync::atomic::AtomicBool,
 }
 
 impl<E: Env, P: Primitives> Timeline<E, P> {
@@ -262,6 +277,7 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
                 held: BTreeMap::new(),
                 watermark: gc_w,
             }),
+            lost_marked: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -269,7 +285,10 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
     /// [`Section::committed`] lets it go. `outer` is what the caller took before it (the SSI
     /// mutex's guard, a later card), or `()`; it is held through the section and comes back from
     /// `committed`, so that every guard held between the mark and the broadcast is let go in
-    /// their order if the section ends by a failure or a panic (S-STORE §9.2 item 4).
+    /// their order if the section ends by a failure or a panic (S-STORE §9.2 item 4). A section
+    /// that drew a ts and is dropped without `committed` stops the store in that order: the
+    /// mark, the sequencer, `outer`, the broadcast (card B-1c-D). One that drew nothing is
+    /// dropped as it came.
     ///
     /// # Errors
     /// The poison's error: of a stopped store, or of a sequencer that a panic under it let go.
@@ -288,8 +307,10 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
         };
         Ok(Section {
             mark,
+            lost_mark: MarkOnLost(OnLost(None)),
             last,
             outer,
+            lost_broadcast: BroadcastOnLost(OnLost(None)),
             broadcast,
             timeline: self,
             drawn: None,
@@ -387,7 +408,8 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
     /// A commit is done, or flipped: the prefix's step under its mutex, then the signals with
     /// nothing held. The guards are declared `_broadcast` first and then `_mark`, so that they
     /// live until the signals are sent: a panic between the two makes the mark, then the
-    /// broadcast, as a panic under the prefix does through `Held` itself.
+    /// broadcast, as a panic under the prefix does through `Held` itself. No code between them
+    /// panics today; a test's hook stands there (card B-1c-D).
     fn land(&self, ts: u64, flipped: bool, session: &mut Session<E, P>) -> Result<(), TxnError> {
         let waits = &*self.waits;
         let _broadcast = BroadcastOnPanic(OnPanic::new(waits));
@@ -397,6 +419,12 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
             prefix.land(&self.marks, ts, flipped, session.to_wake())
         };
         landed.map_err(|_| waits.stop())?;
+        // For tests only: between the prefix's release and the signals. A hook adds no
+        // scheduling point to the tests that set none.
+        #[cfg(test)]
+        {
+            waits.fire(Hook::BeforeSignal);
+        }
         session.signal()
     }
 
@@ -421,16 +449,73 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
     }
 }
 
+/// The state of a [`Section`] that is lost: it drew a ts and was not
+/// [`Section::committed`] (card B-1c-D). `None` until the draw and after `committed`; `Some`
+/// in between, for whoever drops the section then: an early return, a `?`, a panic.
+struct OnLost<'a, E: Env, P: Primitives>(Option<&'a Timeline<E, P>>);
+
+impl<'a, E: Env, P: Primitives> OnLost<'a, E, P> {
+    /// A ts is drawn: from now on the section is lost if it is dropped.
+    fn drawn(&mut self, timeline: &'a Timeline<E, P>) {
+        self.0 = Some(timeline);
+    }
+
+    /// `committed`: the section is not lost.
+    fn given(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Makes the mark of a lost section. It is declared before the sequencer's guard, so that the
+/// mark is made before the sequencer is let go, as the mark of a panic is. It only marks: the
+/// broadcast is [`BroadcastOnLost`]'s, after `outer`.
+struct MarkOnLost<'a, E: Env, P: Primitives>(OnLost<'a, E, P>);
+
+/// Broadcasts for a lost section. It is declared after `outer`, so that the broadcast comes
+/// once the sequencer and `outer` are let go. It is the section's own only if its mark was the
+/// store's: a mark made already, by a failed append or by another, keeps its class, and its
+/// maker's broadcast is the one.
+struct BroadcastOnLost<'a, E: Env, P: Primitives>(OnLost<'a, E, P>);
+
+impl<E: Env, P: Primitives> Drop for MarkOnLost<'_, E, P> {
+    fn drop(&mut self) {
+        if let Some(timeline) = self.0.0
+            && timeline.waits.mark()
+        {
+            timeline
+                .lost_marked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl<E: Env, P: Primitives> Drop for BroadcastOnLost<'_, E, P> {
+    fn drop(&mut self) {
+        if let Some(timeline) = self.0.0
+            && timeline
+                .lost_marked
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            timeline.waits.broadcast();
+        }
+    }
+}
+
 /// The sequencer, held: the critical section of C-T0 §3.1 step 1 (card B-1c-A, C-1, C-7). The
-/// fields drop in this order: the mark of a panic, the sequencer, `outer`, the broadcast. So a
-/// failure or a panic between [`Timeline::section`] and [`Section::committed`] lets the
-/// sequencer go, then `outer`, and broadcasts only after both (S-STORE §9.2 item 4); the
-/// store's own [`append_commit`](nucleus_store::wal::store::StoreWal::append_commit) makes the
-/// mark and hands the section back to be dropped between its mark and its broadcast.
+/// fields drop in this order: the mark of a panic, the mark of a lost section, the sequencer,
+/// `outer`, the broadcast of a lost section, the broadcast of a panic. So a failure or a panic
+/// between [`Timeline::section`] and [`Section::committed`], and a section that is lost after
+/// its draw (card B-1c-D), mark first, let the sequencer go, then `outer`, and broadcast only
+/// after both (S-STORE §9.2 item 4). The store's own
+/// [`append_commit`](nucleus_store::wal::store::StoreWal::append_commit) makes the mark of a
+/// failed append and hands the section back, to be dropped between that mark and its
+/// broadcast.
 pub struct Section<'a, E: Env, P: Primitives, G> {
     mark: MarkOnPanic<'a, E, P>,
+    lost_mark: MarkOnLost<'a, E, P>,
     last: MutexGuard<'a, P, u64>,
     outer: G,
+    lost_broadcast: BroadcastOnLost<'a, E, P>,
     broadcast: BroadcastOnPanic<'a, E, P>,
     timeline: &'a Arc<Timeline<E, P>>,
     drawn: Option<u64>,
@@ -438,7 +523,8 @@ pub struct Section<'a, E: Env, P: Primitives, G> {
 
 impl<E: Env, P: Primitives, G> Section<'_, E, P, G> {
     /// For `append_commit`'s `next_ts`: the next ts, `last + 1`, which counts as given only
-    /// once [`Self::committed`] is called (C-7).
+    /// once [`Self::committed`] is called (C-7). From here on the section is lost if it is
+    /// dropped without `committed`: the store stops (C-6).
     ///
     /// # Errors
     /// [`StoreError::Internal`] (XX000) if the next ts is `u64::MAX`: no commit may have it.
@@ -448,12 +534,16 @@ impl<E: Env, P: Primitives, G> Section<'_, E, P, G> {
             .filter(|next| *next != u64::MAX)
             .ok_or_else(|| StoreError::Internal("the timestamps are used up".into()))?;
         self.drawn = Some(next);
+        let timeline = &**self.timeline;
+        self.lost_mark.0.drawn(timeline);
+        self.lost_broadcast.0.drawn(timeline);
         Ok(next)
     }
 
     /// The record is appended: `last` is the drawn ts, the owner is `Committed(ts)`, and the
     /// sequencer is let go (C-T0 §3.1 step 1; I-VIS: nothing can make `ts` visible before the
-    /// owner's state says it is committed). Answers the commit's [`Ticket`] and `outer`.
+    /// owner's state says it is committed). Answers the commit's [`Ticket`] and `outer`. The
+    /// section is not lost: its guards stand down, and dropping it marks nothing.
     ///
     /// # Errors
     /// [`TxnError::Stopped`] (XX000), and the store stops, if no ts was drawn (C-6): everything
@@ -467,12 +557,17 @@ impl<E: Env, P: Primitives, G> Section<'_, E, P, G> {
         };
         let Section {
             mark,
+            mut lost_mark,
             mut last,
             outer,
+            mut lost_broadcast,
             broadcast,
             timeline,
             drawn: _,
         } = self;
+        // Given, not lost: the two guards stand down before anything is let go.
+        lost_mark.0.given();
+        lost_broadcast.0.given();
         *last = ts;
         owner.set_committed(ts);
         drop(last);

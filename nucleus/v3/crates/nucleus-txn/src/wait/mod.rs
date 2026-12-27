@@ -56,6 +56,8 @@ use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 use crate::TxnError;
 use graph::{Broken, Edge, Graph};
 #[cfg(test)]
+pub(crate) use queue::Hook;
+#[cfg(test)]
 use queue::Hooks;
 pub use queue::{Answer, Lock, Mode, Modes, Object, Table};
 
@@ -400,13 +402,26 @@ impl<E: Env, P: Primitives> Waits<E, P> {
         })
     }
 
-    /// The poison's error, after making the mark if nobody has. The caller holds no mutex.
+    /// The poison's error, after making the mark if nobody has, and a broadcast at once.
+    /// The caller holds no mutex.
     pub(crate) fn stop(&self) -> TxnError {
-        let poison = self.pool.poison();
-        if poison.mark(ENGINE_INVARIANT) {
-            self.pool.broadcast();
+        if self.mark() {
+            self.broadcast();
         }
-        TxnError::Stopped(poison.class().unwrap_or(ENGINE_INVARIANT))
+        TxnError::Stopped(self.pool.poison().class().unwrap_or(ENGINE_INVARIANT))
+    }
+
+    /// The mark alone, XX000, for a stop whose broadcast is to follow the releases of what its
+    /// thread holds, as a panic's guards order them (card B-1c-D: a section of the sequencer
+    /// that is lost). `true` iff this call made the store's mark; a mark made already stays,
+    /// with its class, and the broadcast is then its maker's.
+    pub(crate) fn mark(&self) -> bool {
+        self.pool.poison().mark(ENGINE_INVARIANT)
+    }
+
+    /// The broadcast of a mark that [`Self::mark`] made, once nothing is held.
+    pub(crate) fn broadcast(&self) {
+        self.pool.broadcast();
     }
 
     /// The poison's error, if the store has stopped (S-STORE §9.2 item 2).

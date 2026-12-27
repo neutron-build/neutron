@@ -616,20 +616,20 @@ fn a_panic_marks_before_it_broadcasts() {
 /// once it has let its mutex go, calls the hook of the dropping thread. So a test sees the
 /// store's mark at the release itself. A thread blocked on that mutex cannot: the release and
 /// the next drop are a few instructions apart, and no schedule of the harness may panic.
-/// Card B-2b-C's tests of `Both`'s order use it too.
-pub(super) struct Released;
+/// Card B-2b-C's tests of `Both`'s order use it too, and card B-1c-D's of a lost section's.
+pub(crate) struct Released;
 
 /// A guard of [`Released`]: the platform's, then the hook.
-pub(super) struct Then<'a, T: Send + 'a>(Option<std::sync::MutexGuard<'a, T>>);
+pub(crate) struct Then<'a, T: Send + 'a>(Option<std::sync::MutexGuard<'a, T>>);
 
 /// What runs on this thread after a guard of [`Released`] has let its mutex go: it gets the
 /// name of the type the mutex held, as `type_name` gives it, so that a test can tell one
 /// release from another.
-type After = Box<dyn FnMut(&'static str)>;
+pub(crate) type After = Box<dyn FnMut(&'static str)>;
 
 thread_local! {
     /// The hook of the thread for the guards of [`Released`], if it has one.
-    pub(super) static AFTER: RefCell<Option<After>> = const { RefCell::new(None) };
+    pub(crate) static AFTER: RefCell<Option<After>> = const { RefCell::new(None) };
 }
 
 impl<T: Send> Deref for Then<'_, T> {

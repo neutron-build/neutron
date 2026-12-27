@@ -850,21 +850,22 @@ impl<E: Env, P: Primitives> Session<E, P> {
 /// Where a test may stand (S-STORE §15: no test panics under the harness, and the way from a
 /// walk to its signals is a few instructions that no schedule of the harness can hold open).
 #[cfg(test)]
-pub(super) enum Hook {
+pub(crate) enum Hook {
     /// Inside a section of both mutexes, before anything in it changed.
     InBoth,
-    /// After a walk, before the signals of those it granted.
+    /// After a walk, before the signals of those it granted; and, in the timeline, after a
+    /// commit has landed, before the signals of those it woke (card B-1c-D).
     BeforeSignal,
 }
 
 /// What a test's hook is.
 #[cfg(test)]
-type HookFn = Box<dyn Fn() + Send>;
+pub(crate) type HookFn = Box<dyn Fn() + Send>;
 
 #[cfg(test)]
 impl<E: Env, P: Primitives> Waits<E, P> {
     /// For a test: what runs at `hook` from now on. A hook that panicked is not run again.
-    pub(super) fn set_hook(&self, hook: Hook, runs: HookFn) {
+    pub(crate) fn set_hook(&self, hook: Hook, runs: HookFn) {
         let mut hooks = self.hooks.lock().unwrap();
         *match hook {
             Hook::InBoth => &mut hooks.0,
@@ -874,7 +875,7 @@ impl<E: Env, P: Primitives> Waits<E, P> {
     }
 
     /// Run the hook at `hook`, if a test set one.
-    fn fire(&self, hook: Hook) {
+    pub(crate) fn fire(&self, hook: Hook) {
         // A plain atomic, and not the sync layer's: a hook must not add a scheduling point to
         // the schedules of the tests that set none.
         if !self.hooked.load(std::sync::atomic::Ordering::SeqCst) {

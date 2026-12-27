@@ -19,8 +19,9 @@
 //! - **An own read answers, or fails; never "nothing" for a layer it could not read**
 //!   (I-WS-SPILL's "or an error", docs/C-T0-txn-protocol.md §11.2; card B-1c-A, C-10):
 //!   [`WriteSet::get`] and [`WriteSet::range`] answer a `Result`, and [`Merge`] gives the first
-//!   error of either side as its last item. Both are always `Ok` until card B-1a-B reads
-//!   spilled layers from a file.
+//!   error of either side as its last item. `range` leaves out only what saw nothing, never
+//!   an error (card B-1c-D). Both are always `Ok` until card B-1a-B reads spilled layers from
+//!   a file.
 //!
 //! A transaction above [`Limits`] is a large one. Card B-1d builds those; until then the change
 //! that would make one is refused with 0A000. Nothing spills here, and no layer is dropped that
@@ -399,7 +400,8 @@ impl WriteSet {
     /// What such a statement sees of the keys in a range, ascending. A key of which it sees
     /// nothing is left out, a delete is not: [`Merge`] needs it. A scan that is made in parts
     /// goes on behind its last key; what was written meanwhile has `seq ≥ seq0`. Each item may
-    /// fail, as [`WriteSet::get`] may: today none does.
+    /// fail, as [`WriteSet::get`] may: today none does. An error is left in its place
+    /// (`saw_nothing`, the filter).
     pub fn range<'a>(
         &'a self,
         tree: TreeId,
@@ -417,7 +419,7 @@ impl WriteSet {
         let stacks = keys.map(|keys| keys.range::<[u8], _>(range));
         let seen = stacks.into_iter().flatten();
         seen.map(move |(key, stack)| Ok((&**key, stack.seen(seq0))))
-            .filter(|own| matches!(own, Ok((_, own)) if *own != Own::Nothing))
+            .filter(|own| !saw_nothing(own))
     }
 
     /// The key's layers, the oldest first.
@@ -472,6 +474,14 @@ impl WriteSet {
     }
 }
 
+/// What [`WriteSet::range`] leaves out: an own read that saw nothing. Its errors stay, each
+/// in its place (card B-1c-D, F2; I-WS-SPILL's "or an error", docs/C-T0-txn-protocol.md
+/// §11.2): a scan meets the first one at the key where it is, and never misses an own row
+/// in silence (mutant RANGE-DROPS-ERR).
+fn saw_nothing(own: &Result<(&[u8], Own<'_>), TxnError>) -> bool {
+    matches!(own, Ok((_, Own::Nothing)))
+}
+
 /// Room for one more layer below the top.
 fn room_below(below: &mut Vec<Layer>) -> Result<(), Refused> {
     if below.len() < below.capacity() {
@@ -514,5 +524,28 @@ mod tests {
             let below = &set.stack(1, b"k").unwrap().below;
             assert!(below.capacity() <= 2 * below.len(), "{to}");
         }
+    }
+
+    /// `range`'s filter leaves out what saw nothing and keeps an error where it was (card
+    /// B-1c-D, F2; mutant RANGE-DROPS-ERR). No item is an `Err` today, so the filter is fed
+    /// by hand, as `range` gives it.
+    #[test]
+    fn a_range_keeps_an_error_in_its_place() {
+        let said = |key: &'static [u8], own: Own<'static>| Ok::<_, TxnError>((key, own));
+        let items = [
+            said(b"a", Own::Value(b"1")),
+            Err(TxnError::Limits("the test's own")),
+            said(b"c", Own::Nothing),
+            said(b"d", Own::Deleted),
+        ];
+        let kept: Vec<_> = items.into_iter().filter(|own| !saw_nothing(own)).collect();
+        assert_eq!(
+            kept,
+            [
+                said(b"a", Own::Value(b"1")),
+                Err(TxnError::Limits("the test's own")),
+                said(b"d", Own::Deleted),
+            ]
+        );
     }
 }

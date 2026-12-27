@@ -5,13 +5,14 @@
 //! admitted at out of all of them. It shares nothing with the code.
 #![allow(clippy::indexing_slicing)]
 
+use std::any::type_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nucleus_env::{Env, MemEnv, OpenMode};
 use nucleus_store::buf::{Pool, PoolConfig};
-use nucleus_store::poison::ENGINE_INVARIANT;
+use nucleus_store::poison::{ENGINE_INVARIANT, Sqlstate};
 use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
 use nucleus_store_testkit::clock::ModelEnv;
 use nucleus_store_testkit::{Bounds, Harness, Shuttle};
@@ -21,10 +22,10 @@ use proptest::test_runner::{RngSeed, TestRunner};
 use super::{Marks, Snapshot, Ticket, Timeline, Unfinalized};
 use crate::TxnError;
 use crate::wait::tests::{
-    EVERY, Fewer, NEVER, PCT, Said, acquire, expect, in_time, ms, run, sessions, text, until_ended,
-    waits,
+    AFTER, EVERY, Fewer, NEVER, PCT, Released, Said, acquire, expect, in_time, ms, run, sessions,
+    text, until_ended, waits,
 };
-use crate::wait::{Cancel, Owner, Session, Waits};
+use crate::wait::{Cancel, Hook, Owner, Session, Waits};
 
 /// The cases, over one run of [`the_prefix_is_the_plain_one`], in which a hole stood: a commit
 /// done above `visible_ts`, behind one that was not.
@@ -79,6 +80,16 @@ fn own_waits(
     Arc<Pool<<MemEnv as Env>::File, StdPrimitives>>,
     Arc<Waits<MemEnv, StdPrimitives>>,
 ) {
+    on_real_threads(sessions, places)
+}
+
+/// What [`own_waits`] makes, on `P`: [`StdPrimitives`], or [`Released`] where a test looks at
+/// the releases of the thread.
+#[allow(clippy::type_complexity, reason = "a test's fixture, in one tuple")]
+fn on_real_threads<P: Primitives>(
+    sessions: u32,
+    places: u32,
+) -> (Arc<Pool<<MemEnv as Env>::File, P>>, Arc<Waits<MemEnv, P>>) {
     let env = Arc::new(MemEnv::new(7));
     let file = Arc::new(env.open("pages", OpenMode::CreateNew).unwrap());
     let pool = Arc::new(
@@ -466,8 +477,9 @@ fn the_prefix_is_the_plain_one() {
     assert!(floored > 0, "in no case did W start above 0");
 }
 
-/// A commit of ts `ts + 1` is given to `session`'s owner through the sequencer and appended
-/// by `append`: what B-1c-B's commit path will be.
+/// What the store does for a commit that has its ts and is lost, `case` by `case`, on real
+/// threads: the mark, a broadcast, and a waiter asleep for a holder that lives on woken with
+/// the mark's error.
 fn lost(case: Case) {
     let (pool, waits) = own_waits(3, 1);
     let marks: Arc<Marks<StdPrimitives>> = Marks::new();
@@ -528,6 +540,37 @@ enum Case {
     Twice,
 }
 
+/// Two commits land at once: whatever the order, both marks end at 2 and none ever falls
+/// (card B-1c-A's gate; mutant M-STORED-LATE: a stale `M` stored after the prefix's mutex is
+/// let go; `M` falls, and a flip can then stop the store).
+fn two_lands<P: Primitives>() -> Said {
+    let (_env, _pool, timeline, [mut a, mut b]) = timeline::<P, 2>(2, 0, 0);
+    let (first, second) = (give(&timeline, a.owner()), give(&timeline, b.owner()));
+    let one = Shuttle::spawn(move || first.done(&mut a).map_err(text));
+    let two = Shuttle::spawn(move || second.done(&mut b).map_err(text));
+    Shuttle::join(one)??;
+    Shuttle::join(two)??;
+    let got = (timeline.visible_ts(), timeline.materialized());
+    if got != (2, 2) {
+        return Err(format!("the marks end at {got:?}"));
+    }
+    Ok(())
+}
+
+/// Two commits that land at once, sampled at PCT, depth 3, 1,000 schedules, a fixed seed.
+#[test]
+fn t_two_lands() {
+    run("t_two_lands", PCT, two_lands::<Shuttle>);
+}
+
+/// The every-schedule form of `t_two_lands` (ruled 12-26): `Fewer` with `EVERY`; it passes
+/// only if the search ended.
+#[test]
+#[ignore = "every schedule"]
+fn t_two_lands_every_schedule() {
+    run("t_two_lands, every schedule", EVERY, two_lands::<Fewer>);
+}
+
 /// A commit that has its ts must be made visible, or the store stops: a dropped ticket, a
 /// dropped unfinalized commit, a section that ends without a ts, and a commit done twice each
 /// stop the store with XX000 and wake a waiter (C-6, C-VISIBLE-PREFIX; mutant TICKET-LOST).
@@ -538,6 +581,180 @@ fn a_lost_ticket_stops_the_store() {
             lost(case);
         }
     });
+}
+
+/// `outer` as a probe for a lost section: its `Drop` notes, at the moment the section lets it
+/// go, whether the store is marked, whether the sequencer is free already, and how many
+/// broadcasts the pool has made (S-STORE §9.2 item 4; card B-1c-D).
+struct AtOuter {
+    pool: Arc<Pool<<MemEnv as Env>::File, Released>>,
+    timeline: Arc<Timeline<MemEnv, Released>>,
+    seen: Arc<std::sync::Mutex<Vec<(bool, bool, u64)>>>,
+}
+
+impl Drop for AtOuter {
+    fn drop(&mut self) {
+        // The sequencer's guard, if it is free, is held while the note is made: its own
+        // release is not one of the thread's before it.
+        let sequencer = self.timeline.last.try_lock();
+        self.seen.lock().unwrap().push((
+            self.pool.poison().class().is_some(),
+            matches!(sequencer, Ok(Some(_))),
+            self.pool.broadcast_count(),
+        ));
+    }
+}
+
+/// A section that drew a ts and is dropped without `committed` stops the store in the order of
+/// a panic (card B-1c-D; S-STORE §9.2 item 4). The mark is made before the sequencer is let
+/// go, which [`Released`]'s hook sees at that release itself; `outer` is let go after the
+/// sequencer and before the broadcast, with the mark made; one broadcast follows. Mutants
+/// SECTION-LOST-SILENT, SECTION-MARK-LATE and SECTION-LOST-NO-BROADCAST.
+#[test]
+fn a_lost_section_marks_before_it_lets_go() {
+    in_time("a_lost_section_marks_before_it_lets_go", || {
+        let (pool, waits) = on_real_threads::<Released>(1, 1);
+        let marks: Arc<Marks<Released>> = Marks::new();
+        let _ = (marks.frontier())(0);
+        let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+        let releases = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let before = pool.broadcast_count();
+        let mut section = timeline
+            .section(AtOuter {
+                pool: Arc::clone(&pool),
+                timeline: Arc::clone(&timeline),
+                seen: Arc::clone(&seen),
+            })
+            .unwrap();
+        assert_eq!(section.next_ts().unwrap(), 1);
+        // From here on, every release of this thread notes the mark as it was then.
+        let looks = Arc::clone(&releases);
+        let marked = Arc::clone(&pool);
+        AFTER.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |held: &'static str| {
+                looks
+                    .lock()
+                    .unwrap()
+                    .push((held, marked.poison().class().is_some()));
+            }));
+        });
+        drop(section);
+        let releases = releases.lock().unwrap();
+        let sequencer = releases
+            .iter()
+            .find(|(held, _)| *held == type_name::<u64>());
+        assert_eq!(
+            sequencer,
+            Some(&("u64", true)),
+            "the sequencer was let go before the mark: {releases:?}"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![(true, true, before)]);
+        assert_eq!(
+            (pool.poison().class(), pool.broadcast_count()),
+            (Some(ENGINE_INVARIANT), before + 1)
+        );
+    });
+}
+
+/// A mark made already stays, with its class, and its maker's broadcast is the one (card
+/// B-1c-D): the store is stopped by an I/O error elsewhere while a drawn section is held, and
+/// the section is dropped after it. The class is still 58030, the section broadcasts nothing,
+/// and the waiter gets that mark's error.
+#[test]
+fn a_lost_section_after_another_mark_changes_nothing() {
+    in_time("a_lost_section_after_another_mark_changes_nothing", || {
+        let (pool, waits) = own_waits(2, 1);
+        let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+        let _ = (marks.frontier())(0);
+        let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+        let [mut w, a] = sessions(&waits);
+        let first = give(&timeline, a.owner());
+        let mut section = timeline.section(()).unwrap();
+        assert_eq!(section.next_ts().unwrap(), 2);
+        let before = pool.broadcast_count();
+        let slot = w.slot();
+        let for_w = Arc::clone(&timeline);
+        let waiter = std::thread::spawn(move || (for_w.wait_visible(&mut w, 1), w));
+        // Until it sleeps. Were it slower than this, it would see the mark before it sleeps,
+        // which a correct build answers in the same way.
+        while waits.slept(slot) == 0 {
+            std::thread::sleep(ms(1));
+        }
+        // The store stops elsewhere, by an I/O error: the mark, and its broadcast once its
+        // maker holds nothing more.
+        assert!(pool.poison().mark(Sqlstate::IoError));
+        drop(section);
+        let stopped = Err(TxnError::Stopped(Sqlstate::IoError));
+        assert_eq!(
+            (pool.poison().class(), pool.broadcast_count()),
+            (Some(Sqlstate::IoError), before),
+            "the lost section marked or broadcast"
+        );
+        assert!(matches!(
+            timeline.section(()),
+            Err(TxnError::Stopped(Sqlstate::IoError))
+        ));
+        pool.broadcast();
+        assert_eq!(waiter.join().unwrap().0, stopped);
+        drop(first);
+        assert_eq!(pool.broadcast_count(), before + 1);
+    });
+}
+
+/// The end of the timestamps (card B-1c-A's gate; mutant TS-MAX-GIVEN: the draw gives
+/// `u64::MAX` too): the last ts a commit may have, `u64::MAX − 1`, is given, flipped,
+/// finalized and waited for; the next draw is refused, and nothing is marked.
+#[test]
+fn the_last_ts_is_given_and_no_more() {
+    let (pool, waits) = own_waits(1, 1);
+    let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+    let _ = (marks.frontier())(u64::MAX - 2);
+    let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+    let [mut a] = sessions(&waits);
+    let ticket = give(&timeline, a.owner());
+    assert_eq!(ticket.ts(), u64::MAX - 1);
+    ticket.flipped(&mut a).unwrap().finalized().unwrap();
+    assert_eq!(
+        (timeline.visible_ts(), timeline.materialized()),
+        (u64::MAX - 1, u64::MAX - 1)
+    );
+    timeline.wait_visible(&mut a, u64::MAX - 1).unwrap();
+    assert!(timeline.section(()).unwrap().next_ts().is_err());
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// A section that ends before it is `committed` draws nothing that the next one sees: no
+/// hole (C-7; mutant DRAWN-COUNTS: the draw moves `last`).
+#[test]
+fn an_early_end_leaves_no_hole() {
+    let (_pool, waits) = own_waits(1, 1);
+    let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+    let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+    let [mut a] = sessions(&waits);
+    drop(timeline.section(()).unwrap());
+    let mut section = timeline.section(()).unwrap();
+    assert_eq!(
+        (section.next_ts().unwrap(), section.next_ts().unwrap()),
+        (1, 1)
+    );
+    let (ticket, ()) = section.committed(a.owner()).unwrap();
+    assert_eq!(ticket.ts(), 1);
+    ticket.done(&mut a).unwrap();
+}
+
+/// `next_ts` alone moves nothing that the next section can see (card B-1c-A's gate; mutant
+/// DRAWN-COUNTS).
+#[test]
+fn a_draw_is_not_given() {
+    let (pool, waits) = own_waits(1, 1);
+    let timeline = Timeline::new(Arc::clone(&waits), Marks::new(), 0).unwrap();
+    let mut section = timeline.section(()).unwrap();
+    assert_eq!(section.next_ts().unwrap(), 1);
+    assert_eq!(*section.last, 0);
+    // Lost, since it drew: the store stops (card B-1c-D), and nothing more is asked here.
+    drop(section);
+    assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
 }
 
 /// C-T0 §11's `t_snap_order` (I-SNAP-ORDER; mutant SNAP-TWO-STEP): the frontier is 5; one
@@ -847,8 +1064,9 @@ fn ack_waits_forms<P: Primitives>(bounds: Bounds, every: bool) {
 }
 
 /// C-T0 §11's `t_ack_after_visible` over the prefix: `B`'s wait for its own commit returns
-/// only once the prefix reached it (I-ACK; I-ACK-PREFIX over visibility). Three forms at PCT,
-/// depth 3, 1,000 schedules, a fixed seed.
+/// only once the prefix reached it (I-ACK; I-ACK-PREFIX over visibility). Four forms at PCT,
+/// depth 3, 1,000 schedules, a fixed seed: `TwoThreads`, `Again`, `HigherInOnePlace` and
+/// `BothInOnePlace`, each of which must have reached its case.
 #[test]
 fn t_ack_waits_for_the_prefix() {
     ack_waits_forms::<Shuttle>(PCT, false);
@@ -871,6 +1089,64 @@ fn t_ack_waits_for_the_prefix_every_schedule() {
         "t_ack_waits_for_the_prefix, TwoThreads, every schedule: B slept in {slept} schedules"
     );
     assert!(slept > 0, "in no schedule did B sleep");
+}
+
+/// A signal that was meant for an earlier wait of another kind reaches a commit's wait (card
+/// B-1c-A's gate; mutant CLEAR-ONCE: the woken flag is cleared before the loop and not in each
+/// turn, so a signal of an earlier lock wait that comes late makes the commit turn on the
+/// spot until it is visible, which the step budget refuses). `B` sleeps for 1; the test sets
+/// its flag without a grant, and `B` sleeps again; then `A` does 1, and `B` returns with
+/// `visible_ts` 1.
+fn stale_signal<P: Primitives>() -> Said {
+    let (_env, _pool, timeline, [mut a, mut b]) = timeline::<P, 2>(2, 0, 0);
+    let first = give(&timeline, a.owner());
+    let (waits, slot) = (Arc::clone(&timeline.waits), b.slot());
+    let for_b = Arc::clone(&timeline);
+    let of_b = Shuttle::spawn(move || (for_b.wait_visible(&mut b, 1), for_b.visible_ts(), b));
+    while waits.slept(slot) == 0 {
+        yield_now::<P>();
+    }
+    waits.set_woken(slot, true).map_err(text)?;
+    while waits.slept(slot) == 1 {
+        yield_now::<P>();
+    }
+    first.done(&mut a).map_err(text)?;
+    let (got, v, _b) = Shuttle::join(of_b)?;
+    expect("B", got, Ok(()))?;
+    if v != 1 {
+        return Err(format!("B came back at {v}"));
+    }
+    Ok(())
+}
+
+/// A stale signal in a commit's wait, sampled at PCT, depth 3, 1,000 schedules, a fixed seed.
+#[test]
+fn t_stale_wake() {
+    run("t_stale_wake", PCT, stale_signal::<Shuttle>);
+}
+
+/// I-ACK's wait looks at the mark before it looks at `visible_ts` (card B-1c-A's gate; mutant
+/// WAIT-NO-POISON-LOOK): in a stopped store, `wait_visible` for a ts that is visible already
+/// answers the mark's error, not `Ok`.
+#[test]
+fn t_wait_visible_poison_look() {
+    let (pool, waits) = own_waits(1, 1);
+    let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+    let _ = (marks.frontier())(0);
+    let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+    let [mut a] = sessions(&waits);
+    give(&timeline, a.owner()).done(&mut a).unwrap();
+    // 1 is visible: no wait at all.
+    timeline.wait_visible(&mut a, 1).unwrap();
+    // The store stops elsewhere: the mark, then its broadcast.
+    pool.poison().mark(ENGINE_INVARIANT);
+    pool.broadcast();
+    expect(
+        "wait_visible(1) in a stopped store",
+        timeline.wait_visible(&mut a, 1),
+        Err(TxnError::Stopped(ENGINE_INVARIANT)),
+    )
+    .unwrap();
 }
 
 /// I-ACK: a commit that has its ts never aborts (C-T0 §3.1 "No abort, no skipping"; card
@@ -985,5 +1261,44 @@ fn t_commit_wait_poison() {
         // Nothing more is done: the first commit's ticket would stop the store again, which
         // is no longer anyone's to judge.
         drop(first);
+    });
+}
+
+/// A panic between the prefix's release and the signals of those it woke marks the store and
+/// broadcasts after it, as a panic under the prefix does through `Held` (S-STORE §9.2 item 4;
+/// card B-1c-A's gate, mutant LAND-PAIR-OUT: the two guards of `land` are taken out). No code
+/// there panics today, so a hook panics for it. The waiter asleep for the commit comes back
+/// with XX000, and one broadcast follows.
+#[test]
+fn land_panics_before_its_signal() {
+    in_time("land_panics_before_its_signal", || {
+        let (pool, waits) = own_waits(2, 1);
+        let marks: Arc<Marks<StdPrimitives>> = Marks::new();
+        let _ = (marks.frontier())(0);
+        let timeline = Timeline::new(Arc::clone(&waits), marks, 0).unwrap();
+        let [mut a, mut w] = sessions(&waits);
+        let ticket = give(&timeline, a.owner());
+        let before = pool.broadcast_count();
+        let slot = w.slot();
+        let for_w = Arc::clone(&timeline);
+        let waiter = std::thread::spawn(move || (for_w.wait_visible(&mut w, 1), w));
+        // Until it sleeps.
+        while waits.slept(slot) == 0 {
+            std::thread::sleep(ms(1));
+        }
+        waits.set_hook(
+            Hook::BeforeSignal,
+            Box::new(|| panic!("the test's own, between the land and its signals")),
+        );
+        let died = std::thread::spawn(move || ticket.done(&mut a));
+        assert!(died.join().is_err());
+        assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
+        assert_eq!(pool.broadcast_count(), before + 1);
+        expect(
+            "the waiter",
+            waiter.join().unwrap().0,
+            Err(TxnError::Stopped(ENGINE_INVARIANT)),
+        )
+        .unwrap();
     });
 }
