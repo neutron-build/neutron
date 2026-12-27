@@ -25,8 +25,8 @@ use proptest::test_runner::RngSeed;
 use super::graph::{Edge, Graph};
 use super::queue::{Answer, Hook, Joined, Lock, Look, Mode, Modes, Object, Table};
 use super::tests::{
-    EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, memory, model, ms, run,
-    sessions, step, text, until_ended, waits,
+    AFTER, EVERY, Fewer, NEVER, NOW, PCT, Released, Said, acquire, expect, in_time, memory, model,
+    ms, run, sessions, step, text, until_ended, waits,
 };
 use super::{Acquire, Cancel, Session, Waits};
 use crate::TxnError;
@@ -2127,6 +2127,94 @@ fn mine_for_each_request() {
     graph.insert(2, edges).unwrap();
     assert!(cycle(&plain(&graph, &BTreeSet::from([(2, 3)]), 1), 0));
     assert!(graph.on_cycle(0).unwrap());
+}
+
+/// A queued request whose search finds a cycle and whose cancel flag is set, both due at one
+/// look: 40P01, since the look searches before it looks at the cancel (C-T0 §6.3 "The wait";
+/// mutant CANCEL-BEFORE-SEARCH). T1 holds AE on `r`, T2 holds AE on `s` and queues for AE on
+/// `r`, and T1 waits for T2 through `wait_for`: T2 waits for T1, and T1 for T2. T2 is
+/// cancelled before its look, and its search is due at it.
+fn a_cycle_and_a_cancel() -> Said {
+    let (env, [mut t1, mut t2]) = model::<Shuttle, 2>(2);
+    let r: Arc<Table<u8, Shuttle>> = Arc::new(Table::new(&RELATION));
+    take(&mut t1, &r, b'r', AE).map_err(text)?;
+    take(&mut t2, &r, b's', AE).map_err(text)?;
+    asks("T2 queues for r", ask(&mut t2, &r, b'r', AE))?;
+    let on = Arc::clone(t2.owner());
+    let first = Shuttle::spawn(move || (until_ended(&mut t1, acquire(None, NEVER), &on), t1));
+    // T1 is parked, so its edge is in: the clock says so, and no thread spins.
+    env.await_waiting(1)?;
+    t2.canceller().cancel(Cancel::Request).map_err(text)?;
+    let mut search_at = Some(NOW);
+    let looked = t2.look(&r, b'r', None, &mut search_at);
+    if looked != Ok(Look::Left(TxnError::Deadlock)) {
+        return Err(format!("T2's look: {looked:?}"));
+    }
+    // T2's request is out; its transaction ends, and T1 goes on.
+    t2.end().map_err(text)?;
+    let (got, _t1) = Shuttle::join(first)?;
+    expect("T1", got, Ok(()))
+}
+
+/// Both due at one look: the found cycle gives 40P01, and the cancel comes second.
+#[test]
+fn a_cycle_comes_before_the_cancel() {
+    run("a cycle and a cancel", PCT, a_cycle_and_a_cancel);
+}
+
+/// What a release of [`Released`] saw: the type its mutex held, as `type_name` names it;
+/// whether its thread was unwinding; and whether the store was marked.
+type Seen = Arc<std::sync::Mutex<Vec<(&'static str, bool, bool)>>>;
+
+/// A panic inside `both`: the mark is made before the graph's mutex and the table's are let
+/// go, by the order of `Both`'s fields (mutant BOTH-MARKS-LAST). [`Released`]'s hook looks at
+/// the mark at each release of the panicking thread itself. (The first mutex that thread lets
+/// go is the test hooks' own, which `fire` holds while the hook panics: not one of `Both`'s.)
+#[test]
+fn both_marks_before_it_lets_go() {
+    in_time("both_marks_before_it_lets_go", || {
+        let waits: Arc<Waits<MemEnv, Released>> = waits(Arc::new(MemEnv::new(7)), 2, 2);
+        let [mut holder, mut asked] = sessions(&waits);
+        let relation: Arc<Table<u8, Released>> = Arc::new(Table::new(&RELATION));
+        take(&mut holder, &relation, b'r', AE).unwrap();
+        ask(&mut asked, &relation, b'r', AE).unwrap();
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (dies, looks) = (Arc::clone(&waits), Arc::clone(&seen));
+        waits.set_hook(
+            Hook::InBoth,
+            Box::new(|| panic!("the test's own, inside both")),
+        );
+        let died = std::thread::spawn(move || {
+            let pool = Arc::clone(&dies.pool);
+            AFTER.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |held: &'static str| {
+                    let marked = pool.poison().class().is_some();
+                    looks
+                        .lock()
+                        .unwrap()
+                        .push((held, std::thread::panicking(), marked));
+                }));
+            });
+            holder.release(&relation, b'r', mode(AE).bit())
+        });
+        assert!(died.join().is_err());
+        let seen = seen.lock().unwrap();
+        // Whether the mark stood at the first release, while unwinding, of a mutex holding
+        // `held`: the graph's, and the table's (the one BTreeMap the module guards).
+        let marked_at = |is: fn(&'static str) -> bool| {
+            seen.iter()
+                .copied()
+                .find(|(held, unwinding, _)| *unwinding && is(held))
+                .map(|(_, _, marked)| marked)
+        };
+        let graph = marked_at(|held| held == std::any::type_name::<Graph>());
+        let table = marked_at(|held| held.contains("BTreeMap<"));
+        assert_eq!(
+            (graph, table),
+            (Some(true), Some(true)),
+            "a mutex was let go before the mark: {seen:?}"
+        );
+    });
 }
 
 /// The gate wants the number: how long one search of `t_queue_cost`'s queues takes, since a

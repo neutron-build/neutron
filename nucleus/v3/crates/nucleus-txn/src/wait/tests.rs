@@ -616,14 +616,20 @@ fn a_panic_marks_before_it_broadcasts() {
 /// once it has let its mutex go, calls the hook of the dropping thread. So a test sees the
 /// store's mark at the release itself. A thread blocked on that mutex cannot: the release and
 /// the next drop are a few instructions apart, and no schedule of the harness may panic.
-struct Released;
+/// Card B-2b-C's tests of `Both`'s order use it too.
+pub(super) struct Released;
 
 /// A guard of [`Released`]: the platform's, then the hook.
-struct Then<'a, T: Send + 'a>(Option<std::sync::MutexGuard<'a, T>>);
+pub(super) struct Then<'a, T: Send + 'a>(Option<std::sync::MutexGuard<'a, T>>);
+
+/// What runs on this thread after a guard of [`Released`] has let its mutex go: it gets the
+/// name of the type the mutex held, as `type_name` gives it, so that a test can tell one
+/// release from another.
+type After = Box<dyn FnMut(&'static str)>;
 
 thread_local! {
-    /// What runs on this thread after a guard of [`Released`] has let its mutex go.
-    static AFTER: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// The hook of the thread for the guards of [`Released`], if it has one.
+    pub(super) static AFTER: RefCell<Option<After>> = const { RefCell::new(None) };
 }
 
 impl<T: Send> Deref for Then<'_, T> {
@@ -646,7 +652,7 @@ impl<T: Send> Drop for Then<'_, T> {
         if self.0.take().is_some() {
             AFTER.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().as_mut() {
-                    hook();
+                    hook(std::any::type_name::<T>());
                 }
             });
         }
@@ -768,7 +774,7 @@ fn a_release_follows_the_mark() {
     let died = std::thread::spawn(move || {
         let pool = Arc::clone(&dies.pool);
         AFTER.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
+            *hook.borrow_mut() = Some(Box::new(move |_held: &'static str| {
                 looks.lock().unwrap().push(pool.poison().class().is_some());
             }));
         });

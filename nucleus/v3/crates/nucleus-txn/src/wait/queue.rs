@@ -463,7 +463,10 @@ impl<E: Env, P: Primitives> Session<E, P> {
     /// # Errors
     ///
     /// In this order: the poison's error; what [`Answer::Refuse`] gave; then from the wait, as
-    /// [`Session::wait_queued`] answers.
+    /// [`Session::wait_queued`] answers. The poison's error and the cancel's error come from
+    /// stage B of the join, and so may a refusal: a lock that is free, or held already in this
+    /// mode, is granted by stage A, which looks at neither the poison mark nor the cancel
+    /// flag.
     pub fn acquire<K: Ord + Copy + Send>(
         &mut self,
         table: &Table<K, P>,
@@ -489,6 +492,9 @@ impl<E: Env, P: Primitives> Session<E, P> {
     /// # Errors
     ///
     /// In this order: the poison's error; the cancel's error; what [`Answer::Refuse`] gave.
+    /// These are stage B's, where nothing has changed yet: a lock that is free, or held already
+    /// in this mode, is granted by stage A, which looks at neither the poison mark nor the
+    /// cancel flag.
     pub(super) fn join<K: Ord + Copy + Send>(
         &mut self,
         table: &Table<K, P>,
