@@ -4,7 +4,14 @@
 //! helpers of [`super::tests`].
 #![allow(clippy::indexing_slicing)]
 
+use std::collections::BTreeSet;
+
+use nucleus_mem::List;
+use proptest::prelude::*;
+
+use super::graph::{Edge, Graph};
 use super::queue::{Lock, Mode, Modes, Object};
+use super::tests::memory;
 
 /// PostgreSQL 17's conflicts of the eight relation modes, weakest first: AS, RS, RE, SUE, S,
 /// SRE, E, AE (C-T0 §6.1 "Relation locks"). For each, a bit for each mode it conflicts with.
@@ -166,9 +173,10 @@ fn an_object_counts_its_holders_by_mode() {
 #[test]
 fn a_record_pays_for_its_room() {
     println!(
-        "sizes: Lock {} bytes, Object {} bytes; a record pays {} bytes",
+        "sizes: Lock {} bytes, Object {} bytes, a graph node {} bytes; a record pays {} bytes",
         size_of::<Lock>(),
         size_of::<Object>(),
+        Graph::NODE_BYTES,
         Object::RECORD_BYTES
     );
     assert_eq!(
@@ -197,5 +205,207 @@ fn a_record_pays_for_its_room() {
             bytes <= paid,
             "{records} records: {bytes} bytes of {paid} paid"
         );
+    }
+}
+/// The walk of the object at `place` against: grant the first that can go, again and again,
+/// the way PostgreSQL's `ProcLockWakeup` does (C-T0 §6.3 "The releaser grants"); one visit
+/// for each request at most; and the holders as they were, and those granted.
+fn check_walk(graph: &mut Graph, place: u32) -> Result<(), String> {
+    let object = graph.object(place).map_err(|_| "no object at that place")?;
+    let mut holders: Vec<(u32, Mode)> = object
+        .holders
+        .iter()
+        .map(|h| (h.slot(), h.mode()))
+        .collect();
+    let mut left: Vec<(u32, Mode)> = object
+        .queue()
+        .iter()
+        .map(|q| (q.slot(), q.mode()))
+        .collect();
+    let len = left.len();
+    let mut want = BTreeSet::new();
+    while let Some(i) = (0..left.len()).find(|&i| {
+        let (slot, mode) = left[i];
+        let ok = |&(other, held): &(u32, Mode)| {
+            other == slot || object.conflicts(mode) & held.bit() == 0
+        };
+        holders.iter().chain(&left[..i]).all(ok)
+    }) {
+        let granted = left.remove(i);
+        want.insert(granted.0);
+        holders.push(granted);
+    }
+    graph.reset_count();
+    let mut got = BTreeSet::new();
+    graph
+        .walk(place, &mut |slot| {
+            got.insert(slot);
+        })
+        .map_err(|_| "the walk broke")?;
+    if got != want {
+        return Err(format!("the walk granted {got:?}, not {want:?}"));
+    }
+    if graph.visits() > len as u64 {
+        return Err(format!("{} visits of {len} requests", graph.visits()));
+    }
+    let object = graph.object(place).map_err(|_| "no object at that place")?;
+    let mut after: Vec<(u32, Mode)> = object
+        .holders
+        .iter()
+        .map(|h| (h.slot(), h.mode()))
+        .collect();
+    let key = |&(slot, mode): &(u32, Mode)| (slot, mode.index());
+    after.sort_by_key(key);
+    holders.sort_by_key(key);
+    if after != holders {
+        return Err(format!("the holders are {after:?}, not {holders:?}"));
+    }
+    Ok(())
+}
+
+/// The steps of the model's `round` (`model-B-2b-B/queue.rs`): random holds, joins, leaves,
+/// releases and `wait_for` edges, on `objects` objects and `n` sessions, on the graph. After
+/// each step a walk grants what granting the first that can go, again and again, grants, and
+/// visits each request once at most; and every node knows its request's place.
+fn round(
+    n: usize,
+    objects: usize,
+    holds: &[(u32, u32, u8)],
+    steps: &[(u32, u8, u8, Vec<u8>)],
+) -> Result<(), TestCaseError> {
+    let memory = memory(1 << 20);
+    let mut graph = Graph::new(n);
+    for _ in 0..objects {
+        let place = graph.place().unwrap();
+        graph.put(place, Box::new(Object::new(&RELATION))).unwrap();
+    }
+    for &(o, s, m) in holds {
+        let (place, slot, mode) = (
+            (o as usize % objects) as u32,
+            (s as usize % n) as u32,
+            mode(m % 8),
+        );
+        let mut object = graph.take(place).unwrap();
+        let own = object.own(slot);
+        if own & mode.bit() == 0 && object.conflicts(mode) & object.held_by_others(own) == 0 {
+            object.make_room();
+            object.add(Lock::held(slot, mode));
+        }
+        graph.put(place, object).unwrap();
+    }
+    // The edges `wait_for` stored, plain; and who holds a list of them, empty or not.
+    let (mut stored, mut lists) = (BTreeSet::new(), BTreeSet::new());
+    for &(draw, what, m, ref tos) in steps {
+        let (slot, what, mode) = ((draw as usize % n) as u32, what % 5, mode(m % 8));
+        let place = (draw as usize / n % objects) as u32;
+        // The session waits if it has a request, or a list of `wait_for` edges.
+        let waiting = graph.request(slot).unwrap().is_some() || lists.contains(&slot);
+        match what {
+            // `wait_for`: one edge, or two.
+            0 if !waiting => {
+                let mut edges = List::new(&memory);
+                let tos: BTreeSet<u32> = tos
+                    .iter()
+                    .map(|&to| (to as usize % n) as u32)
+                    .filter(|&to| to != slot)
+                    .collect();
+                edges.room(tos.len()).unwrap();
+                for to in tos {
+                    edges.push(Edge::to(to)).unwrap();
+                    stored.insert((slot, to));
+                }
+                graph.insert(slot, edges).unwrap();
+                lists.insert(slot);
+            }
+            // The wait is over: a request leaves, and its leaving walks; or the edges go.
+            1 if waiting => {
+                if let Some(request) = graph.request(slot).unwrap() {
+                    graph.leave(slot).unwrap();
+                    let checked = check_walk(&mut graph, request.object);
+                    prop_assert!(checked.is_ok(), "the walk after a leave: {checked:?}");
+                } else {
+                    prop_assert!(graph.remove(slot).unwrap().is_some());
+                    stored.retain(|(from, _)| *from != slot);
+                    lists.remove(&slot);
+                }
+            }
+            // A release of all the session holds on an object.
+            2 if !waiting => {
+                let mut object = graph.take(place).unwrap();
+                object.drop_holds(slot, 0xFF);
+                graph.put(place, object).unwrap();
+                let checked = check_walk(&mut graph, place);
+                prop_assert!(checked.is_ok(), "the walk after a release: {checked:?}");
+            }
+            // A hold, or a request by the tests' rule: PostgreSQL's place, without its early 40P01.
+            3 if !waiting => {
+                let (own, hold, at) = {
+                    let object = graph.object(place).unwrap();
+                    let own = object.own(slot);
+                    let at = object
+                        .queue()
+                        .iter()
+                        .position(|q| object.conflicts(q.mode()) & own != 0)
+                        .unwrap_or(object.queue().len());
+                    let waits_for = object.conflicts(mode)
+                        & (object.held_by_others(own) | object.asked_before(at))
+                        != 0;
+                    let early = object
+                        .queue()
+                        .get(at)
+                        .is_some_and(|q| object.conflicts(mode) & q.own() != 0);
+                    // A transaction holds a mode once: it asks for none it holds.
+                    (
+                        own,
+                        !waits_for && own & mode.bit() == 0,
+                        (!early && own & mode.bit() == 0).then_some(at),
+                    )
+                };
+                if hold {
+                    let mut object = graph.take(place).unwrap();
+                    object.make_room();
+                    object.add(Lock::held(slot, mode));
+                    graph.put(place, object).unwrap();
+                } else if let Some(at) = at {
+                    graph
+                        .join(place, at, Lock::request(slot, mode, own))
+                        .unwrap();
+                }
+            }
+            _ => {}
+        }
+        // Every node knows its request's place, and each request says what its session holds.
+        for slot in 0..n as u32 {
+            if let Some(request) = graph.request(slot).unwrap() {
+                let object = graph.object(request.object).unwrap();
+                let at = object.queue().get(request.place as usize).unwrap();
+                prop_assert_eq!((at.slot(), at.mode()), (slot, request.mode));
+                prop_assert_eq!(at.own(), object.own(slot));
+            }
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+    /// The queue against a plain model, as the model's `round` does (`model-B-2b-B/queue.rs`):
+    /// random holds, joins, leaves, releases and `wait_for` edges, on up to three objects and
+    /// two to eight sessions. After each step a walk grants what granting the first that can
+    /// go, again and again, grants, and visits each request once at most; and every node knows
+    /// its request's place. (The search's half comes with the search.)
+    #[test]
+    fn the_queue_is_a_set_of_edges(
+        n in 2u32..=8,
+        kinds in 1u32..=3,
+        holds in prop::collection::vec((any::<u32>(), any::<u32>(), any::<u8>()), 0..48),
+        steps in prop::collection::vec(
+            (any::<u32>(), any::<u8>(), any::<u8>(), prop::collection::vec(any::<u8>(), 0..2)),
+            24,
+        ),
+    ) {
+        let (n, objects) = (n as usize, kinds.min(n) as usize);
+        round(n, objects, &holds, &steps)?;
     }
 }

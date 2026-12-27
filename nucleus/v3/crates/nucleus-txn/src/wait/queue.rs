@@ -1,5 +1,6 @@
 //! The queue of relation and advisory locks (C-T0 §6.3 "Queueing"; card B-2b-B): what a lock
-//! is, and the object that holds the locks on one key and the requests that wait for it.
+//! is, the object that holds the locks on one key and the requests that wait for it, and what
+//! a node of the wait-for graph keeps of a request.
 //!
 //! Card B-2a builds the two tables on this: the rule for where a request goes, with the early
 //! 40P01 of C-T0 §6.3 "Queueing", the charge to `lock_mem`, and the calls at commit, abort and
@@ -31,6 +32,18 @@ impl Mode {
     pub(super) fn index(self) -> usize {
         usize::from(self.0)
     }
+}
+
+/// In a graph's node, beside `edges`: the request the session has in a queue. `None`: it does
+/// not queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Request {
+    /// The place of its object in the graph's slab.
+    pub(super) object: u32,
+    /// The mode it asks for.
+    pub(super) mode: Mode,
+    /// Its place in the object's queue.
+    pub(super) place: u32,
 }
 
 /// For each mode, the modes it conflicts with, one bit each. Symmetric (C-T0 §6.1 "Relation

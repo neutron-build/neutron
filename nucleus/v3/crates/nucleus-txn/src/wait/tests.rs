@@ -151,7 +151,7 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn memory(cap: usize) -> Arc<dyn Account> {
+pub(super) fn memory(cap: usize) -> Arc<dyn Account> {
     Capped::new(cap, None)
 }
 
