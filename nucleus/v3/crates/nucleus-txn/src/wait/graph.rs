@@ -375,6 +375,12 @@ impl Graph {
         Ok(())
     }
 
+    /// For tests: how many such looks `slot` had.
+    #[cfg(test)]
+    pub(super) fn slept(&self, slot: Slot) -> Result<u32, Broken> {
+        self.count.slept.get(slot as usize).copied().ok_or(Broken)
+    }
+
     /// For tests: the steps of the searches since the last [`Graph::reset_count`].
     #[cfg(test)]
     pub(super) fn steps(&self) -> u64 {

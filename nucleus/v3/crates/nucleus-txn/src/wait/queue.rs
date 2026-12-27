@@ -280,6 +280,13 @@ impl<K: Ord + Copy + Send, P: Primitives> Table<K, P> {
         }
     }
 
+    /// For tests: whether the table's mutex is free, as a probe in the broadcast sees it. A
+    /// poisoned one is let go too: it is refused at once, and a held one blocks.
+    #[cfg(test)]
+    pub(super) fn is_free(&self) -> bool {
+        !matches!(self.objects.try_lock(), Ok(None))
+    }
+
     /// For tests: whether `slot` holds a lock on `key`, and whether it asks for one. The
     /// table's mutex, then the graph's.
     #[cfg(test)]
@@ -821,6 +828,16 @@ type HookFn = Box<dyn Fn() + Send>;
 
 #[cfg(test)]
 impl<E: Env, P: Primitives> Waits<E, P> {
+    /// For a test: what runs at `hook` from now on. A hook that panicked is not run again.
+    pub(super) fn set_hook(&self, hook: Hook, runs: HookFn) {
+        let mut hooks = self.hooks.lock().unwrap();
+        *match hook {
+            Hook::InBoth => &mut hooks.0,
+            Hook::BeforeSignal => &mut hooks.1,
+        } = Some(runs);
+        self.hooked.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Run the hook at `hook`, if a test set one.
     fn fire(&self, hook: Hook) {
         // A plain atomic, and not the sync layer's: a hook must not add a scheduling point to

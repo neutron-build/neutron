@@ -6,21 +6,24 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nucleus_env::{Env, MemEnv};
 use nucleus_mem::List;
+use nucleus_store::buf::{Joiner, Waiters};
 use nucleus_store::poison::ENGINE_INVARIANT;
 use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
-use nucleus_store_testkit::{Harness, Shuttle};
+use nucleus_store_testkit::{Bounds, Harness, Shuttle};
 use proptest::prelude::*;
 
 use super::graph::{Edge, Graph};
-use super::queue::{Answer, Joined, Lock, Look, Mode, Modes, Object, Table};
+use super::queue::{Answer, Hook, Joined, Lock, Look, Mode, Modes, Object, Table};
 use super::tests::{
-    NEVER, NOW, PCT, Said, acquire, expect, memory, model, ms, run, step, text, until_ended, waits,
+    EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, memory, model, ms, run,
+    sessions, step, text, until_ended, waits,
 };
-use super::{Session, Waits};
+use super::{Acquire, Cancel, Session, Waits};
 use crate::TxnError;
 
 /// PostgreSQL 17's conflicts of the eight relation modes, weakest first: AS, RS, RE, SUE, S,
@@ -1122,4 +1125,467 @@ fn t_queue_cost() {
         assert_eq!(signals, N, "one signal for each grant");
         assert!(visits <= N, "a release visited {visits} requests");
     }
+}
+/// An acquire whose `lock_timeout` has passed already: [`Acquire::new`] keeps no zero, and a
+/// zero is what has passed.
+fn passed() -> Acquire {
+    Acquire {
+        lock_timeout: Some(Duration::ZERO),
+        deadlock_timeout: NEVER,
+        memory: memory(1 << 20),
+        first_wait: None,
+    }
+}
+
+/// How many of `slot`'s looks found its request still waiting, and nothing else: a wake that
+/// changed nothing.
+fn slept<E: Env, P: Primitives>(waits: &Waits<E, P>, slot: u32) -> Result<u32, String> {
+    waits.on_graph(|g| g.slept(slot)).map_err(text)
+}
+
+/// The four forms of `t_queue_grant_race`: what stands at the holder's release, while `R1`'s
+/// look is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Race {
+    /// `R1`'s `lock_timeout` has passed already.
+    TimedOut,
+    /// `R1`'s search falls due at once.
+    SearchDue,
+    /// `R1`'s cancel flag is set before the release.
+    CancelledBefore,
+    /// `R1`'s cancel flag is set after the release.
+    CancelledAfter,
+}
+use Race::{CancelledAfter, CancelledBefore, SearchDue, TimedOut};
+
+/// C-T0 §6.3's `t_queue_grant_race`, on a filled queue: one holder of AE, `R1` behind it for
+/// AE and `R2` behind `R1`. `R1` waits in its own thread while the main thread releases and
+/// then waits as `R2`. `R1` holds the lock when its wait ends if and only if it got `Ok`, or
+/// was cancelled after the grant; then it releases if it holds, and `R2` gets `Ok`. The atomics
+/// count, in plain `std` (the harness's model threads share one), the schedules in which the
+/// walk granted `R1`, those in which it did not, and those in which `R1` looked before the
+/// release and found nothing.
+fn grant_race<P: Primitives>(
+    form: Race,
+    granted: &Arc<AtomicUsize>,
+    left: &Arc<AtomicUsize>,
+    looked: &Arc<AtomicUsize>,
+) -> Said {
+    let (_env, [mut holder, mut r1, mut r2]) = model::<P, 3>(1);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "the holder",
+        holder.acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+        Ok(()),
+    )?;
+    for asked in [&mut r1, &mut r2] {
+        asks(
+            "a request",
+            asked.join(&relation, b'r', mode(AE), |o, own| {
+                postgres(mode(AE), o, own)
+            }),
+        )?;
+    }
+    let mut first = match form {
+        TimedOut => passed(),
+        SearchDue => acquire(None, NOW),
+        _ => acquire(None, NEVER),
+    };
+    let cancel = matches!(form, CancelledBefore | CancelledAfter).then(|| r1.canceller());
+    let (for_1, waits) = (Arc::clone(&relation), Arc::clone(&r1.waits));
+    let (looked, granted, left) = (Arc::clone(looked), Arc::clone(granted), Arc::clone(left));
+    let one = Shuttle::spawn(move || {
+        let slot = r1.slot;
+        let before = slept(&waits, slot)?;
+        let r = r1.wait_queued(&for_1, b'r', &mut first);
+        let again = slept(&waits, slot)? > before;
+        // What the object says of R1 now.
+        let holds = state(&for_1, &waits, b'r', slot).0;
+        match (&r, holds) {
+            (Ok(()), true) => {}
+            (Err(TxnError::Canceled(_)), _) => {}
+            (Err(TxnError::LockTimeout), false) if form == TimedOut => {}
+            _ => return Err(format!("R1 got {r:?}, and holds {holds}")),
+        }
+        if again {
+            looked.fetch_add(1, Ordering::SeqCst);
+        }
+        if holds {
+            granted.fetch_add(1, Ordering::SeqCst);
+            r1.release(&for_1, b'r', mode(AE).bit()).map_err(text)?;
+        } else {
+            left.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok::<_, String>((r, holds))
+    });
+    if let Some(cancel) = cancel.clone().filter(|_| form == CancelledBefore) {
+        cancel.cancel(Cancel::Request).map_err(text)?;
+    }
+    expect(
+        "the release",
+        holder.release(&relation, b'r', mode(AE).bit()),
+        Ok(()),
+    )?;
+    if let Some(cancel) = cancel.filter(|_| form == CancelledAfter) {
+        cancel.cancel(Cancel::Request).map_err(text)?;
+    }
+    expect(
+        "R2",
+        r2.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
+        Ok(()),
+    )?;
+    let (r, holds) = Shuttle::join(one)??;
+    if form == CancelledAfter && !holds {
+        return Err(format!(
+            "cancelled after the grant, R1 got {r:?} and does not hold the lock"
+        ));
+    }
+    if form != TimedOut && r == Err(TxnError::LockTimeout) {
+        return Err(format!("R1 got {r:?}"));
+    }
+    Ok(())
+}
+
+/// Three counts of schedules, in plain atomics.
+fn counts() -> (Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+}
+
+fn more_than_zero(count: &AtomicUsize, what: &str) {
+    let count = count.load(Ordering::SeqCst);
+    assert!(count > 0, "in no schedule was a request {what}");
+}
+
+fn say(form: Race, granted: &AtomicUsize, left: &AtomicUsize, looked: &AtomicUsize) {
+    println!(
+        "t_queue_grant_race, {form:?}: granted in {}, left without the lock in {}, looked before the release and found nothing in {} schedules",
+        granted.load(Ordering::SeqCst),
+        left.load(Ordering::SeqCst),
+        looked.load(Ordering::SeqCst)
+    );
+}
+
+fn race_forms<P: Primitives>(bounds: Bounds) {
+    for form in [TimedOut, SearchDue, CancelledBefore, CancelledAfter] {
+        let (granted, left, looked) = counts();
+        let (g, l, k) = (Arc::clone(&granted), Arc::clone(&left), Arc::clone(&looked));
+        run(
+            &format!("t_queue_grant_race, {form:?}"),
+            bounds,
+            move || grant_race::<P>(form, &g, &l, &k),
+        );
+        say(form, &granted, &left, &looked);
+        // In the two forms where the release and R1's leaving race, both outcomes must have
+        // come: a form in which one never comes has not reached its case.
+        if matches!(form, TimedOut | CancelledBefore) {
+            more_than_zero(&granted, "granted at the release");
+            more_than_zero(&left, "left without the lock");
+        }
+        // And R1 must have looked before the release, with its search due, and found nothing.
+        if form == SearchDue {
+            more_than_zero(&looked, "woken without a grant");
+        }
+    }
+}
+
+/// C-T0 §6.3's `t_queue_grant_race` (sampled at PCT, depth 3, 1,000 schedules, a fixed seed).
+#[test]
+fn t_queue_grant_race() {
+    race_forms::<Shuttle>(PCT);
+}
+
+/// The every-schedule form of `t_queue_grant_race` (ruled 12-26): the four forms on `Fewer`
+/// with `EVERY`; it passes only if the search ended.
+#[test]
+#[ignore = "every schedule"]
+fn t_queue_grant_race_every_schedule() {
+    race_forms::<Fewer>(EVERY);
+}
+
+/// C-T0 §6.3's late signal (mutant QUEUE-LATE-SIGNAL): as the first form, and `R1`, once it
+/// got `Ok`, releases and queues at once for a second object that the main thread's other
+/// session holds and releases last. The signal of the first grant may arrive in `R1`'s second
+/// wait: it ends that wait under no schedule. When the second wait returns `Ok`, `R1` is among
+/// the second object's holders. The atomic counts, in plain `std`, the schedules in which the
+/// second wait was woken without a grant.
+fn late_signal<P: Primitives>(woken: &Arc<AtomicUsize>) -> Said {
+    let (env, [mut holder, mut r1, mut r2, mut other]) = model::<P, 4>(1);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "the holder",
+        holder.acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+        Ok(()),
+    )?;
+    for asked in [&mut r1, &mut r2] {
+        asks(
+            "a request",
+            asked.join(&relation, b'r', mode(AE), |o, own| {
+                postgres(mode(AE), o, own)
+            }),
+        )?;
+    }
+    expect(
+        "the other holder",
+        other.acquire(&relation, b's', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+        Ok(()),
+    )?;
+    let (for_1, waits) = (Arc::clone(&relation), Arc::clone(&r1.waits));
+    let woken = Arc::clone(woken);
+    let one = Shuttle::spawn(move || {
+        let slot = r1.slot;
+        // As the first form: R1's `lock_timeout` has passed, so its look is due at once.
+        let mut first = passed();
+        match r1.wait_queued(&for_1, b'r', &mut first) {
+            Ok(()) => r1.release(&for_1, b'r', mode(AE).bit()).map_err(text)?,
+            Err(TxnError::LockTimeout) => {}
+            r => return Err(format!("R1's first wait: {r:?}")),
+        }
+        // It queues at once for the second object.
+        asks(
+            "R1 queues for s",
+            r1.join(&for_1, b's', mode(AE), |o, own| postgres(mode(AE), o, own)),
+        )?;
+        let before = slept(&waits, slot)?;
+        expect(
+            "R1's second wait",
+            r1.wait_queued(&for_1, b's', &mut acquire(None, NEVER)),
+            Ok(()),
+        )?;
+        if slept(&waits, slot)? > before {
+            woken.fetch_add(1, Ordering::SeqCst);
+        }
+        if !state(&for_1, &waits, b's', slot).0 {
+            return Err("R1's second wait ended, and it is not among the holders".into());
+        }
+        r1.release(&for_1, b's', mode(AE).bit()).map_err(text)?;
+        Ok::<_, String>(r1)
+    });
+    expect(
+        "the release",
+        holder.release(&relation, b'r', mode(AE).bit()),
+        Ok(()),
+    )?;
+    expect(
+        "R2",
+        r2.wait_queued(&relation, b'r', &mut acquire(None, NEVER)),
+        Ok(()),
+    )?;
+    // R1 is parked in its second wait, so its request is in the queue of `s`: the clock says so,
+    // since that wait is the one with a deadline now. No thread spins.
+    env.await_waiting(1)?;
+    // The signal of R1's grant may have reached it already: that is the race.
+    expect(
+        "the last release",
+        other.release(&relation, b's', mode(AE).bit()),
+        Ok(()),
+    )?;
+    drop(Shuttle::join(one)??);
+    Ok(())
+}
+
+fn late_signal_forms<P: Primitives>(bounds: Bounds, every: bool) {
+    let woken = Arc::new(AtomicUsize::new(0));
+    let for_run = Arc::clone(&woken);
+    run("t_queue_late_signal", bounds, move || {
+        late_signal::<P>(&for_run)
+    });
+    more_than_zero(&woken, "woken without a grant in its second wait");
+    if every {
+        println!(
+            "t_queue_late_signal, every schedule: the second wait was woken without a grant in {} schedules",
+            woken.load(Ordering::SeqCst)
+        );
+    } else {
+        println!(
+            "t_queue_late_signal: the second wait was woken without a grant in {} of 1,000 schedules",
+            woken.load(Ordering::SeqCst)
+        );
+    }
+}
+
+#[test]
+fn t_queue_late_signal() {
+    late_signal_forms::<Shuttle>(PCT, false);
+}
+
+/// The every-schedule form of `t_queue_late_signal` (ruled 12-26): `Fewer` with `EVERY`.
+#[test]
+#[ignore = "every schedule"]
+fn t_queue_late_signal_every_schedule() {
+    late_signal_forms::<Fewer>(EVERY, true);
+}
+
+/// One request parked and one joining while the test marks and broadcasts: both get the mark's
+/// error (C-T0 §6.3 "A poisoned store"; mutant QUEUE-POISON-LOOK).
+fn poisoned_queues<P: Primitives>() -> Said {
+    let (_env, [mut holder, mut r1, mut r2]) = model::<P, 3>(1);
+    let relation: Arc<Table<u8, P>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    expect(
+        "the holder",
+        holder.acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+        Ok(()),
+    )?;
+    asks(
+        "a request",
+        r1.join(&relation, b'r', mode(AE), |o, own| {
+            postgres(mode(AE), o, own)
+        }),
+    )?;
+    let (for_1, for_2) = (Arc::clone(&relation), Arc::clone(&relation));
+    let parked =
+        Shuttle::spawn(move || (r1.wait_queued(&for_1, b'r', &mut acquire(None, NEVER)), r1));
+    let joining = Shuttle::spawn(move || {
+        (
+            r2.acquire(
+                &for_2,
+                b'r',
+                mode(AE),
+                &mut acquire(None, NEVER),
+                |o, own| postgres(mode(AE), o, own),
+            ),
+            r2,
+        )
+    });
+    holder.waits.pool.poison().mark(ENGINE_INVARIANT);
+    holder.waits.pool.broadcast();
+    let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+    expect("the parked one", Shuttle::join(parked)?.0, stopped.clone())?;
+    expect("the joining one", Shuttle::join(joining)?.0, stopped)
+}
+
+/// C-T0 §6.3 "A poisoned store" and "Who grants if the releaser dies": the mark and the
+/// broadcast end a parked request and a joining one; a panic between the walk and its signals,
+/// where a test hook stands, gives the granted request and the one behind it XX000; and a panic
+/// inside `both` makes the mark and lets both mutexes go before it broadcasts.
+#[test]
+fn t_queue_poison() {
+    run(
+        "t_queue_poison, the mark and the broadcast",
+        PCT,
+        poisoned_queues::<Shuttle>,
+    );
+    a_panic_after_the_walk();
+    a_panic_inside_both();
+}
+
+/// On real threads and within a time limit: a test's hook panics between the walk and its
+/// signals. The granted request and the one behind it both get XX000, the granted one by the
+/// broadcast alone, since nobody signalled it (mutant SIGNAL-PANIC-UNMARKED).
+fn a_panic_after_the_walk() {
+    in_time(
+        "t_queue_poison, a panic between the walk and its signals",
+        || {
+            let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 3, 3);
+            let [mut holder, mut r1, mut r2] = sessions(&waits);
+            let relation: Arc<Table<u8, StdPrimitives>> = Arc::new(Table::new(&RELATION));
+            let mut acq = acquire(None, NEVER);
+            holder
+                .acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+                    postgres(mode(AE), o, own)
+                })
+                .unwrap();
+            for asked in [&mut r1, &mut r2] {
+                asked
+                    .join(&relation, b'r', mode(AE), |o, own| {
+                        postgres(mode(AE), o, own)
+                    })
+                    .unwrap();
+            }
+            let (for_1, for_2) = (Arc::clone(&relation), Arc::clone(&relation));
+            let one = std::thread::spawn(move || {
+                (r1.wait_queued(&for_1, b'r', &mut acquire(None, NOW)), r1)
+            });
+            let two = std::thread::spawn(move || {
+                (r2.wait_queued(&for_2, b'r', &mut acquire(None, NOW)), r2)
+            });
+            // Until both sleep. Were they slower than this, the answer would be the same.
+            std::thread::sleep(ms(300));
+            waits.set_hook(
+                Hook::BeforeSignal,
+                Box::new(|| panic!("the test's own, between the walk and its signals")),
+            );
+            let for_h = Arc::clone(&relation);
+            let died = std::thread::spawn(move || holder.release(&for_h, b'r', mode(AE).bit()));
+            assert!(died.join().is_err());
+            assert_eq!(waits.pool.poison().class(), Some(ENGINE_INVARIANT));
+            let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+            assert_eq!(one.join().unwrap().0, stopped, "the granted request");
+            assert_eq!(two.join().unwrap().0, stopped, "the one behind it");
+        },
+    );
+}
+
+/// A test's own `Waiters` in the broadcast: what it saw when it was woken.
+struct Probe(
+    Arc<Waits<MemEnv, StdPrimitives>>,
+    Arc<Table<u8, StdPrimitives>>,
+    std::sync::Mutex<Vec<(bool, bool, bool)>>,
+);
+
+impl Waiters for Probe {
+    fn wake(&self) {
+        // Marked already, and both mutexes let go: a poisoned one is refused at once, and a
+        // held one blocks.
+        let marked = self.0.pool.poison().class().is_some();
+        let graph = !matches!(self.0.graph.try_lock(), Ok(None));
+        let table = self.1.is_free();
+        self.2.lock().unwrap().push((marked, graph, table));
+    }
+}
+
+/// The same with a panic inside `both`, where a test hook stands: the probe, in the free place
+/// `Joiner::Wal`, is woken by the broadcast and sees the mark made and both mutexes free
+/// (mutant BOTH-BROADCASTS-HELD).
+fn a_panic_inside_both() {
+    let waits: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 2, 2);
+    let [mut holder, mut asked] = sessions(&waits);
+    let relation: Arc<Table<u8, StdPrimitives>> = Arc::new(Table::new(&RELATION));
+    let mut acq = acquire(None, NEVER);
+    holder
+        .acquire(&relation, b'r', mode(AE), &mut acq, |o, own| {
+            postgres(mode(AE), o, own)
+        })
+        .unwrap();
+    asked
+        .join(&relation, b'r', mode(AE), |o, own| {
+            postgres(mode(AE), o, own)
+        })
+        .unwrap();
+    let probe = Arc::new(Probe(
+        Arc::clone(&waits),
+        Arc::clone(&relation),
+        std::sync::Mutex::new(Vec::new()),
+    ));
+    waits
+        .pool
+        .join_broadcast(Joiner::Wal, Arc::clone(&probe) as Arc<dyn Waiters>)
+        .unwrap();
+    waits.set_hook(
+        Hook::InBoth,
+        Box::new(|| panic!("the test's own, inside both")),
+    );
+    let died = std::thread::spawn(move || holder.release(&relation, b'r', mode(AE).bit()));
+    assert!(died.join().is_err());
+    // Two broadcasts: the section's own guards, then the pair that stands around the section
+    // and its signals. Each must see the mark made and both mutexes free.
+    let seen = probe.2.lock().unwrap();
+    assert!(
+        !seen.is_empty() && seen.iter().all(|seen| *seen == (true, true, true)),
+        "the probe saw {seen:?}"
+    );
 }
