@@ -110,7 +110,8 @@ fn crafted(first: u64, step: u64, longest: bool, magic: bool, end: bool) -> Vec<
 }
 
 #[test]
-#[ignore = "a measurement: in release, alone on the machine"]
+// By hand: a measurement: in release, alone on the machine.
+#[ignore]
 fn the_time_of_a_look() {
     let mut wrong = Vec::new();
     let mut within = |name: &str, took: Duration, most: u64| {
