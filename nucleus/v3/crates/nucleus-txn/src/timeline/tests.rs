@@ -477,8 +477,9 @@ fn the_prefix_is_the_plain_one() {
     assert!(floored > 0, "in no case did W start above 0");
 }
 
-/// A commit of ts `ts + 1` is given to `session`'s owner through the sequencer and appended
-/// by `append`: what B-1c-B's commit path will be.
+/// What the store does for a commit that has its ts and is lost, `case` by `case`, on real
+/// threads: the mark, a broadcast, and a waiter asleep for a holder that lives on woken with
+/// the mark's error.
 fn lost(case: Case) {
     let (pool, waits) = own_waits(3, 1);
     let marks: Arc<Marks<StdPrimitives>> = Marks::new();
@@ -1063,8 +1064,9 @@ fn ack_waits_forms<P: Primitives>(bounds: Bounds, every: bool) {
 }
 
 /// C-T0 §11's `t_ack_after_visible` over the prefix: `B`'s wait for its own commit returns
-/// only once the prefix reached it (I-ACK; I-ACK-PREFIX over visibility). Three forms at PCT,
-/// depth 3, 1,000 schedules, a fixed seed.
+/// only once the prefix reached it (I-ACK; I-ACK-PREFIX over visibility). Four forms at PCT,
+/// depth 3, 1,000 schedules, a fixed seed: `TwoThreads`, `Again`, `HigherInOnePlace` and
+/// `BothInOnePlace`, each of which must have reached its case.
 #[test]
 fn t_ack_waits_for_the_prefix() {
     ack_waits_forms::<Shuttle>(PCT, false);

@@ -93,6 +93,11 @@ impl<P: Primitives> Marks<P> {
 
     /// What `open` takes (C-T0 §3.7 step 2): it sets both to the recovered apply frontier and
     /// answers with `M`'s reader, which the store's checkpoints ask for `T` (S-STORE §13 step 0).
+    ///
+    /// It is called once, for the one open of the store whose marks these are: the closure it
+    /// answers with is used once, but `frontier` can be called again, and two timelines can
+    /// share one `Marks`; either would set both marks back to what it is given, under nobody's
+    /// mutex, while the store runs.
     pub fn frontier(self: &Arc<Self>) -> impl FnOnce(u64) -> Frontier + use<P> {
         let marks = Arc::clone(self);
         move |recovered| {
