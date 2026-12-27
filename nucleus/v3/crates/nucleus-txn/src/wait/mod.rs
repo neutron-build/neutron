@@ -148,6 +148,18 @@ impl Acquire {
             first_wait: None,
         }
     }
+
+    /// When the acquire gives up, and when it looks for a deadlock: both from its first wait,
+    /// which is now if it had none, and kept over all its retries (C-T0 §6.3 "Deadlock",
+    /// "NOWAIT, SKIP LOCKED, `lock_timeout`"). The one wait of a queued request is made by the
+    /// same rule.
+    fn deadlines(&mut self, now: Duration) -> (Option<Duration>, Option<Duration>) {
+        let begun = *self.first_wait.get_or_insert(now);
+        (
+            self.lock_timeout.and_then(|t| begun.checked_add(t)),
+            begun.checked_add(self.deadlock_timeout),
+        )
+    }
 }
 
 /// A parking place: the woken flags of its sessions, and what they sleep on.
@@ -371,6 +383,14 @@ impl<E: Env, P: Primitives> Waits<E, P> {
     }
 }
 
+/// Note in `to_wake` that `waiter` is to be woken: one bit for each slot, as [`Session`] keeps
+/// them. Whoever filled `to_wake` under its mutex calls [`Session::signal`] once it is let go.
+fn wake(to_wake: &mut Box<[u64]>, waiter: Slot) {
+    if let Some(word) = to_wake.get_mut((waiter / u64::BITS) as usize) {
+        *word |= 1 << (waiter % u64::BITS);
+    }
+}
+
 /// A session's part in the waits: its parking place, its cancel flag and its transaction.
 ///
 /// A session has one transaction at a time. Work that needs a second one beside it, as a
@@ -475,13 +495,18 @@ impl<E: Env, P: Primitives> Session<E, P> {
             to_wake,
             ..
         } = self;
-        waits.on_graph(|graph| {
-            graph.unblock(*slot, |waiter| {
-                if let Some(word) = to_wake.get_mut((waiter / u64::BITS) as usize) {
-                    *word |= 1 << (waiter % u64::BITS);
-                }
-            })
-        })?;
+        waits.on_graph(|graph| graph.unblock(*slot, |waiter| wake(to_wake, waiter)))?;
+        self.signal()
+    }
+
+    /// Wake those whom `to_wake` names, and empty it (C-T0 §6.3 "Waking", "The releaser
+    /// grants"). The caller has made the change under the mutex that guards it, has let go of
+    /// every mutex, and holds no latch or pin: a place's mutex is taken with nothing else held.
+    ///
+    /// # Errors
+    /// The poison's error.
+    fn signal(&mut self) -> Result<(), TxnError> {
+        let Session { waits, to_wake, .. } = self;
         for (n, word) in to_wake.iter_mut().enumerate() {
             while *word != 0 {
                 let waiter = n as u32 * u64::BITS + word.trailing_zeros();
@@ -528,9 +553,7 @@ impl<E: Env, P: Primitives> Session<E, P> {
         blockers: &[Blocker<P>],
     ) -> Result<(), TxnError> {
         let waits = &*self.waits;
-        let begun = *acquire.first_wait.get_or_insert_with(|| waits.env.now());
-        let lock_at = acquire.lock_timeout.and_then(|t| begun.checked_add(t));
-        let search_at = begun.checked_add(acquire.deadlock_timeout);
+        let (lock_at, search_at) = acquire.deadlines(waits.env.now());
 
         let mut edges = List::new(&acquire.memory);
         edges.room(blockers.len())?;
