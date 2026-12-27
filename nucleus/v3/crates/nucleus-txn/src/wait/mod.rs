@@ -56,6 +56,8 @@ use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 use crate::TxnError;
 use graph::{Broken, Edge, Graph};
 #[cfg(test)]
+pub(crate) use queue::Hook;
+#[cfg(test)]
 use queue::Hooks;
 pub use queue::{Answer, Lock, Mode, Modes, Object, Table};
 

@@ -66,6 +66,8 @@ use nucleus_store::sync::{AtomicU64, Mutex, MutexGuard, Primitives};
 use nucleus_store::wal::store::Frontier;
 
 use crate::TxnError;
+#[cfg(test)]
+use crate::wait::Hook;
 use crate::wait::{BroadcastOnPanic, MarkOnPanic, OnPanic, Owner, Session, Slot, Waits, wake};
 
 /// What other threads may read of the timeline without a mutex (card B-1c-A, C-2): the store
@@ -401,7 +403,8 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
     /// A commit is done, or flipped: the prefix's step under its mutex, then the signals with
     /// nothing held. The guards are declared `_broadcast` first and then `_mark`, so that they
     /// live until the signals are sent: a panic between the two makes the mark, then the
-    /// broadcast, as a panic under the prefix does through `Held` itself.
+    /// broadcast, as a panic under the prefix does through `Held` itself. No code between them
+    /// panics today; a test's hook stands there (card B-1c-D).
     fn land(&self, ts: u64, flipped: bool, session: &mut Session<E, P>) -> Result<(), TxnError> {
         let waits = &*self.waits;
         let _broadcast = BroadcastOnPanic(OnPanic::new(waits));
@@ -411,6 +414,12 @@ impl<E: Env, P: Primitives> Timeline<E, P> {
             prefix.land(&self.marks, ts, flipped, session.to_wake())
         };
         landed.map_err(|_| waits.stop())?;
+        // For tests only: between the prefix's release and the signals. A hook adds no
+        // scheduling point to the tests that set none.
+        #[cfg(test)]
+        {
+            waits.fire(Hook::BeforeSignal);
+        }
         session.signal()
     }
 
