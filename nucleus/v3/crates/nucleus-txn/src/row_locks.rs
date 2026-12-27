@@ -135,12 +135,37 @@ impl Holds {
     fn has_data(self) -> bool {
         self.data != 0
     }
+
+    /// With the data flag set at `seq`, by [`Holds::least`].
+    fn with_data(self, seq: Seq) -> Holds {
+        Holds {
+            data: Holds::least(self.data, seq),
+            ..self
+        }
+    }
+
+    /// What a `ROLLBACK TO s` leaves (C-T0 §5.5 step 3): every mode, and the data flag, first
+    /// held at a seq below `s`. The rest is let go.
+    fn left(self, s: Seq) -> Holds {
+        Holds {
+            first: self.first.map(|first| if first >= s { 0 } else { first }),
+            data: if self.data >= s { 0 } else { self.data },
+        }
+    }
+
+    /// Whether no mode is left.
+    fn none(self) -> bool {
+        self.modes() == 0
+    }
 }
 
 /// One owner's entry on a key.
 struct Entry<P: Primitives> {
     owner: Arc<Owner<P>>,
     holds: Holds,
+    /// How many acquires of this key its owner has made on this entry. Undo-acquire compares it
+    /// with the count at the acquire ([`TxnLocks::undo`]).
+    uses: u32,
 }
 
 impl<P: Primitives> Entry<P> {
@@ -207,9 +232,17 @@ impl<P: Primitives> Holders<P> {
         };
         stays.retain(|entry| !entry.ended());
         if stays.is_empty() {
-            return Holders::One(Entry { owner, holds });
+            return Holders::One(Entry {
+                owner,
+                holds,
+                uses: 1,
+            });
         }
-        stays.push(Entry { owner, holds });
+        stays.push(Entry {
+            owner,
+            holds,
+            uses: 1,
+        });
         Holders::Many(stays)
     }
 
@@ -412,12 +445,17 @@ impl<E: Env, P: Primitives> RowLocks<E, P> {
 /// What a tree's table in a transaction's list pays for (C-T0 §6.1 "Memory").
 const TREE: usize = 512;
 
-/// One key that the transaction locked: what its purge, and a `ROLLBACK TO`, visit (C-T0 §5.5,
-/// §3.3 "Purge").
+/// One acquisition of a key by the transaction, as the write set's key log has one (C-T0 §5.5):
+/// what its purge, and a `ROLLBACK TO`, visit (§3.3 "Purge").
 struct Held {
     key: Arc<[u8]>,
     /// The tree's place in `TxnLocks::trees`.
     tree: u32,
+    /// The command of the acquisition.
+    seq: Seq,
+    /// No record before this one has a higher seq. A BEFORE trigger writes at a later seq than
+    /// the statement that goes on after it (C-T0 §2.1), so `seq` itself may go back.
+    most: Seq,
 }
 
 /// What a transaction asks of a key.
@@ -432,7 +470,7 @@ pub struct Want<'a> {
     /// The command that asks. It is the seq at which the mode is first held (C-T0 §5.5): a
     /// command's number, so not 0, which says "not held".
     pub seq: Seq,
-    /// The operation writes the key, so its data flag may be set after the acquire.
+    /// The operation writes the key, so [`TxnLocks::set_data`] follows the acquire.
     pub writes: bool,
 }
 
@@ -458,11 +496,31 @@ pub enum Got {
     Skipped,
 }
 
-/// What an acquire did. Drop it to keep the lock.
+/// What an acquire did, for [`TxnLocks::set_data`] and [`TxnLocks::undo`]. Drop it to keep the
+/// lock.
 #[derive(Debug)]
 pub struct Taken {
+    /// The tree's place in the transaction's list.
+    tree: u32,
+    key: Arc<[u8]>,
     /// What the transaction held on the key before; `None` if it had no entry there.
     before: Option<Holds>,
+    /// How many acquires of the key the transaction had made, this one included.
+    uses: u32,
+    /// Whether the acquire changed the entry.
+    changed: bool,
+}
+
+/// What [`TxnLocks::undo`] found under the mutex.
+enum Undo {
+    /// No entry of the transaction on the key: this undo changed nothing.
+    Nothing,
+    /// The key was used since the acquire: the entry stays as it is (card B-1b-A, L-8).
+    Kept,
+    /// The previous entry is back.
+    Restored,
+    /// The entry is out: there was none before the acquire.
+    Removed,
 }
 
 /// What one look at a key found.
@@ -554,9 +612,36 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
         }
     }
 
+    /// Note the key for a `ROLLBACK TO` (C-T0 §5.5): a record whose `seq` is this acquisition's
+    /// and whose `most` is the highest seq any acquisition of the transaction has had, so that a
+    /// rollback finds every record taken since a savepoint, whatever order the seqs came in.
+    fn note(held: &mut List<Held>, key: Arc<[u8]>, place: u32, seq: Seq) -> Result<(), Broken> {
+        let most = held.last().map_or(seq, |last| last.most.max(seq));
+        // The room is made, so the push cannot be refused.
+        held.push(Held {
+            key,
+            tree: place,
+            seq,
+            most,
+        })
+        .map_err(|_| Broken)
+    }
+
+    /// Take back the record of an acquisition that was undone: the last one, if it is this key's.
+    fn unnote(&mut self, key: &[u8], place: u32) {
+        if self
+            .held
+            .last()
+            .is_some_and(|held| held.tree == place && held.key.as_ref() == key)
+        {
+            let last = self.held.len() - 1;
+            self.held.truncate(last);
+        }
+    }
+
     /// On a key where the transaction has its entry: the mode is taken again at `want.seq`, and
     /// the key is noted for a `ROLLBACK TO` if the entry changed, or if the operation writes and
-    /// the data flag is off, since that flag may be set after the acquire.
+    /// the data flag is off, since `set_data` may follow the acquire.
     fn strengthen(
         keys: &mut Keys<P>,
         owner: &Arc<Owner<P>>,
@@ -570,16 +655,17 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
         };
         let before = entry.holds;
         entry.holds = before.with(want.mode, want.seq);
-        if entry.holds != before || (want.writes && !before.has_data()) {
-            // The room is made, so the push cannot be refused.
-            held.push(Held {
-                key: Arc::clone(key),
-                tree: place,
-            })
-            .map_err(|_| Broken)?;
+        let changed = entry.holds != before;
+        entry.uses += 1;
+        if changed || (want.writes && !before.has_data()) {
+            Self::note(held, Arc::clone(key), place, want.seq)?;
         }
         Ok(Taken {
+            tree: place,
+            key: Arc::clone(key),
             before: Some(before),
+            uses: entry.uses,
+            changed,
         })
     }
 
@@ -661,14 +747,14 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
                     Holds::default().with(want.mode, want.seq),
                 );
                 keys.insert(Arc::clone(&key), holders);
-                // The room is made, so the push cannot be refused.
-                self.held
-                    .push(Held {
-                        key: Arc::clone(&key),
-                        tree: place,
-                    })
-                    .map_err(|_| Broken)?;
-                return Ok(Look::Held(Taken { before: None }));
+                Self::note(&mut self.held, Arc::clone(&key), place, want.seq)?;
+                return Ok(Look::Held(Taken {
+                    tree: place,
+                    key,
+                    before: None,
+                    uses: 1,
+                    changed: true,
+                }));
             };
             Self::strengthen(keys, &self.owner, &mut self.held, &key, place, want).map(Look::Held)
         })
@@ -775,6 +861,155 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
                 Look::Refused(refused) => return Err(refused.into()),
             }
         }
+    }
+
+    /// The transaction's top layer on the key has data from `seq` on: the entry's data flag is
+    /// set, as a store made under the entry's partition mutex, before the SSI writer-side check
+    /// (C-T0 §2.2 "Data flag", §5.1 "if the layer has data", §8.2). `taken` is the acquire's,
+    /// with `writes` set, and nothing has undone it.
+    ///
+    /// # Errors
+    ///
+    /// The poison's error; and that too, marking the store, when the transaction has no entry
+    /// on the key: a state this module did not make.
+    pub fn set_data(&mut self, taken: &Taken, seq: Seq) -> Result<(), TxnError> {
+        let waits = Arc::clone(&self.table.waits);
+        let Some(tree) = self.trees.get(taken.tree as usize) else {
+            return Err(waits.stop());
+        };
+        let set = under(&waits, tree, &taken.key, |keys, key| {
+            Ok(keys
+                .get_mut(key)
+                .and_then(|holders| holders.mine_mut(&self.owner))
+                .map(|entry| entry.holds = entry.holds.with_data(seq)))
+        })?;
+        // The mutex is let go: the store can stop.
+        if set.is_none() {
+            return Err(waits.stop());
+        }
+        Ok(())
+    }
+
+    /// The operation ends with no write and no lock (C-T0 §5.1 "Undo-acquire"): what its
+    /// acquire changed is taken back. An acquire that changed nothing undoes nothing, and bumps
+    /// nothing. One whose key the transaction has used since stays as it is, since the previous
+    /// entry would drop what that use needs (card B-1b-A, L-8). Otherwise the previous entry is
+    /// restored, or the entry removed if there was none, and the transaction's waiters wake.
+    ///
+    /// # Errors
+    ///
+    /// The poison's error. Then nothing was changed.
+    pub fn undo(&mut self, session: &mut Session<E, P>, taken: Taken) -> Result<(), TxnError> {
+        if !taken.changed {
+            return Ok(());
+        }
+        let waits = Arc::clone(&self.table.waits);
+        let Some(tree) = self.trees.get(taken.tree as usize) else {
+            return Err(waits.stop());
+        };
+        let (before, uses) = (taken.before, taken.uses);
+        let found = under(&waits, tree, &taken.key, |keys, key| {
+            let Some(entry) = keys
+                .get_mut(key)
+                .and_then(|holders| holders.mine_mut(&self.owner))
+            else {
+                return Ok(Undo::Nothing);
+            };
+            if entry.uses != uses {
+                return Ok(Undo::Kept);
+            }
+            match before {
+                Some(before) => {
+                    entry.holds = before;
+                    Ok(Undo::Restored)
+                }
+                None => {
+                    take_mine(keys, key, &self.owner);
+                    Ok(Undo::Removed)
+                }
+            }
+        })?;
+        let (key, place) = (taken.key, taken.tree);
+        match found {
+            Undo::Nothing | Undo::Kept => Ok(()),
+            Undo::Restored => {
+                self.unnote(&key, place);
+                // The entry is changed and the mutex let go: the bump and the wake follow
+                // (C-T0 §5.1 "it bumps the transaction's wake generation and wakes its
+                // waiters"; card B-1b-A, rule 2).
+                session.unblocked()
+            }
+            Undo::Removed => {
+                self.memory.shrink(Tree::<P>::ENTRY + key.len());
+                self.unnote(&key, place);
+                session.unblocked()
+            }
+        }
+    }
+
+    /// `ROLLBACK TO SAVEPOINT s`, for the row locks (C-T0 §5.5 step 3 and "Other row locks"):
+    /// on each key the transaction acquired at `seq ≥ s`, every mode, and the data flag, first
+    /// held at a seq `≥ s` is let go, and the entry goes if no mode is left. What was first held
+    /// before `s` stays, whatever was taken since (card B-1b-A, L-4, L-5). The records of
+    /// acquisitions before `s` stay too, in their order, as the write set's do.
+    ///
+    /// `true` if something was released. The caller then bumps its wake generation and wakes its
+    /// waiters once, after its last release (card B-1b-A, L-9): each change is made under its
+    /// partition's mutex and the bump follows it. A rollback that released nothing does not
+    /// bump: none of its waiters can be unblocked by it, and a bump would take their edges out
+    /// (C-T0 §5.5 "Waking").
+    ///
+    /// # Errors
+    ///
+    /// The poison's error.
+    #[must_use = "the caller bumps and wakes once when something was released"]
+    pub fn rollback_to(&mut self, s: Seq) -> Result<bool, TxnError> {
+        let waits = Arc::clone(&self.table.waits);
+        // Every record behind the first with `most ≥ s` has it too; those before it are of
+        // acquisitions before `s`.
+        let start = self.held.partition_point(|held| held.most < s);
+        let (mut kept, mut released) = (0usize, false);
+        for at in start..self.held.len() {
+            let Some(held) = self.held.get(at) else {
+                return Err(waits.stop());
+            };
+            let (place, before_s, price) =
+                (held.tree, held.seq < s, Tree::<P>::ENTRY + held.key.len());
+            let Some(tree) = self.trees.get(place as usize) else {
+                return Err(waits.stop());
+            };
+            let key = Arc::clone(&held.key);
+            // One hold for each record: a later one may find the entry as it should be already.
+            let found = under(&waits, tree, &key, |keys, key| {
+                let Some(entry) = keys
+                    .get_mut(key)
+                    .and_then(|holders| holders.mine_mut(&self.owner))
+                else {
+                    return Ok(None);
+                };
+                let left = entry.holds.left(s);
+                if left == entry.holds {
+                    return Ok(None);
+                }
+                let empty = left.none();
+                if empty {
+                    take_mine(keys, key, &self.owner);
+                } else {
+                    entry.holds = left;
+                }
+                Ok(Some(empty))
+            })?;
+            if before_s {
+                self.held.swap(start + kept, at);
+                kept += 1;
+            }
+            if found == Some(true) {
+                self.memory.shrink(price);
+            }
+            released |= found.is_some();
+        }
+        self.held.truncate(start + kept);
+        Ok(released)
     }
 
     /// After [`Session::end`]: the entries come out of the keys, the trees out of the directory,

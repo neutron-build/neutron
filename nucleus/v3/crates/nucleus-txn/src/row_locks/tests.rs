@@ -14,7 +14,7 @@ use nucleus_store::buf::{Pool, PoolConfig};
 use nucleus_store::poison::ENGINE_INVARIANT;
 use nucleus_store::sync::{Primitives, StdPrimitives};
 use nucleus_store_testkit::clock::ModelEnv;
-use nucleus_store_testkit::{Bounds, Harness, Shuttle};
+use nucleus_store_testkit::{Bounds, EXHAUSTIVE, Harness, Shuttle};
 
 use super::{Got, Otherwise, RowLocks, TREE, Taken, TxnLocks, Want};
 use crate::Seq;
@@ -23,7 +23,7 @@ use crate::row_locks::RowMode;
 use crate::wait::tests::{
     EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, ms, run, sessions, text,
 };
-use crate::wait::{Owner, Session, Waits};
+use crate::wait::{Cancel, Owner, Session, Waits};
 use crate::write_set::{Change, Exclusive};
 
 const KS: RowMode = RowMode::KeyShare;
@@ -244,6 +244,23 @@ impl<E: Env, P: Primitives> Txn<E, P> {
         }
     }
 
+    /// Take the lock for a write, so `set_data` may follow. The test fails if it is not held.
+    fn take_writing(&mut self, tree: u64, key: &[u8], mode: RowMode, seq: Seq) -> Taken {
+        let mut want = self.want(tree, key, mode, seq);
+        want.writes = true;
+        let got = self.locks.acquire(
+            &mut self.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        match got {
+            Ok(Got::Held(taken)) => taken,
+            other => panic!("{mode:?} of {key:?} was not granted: {other:?}"),
+        }
+    }
+
     /// Ask with NOWAIT: whether the row was locked.
     fn refused(&mut self, tree: u64, key: &[u8], mode: RowMode, seq: Seq) -> bool {
         let want = self.want(tree, key, mode, seq);
@@ -287,6 +304,16 @@ fn held_of<E: Env, P: Primitives>(
     owner: &Arc<Owner<P>>,
 ) -> Option<u8> {
     table.held(tree, key, owner).map(|holds| holds.modes())
+}
+
+/// Whether `owner` has data on `key` of `tree`, if it holds it.
+fn data_of<E: Env, P: Primitives>(
+    table: &RowLocks<E, P>,
+    tree: u64,
+    key: &[u8],
+    owner: &Arc<Owner<P>>,
+) -> Option<bool> {
+    table.held(tree, key, owner).map(|holds| holds.has_data())
 }
 
 /// An owner as the plain table names it.
@@ -915,4 +942,310 @@ fn t_gated_xx001_poisons_lock_waiter() {
             assert_eq!(pool.broadcast_count(), 1);
         },
     );
+}
+
+/// One holds, one waits, and the holder's operation ends with no write and no lock: undo-
+/// acquire, while the holder lives on. The waiter gets the lock (C-T0 §5.1 "Undo-acquire";
+/// mutants ACQUIRE-LEAK, UNDO-NO-WAKE, GEN-BUMP-BEFORE-RELEASE: the waiter sleeps for ever,
+/// and the harness reports a deadlock). With `parked`, the holder waits until the waiter sleeps:
+/// every schedule then has the waiter asleep when the entry changes, and the wake is what
+/// ends it. Without, the undo races the acquire from the start, and in some schedules the
+/// waiter finds the key free and never sleeps.
+fn undo_wakes<P: Primitives>(parked: bool) -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, w], table) = rig::<ModelEnv, P, 2>(Arc::clone(&env), 2);
+    let mut h = Txn::new(h, &table, BIG);
+    let taken = h.take(1, b"k", U, 1);
+    let mut w = Txn::new(w, &table, BIG);
+    let want = w.want(1, b"k", U, 1);
+    let waiter = Shuttle::spawn(move || {
+        let got = w.locks.acquire(
+            &mut w.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| w)
+    });
+    // Until the waiter sleeps.
+    if parked {
+        env.await_waiting(1)?;
+    }
+    h.locks.undo(&mut h.session, taken).map_err(text)?;
+    let mut w = Shuttle::join(waiter)?.map_err(text)?;
+    assert!(!h.session.owner().has_ended());
+    assert_eq!(held_of(&table, 1, b"k", w.session.owner()), Some(U as u8));
+    assert_eq!(held_of(&table, 1, b"k", h.session.owner()), None);
+    // The holder paid for the tree alone: the entry's price went back with the undo.
+    assert_eq!(h.locks.account(), TREE);
+    w.end();
+    w.purge();
+    h.end();
+    h.purge();
+    assert!(table.directory().is_empty(), "{:?}", table.directory());
+    Ok(())
+}
+
+/// One thread, for `undo`: an acquire that changed nothing leaves the wake generation as it was,
+/// so a waiter that read the holder's word before the undo still sleeps on it (mutant
+/// UNDO-BUMPS-UNCHANGED: the word is bumped, the waiter returns at once, nothing registers on the
+/// clock, and the harness reports a deadlock); the undo of a strengthening gives the old mode
+/// back; and the undo after a second use of the key keeps the lock (mutant UNDO-IGNORES-USES:
+/// the lock goes).
+fn undo_one_thread<P: Primitives>() -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, o, w], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 3);
+    let mut h = Txn::new(h, &table, BIG);
+    let owner_of_h = Arc::clone(h.session.owner());
+    // (a) An acquire that changed nothing.
+    h.take(1, b"a", U, 1);
+    let again = h.take(1, b"a", U, 2);
+    // The word a waiter would read now.
+    let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
+    h.locks.undo(&mut h.session, again).map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"a", &owner_of_h), Some(U as u8));
+    assert_eq!(h.locks.account(), TREE + super::Tree::<P>::ENTRY + 1);
+    // A wait on the holder sleeps: the word still stands.
+    let mut w = Txn::new(w, &table, BIG);
+    let canceller = w.session.canceller();
+    let waiting = Shuttle::spawn(move || {
+        let waited = w.session.wait_for(&mut acquire(None, NEVER), &[blocker]);
+        (waited, w)
+    });
+    env.await_waiting(1)?;
+    canceller.cancel(Cancel::Request).map_err(text)?;
+    let (waited, w) = Shuttle::join(waiting)?;
+    expect(
+        "the waiter",
+        waited,
+        Err(TxnError::Canceled(Cancel::Request)),
+    )?;
+    w.session.clear_cancelled();
+    // (b) The undo of a strengthening gives the old mode back.
+    h.take(1, b"b", KS, 1);
+    let stronger = h.take(1, b"b", NKU, 2);
+    h.locks.undo(&mut h.session, stronger).map_err(text)?;
+    let mut o = Txn::new(o, &table, BIG);
+    assert!(o.refused(1, b"b", U, 1), "KEY SHARE is held");
+    o.take(1, b"b", NKU, 1);
+    assert_eq!(held_of(&table, 1, b"b", o.session.owner()), Some(NKU as u8));
+    // (c) The undo after a second use of the key keeps the lock (card B-1b-A, L-8).
+    let used = h.take(1, b"c", U, 1);
+    h.take(1, b"c", U, 2);
+    let later = h.take(1, b"c", S, 3);
+    h.locks.undo(&mut h.session, used).map_err(text)?;
+    assert_eq!(
+        held_of(&table, 1, b"c", &owner_of_h),
+        Some(U as u8 | S as u8)
+    );
+    assert!(o.refused(1, b"c", KS, 1));
+    // The undo of the last acquire, with no use since, restores what the use before left.
+    h.locks.undo(&mut h.session, later).map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"c", &owner_of_h), Some(U as u8));
+    Ok(())
+}
+
+/// One holds, one waits, the holder's operation ends with no write and no lock, and the holder
+/// lives on: at PCT, depth 3, 1,000 schedules, a fixed seed; and its one-thread forms.
+#[test]
+fn t_undo_wakes() {
+    run("t_undo_wakes", PCT, || undo_wakes::<Shuttle>(true));
+    run(
+        "t_undo_wakes, one thread",
+        EXHAUSTIVE,
+        undo_one_thread::<Shuttle>,
+    );
+}
+
+/// The every-schedule form of `t_undo_wakes`, the waiter parked first, on `Fewer` with `EVERY`:
+/// 1,960 schedules, 0.13 s on a test machine, so it is in the suite.
+#[test]
+fn t_undo_wakes_every_schedule() {
+    timed("t_undo_wakes, every schedule", EVERY, || {
+        undo_wakes::<Fewer>(true)
+    });
+}
+
+/// The every-schedule form of the whole race, the undo against the acquire from the start, on
+/// `Fewer` with `EVERY`. It takes longer than the suite has time for, so the suite samples it.
+/// It must end green on the commit that is handed over.
+#[test]
+#[ignore = "every schedule"]
+fn t_undo_wakes_the_whole_race_every_schedule() {
+    timed(
+        "t_undo_wakes, the whole race, every schedule",
+        EVERY,
+        || undo_wakes::<Fewer>(false),
+    );
+}
+
+/// One holds a key taken after a savepoint, one waits for it, and the holder rolls back to the
+/// savepoint: the lock goes, the caller bumps once after the release and wakes its waiter, and
+/// the waiter gets the lock while the holder lives on (C-T0 §5.5 step 3 and "Waking"; mutants
+/// ROLLBACK-BY-DATA-ONLY and GEN-BUMP-BEFORE-RELEASE: the waiter sleeps for ever). `parked` as
+/// in `undo_wakes`.
+fn rollback_wakes<P: Primitives>(parked: bool) -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, w], table) = rig::<ModelEnv, P, 2>(Arc::clone(&env), 2);
+    let mut h = Txn::new(h, &table, BIG);
+    // The holder locked k0 at 1 and takes k at 7, after a savepoint at 6.
+    h.take(1, b"k0", U, 1);
+    h.take(1, b"k", U, 7);
+    let mut w = Txn::new(w, &table, BIG);
+    let want = w.want(1, b"k", U, 1);
+    let waiter = Shuttle::spawn(move || {
+        let got = w.locks.acquire(
+            &mut w.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| w)
+    });
+    // Until the waiter sleeps.
+    if parked {
+        env.await_waiting(1)?;
+    }
+    // ROLLBACK TO 6 releases k and keeps k0. The holder, which lives on, bumps once, after the
+    // release, and wakes its waiter (card B-1b-A, L-9).
+    if h.locks.rollback_to(6).map_err(text)? {
+        h.session.unblocked().map_err(text)?;
+    }
+    let mut w = Shuttle::join(waiter)?.map_err(text)?;
+    assert!(!h.session.owner().has_ended());
+    assert_eq!(held_of(&table, 1, b"k", w.session.owner()), Some(U as u8));
+    assert_eq!(held_of(&table, 1, b"k", h.session.owner()), None);
+    assert_eq!(held_of(&table, 1, b"k0", h.session.owner()), Some(U as u8));
+    w.end();
+    w.purge();
+    h.end();
+    h.purge();
+    assert!(table.directory().is_empty(), "{:?}", table.directory());
+    Ok(())
+}
+
+/// One thread, for `rollback_to`: a rollback to a savepoint after which nothing was acquired
+/// releases nothing, answers `false`, and leaves the wake generation alone, so a waiter that read
+/// the holder's word before it still sleeps (C-T0 §5.5 "Waking": a rollback that released
+/// nothing does not bump). One that releases something answers `true`.
+fn rollback_nothing<P: Primitives>() -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, w], table) = rig::<ModelEnv, P, 2>(Arc::clone(&env), 2);
+    let mut h = Txn::new(h, &table, BIG);
+    let owner_of_h = Arc::clone(h.session.owner());
+    h.take(1, b"k0", U, 1);
+    h.take(1, b"k1", S, 2);
+    let blocker = h.session.owner().blocker().ok_or("the holder ended")?;
+    // Nothing was acquired at or after 5.
+    assert!(!h.locks.rollback_to(5).map_err(text)?);
+    assert_eq!(held_of(&table, 1, b"k1", &owner_of_h), Some(S as u8));
+    // The word still stands: a wait on the holder sleeps.
+    let mut w = Txn::new(w, &table, BIG);
+    let canceller = w.session.canceller();
+    let waiting = Shuttle::spawn(move || {
+        let waited = w.session.wait_for(&mut acquire(None, NEVER), &[blocker]);
+        (waited, w)
+    });
+    env.await_waiting(1)?;
+    canceller.cancel(Cancel::Request).map_err(text)?;
+    let (waited, _w) = Shuttle::join(waiting)?;
+    expect(
+        "the waiter",
+        waited,
+        Err(TxnError::Canceled(Cancel::Request)),
+    )?;
+    // A rollback to 2 lets k1 go and keeps k0.
+    assert!(h.locks.rollback_to(2).map_err(text)?);
+    assert_eq!(held_of(&table, 1, b"k1", &owner_of_h), None);
+    assert_eq!(held_of(&table, 1, b"k0", &owner_of_h), Some(U as u8));
+    Ok(())
+}
+
+/// One holds a key taken after a savepoint, one waits, the holder rolls back and bumps: at PCT,
+/// depth 3, 1,000 schedules, a fixed seed; and the one-thread form.
+#[test]
+fn t_rollback_wakes() {
+    run("t_rollback_wakes", PCT, || rollback_wakes::<Shuttle>(true));
+    run(
+        "t_rollback_wakes, one thread",
+        EXHAUSTIVE,
+        rollback_nothing::<Shuttle>,
+    );
+}
+
+/// The every-schedule form of `t_rollback_wakes`, the waiter parked first, on `Fewer` with
+/// `EVERY`: 1,960 schedules, 0.12 s on a test machine, so it is in the suite.
+#[test]
+fn t_rollback_wakes_every_schedule() {
+    timed("t_rollback_wakes, every schedule", EVERY, || {
+        rollback_wakes::<Fewer>(true)
+    });
+}
+
+/// The every-schedule form of the whole race, the rollback against the acquire from the start,
+/// on `Fewer` with `EVERY`. It takes longer than the suite has time for, so the suite samples
+/// it. It must end green on the commit that is handed over.
+#[test]
+#[ignore = "every schedule"]
+fn t_rollback_wakes_the_whole_race_every_schedule() {
+    timed(
+        "t_rollback_wakes, the whole race, every schedule",
+        EVERY,
+        || rollback_wakes::<Fewer>(false),
+    );
+}
+
+/// The trap in ROLLBACK TO (card B-1b-A; C-T0 §5.5 "Why step 3 does not ask the layers"): a
+/// transaction takes NO KEY UPDATE at 5 for an UPDATE that has pushed no layer yet, takes UPDATE
+/// with data at 7, as a BEFORE trigger's exception block would, and rolls back to 6. The lock of
+/// 5 is held, without data: another's KEY SHARE is granted and its SHARE gets 55P03 with
+/// `busy(false)`, and the charge is as after 5 (mutants ROLLBACK-BY-DATA-ONLY, ROLLBACK-KEEPS-
+/// DATA). And a mode taken again at a lower seq gets the lower one (card B-1b-A, L-5), so a
+/// rollback between the two keeps the lock.
+#[test]
+fn t_rollback_keeps_the_operations_lock() {
+    in_time("t_rollback_keeps_the_operations_lock", || {
+        let (_pool, _waits, [h, o], table) =
+            rig::<MemEnv, StdPrimitives, 2>(Arc::new(MemEnv::new(7)), 1);
+        let (mut h, mut o) = (Txn::new(h, &table, BIG), Txn::new(o, &table, BIG));
+        let owner_of_h = Arc::clone(h.session.owner());
+        h.take(1, b"k", NKU, 5);
+        let after_5 = h.locks.account();
+        let taken = h.take_writing(1, b"k", U, 7);
+        h.locks.set_data(&taken, 7).unwrap();
+        assert_eq!(data_of(&table, 1, b"k", &owner_of_h), Some(true));
+        assert!(h.locks.rollback_to(6).unwrap());
+        // The mode of 5 is held, without data.
+        assert_eq!(held_of(&table, 1, b"k", &owner_of_h), Some(NKU as u8));
+        assert_eq!(data_of(&table, 1, b"k", &owner_of_h), Some(false));
+        // Another's KEY SHARE is granted, and its SHARE is not: busy runs first, with the flag.
+        o.take(1, b"k", KS, 1);
+        let want = o.want(1, b"k", S, 2);
+        let mut seen = Vec::new();
+        let got = o.locks.acquire(
+            &mut o.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |data| {
+                seen.push(data);
+                Ok(())
+            },
+        );
+        assert_eq!(got.err(), Some(TxnError::LockNotAvailable));
+        assert_eq!(seen, [false]);
+        // The charge is as after 5.
+        assert_eq!(h.locks.account(), after_5);
+        // A trigger's command takes a lock at 9; the operation that goes on after it takes it
+        // again at 4: its first seq is 4, so ROLLBACK TO 6 releases nothing on that key and
+        // ROLLBACK TO 3 takes the lock.
+        h.take(1, b"t", U, 9);
+        h.take(1, b"t", U, 4);
+        assert!(!h.locks.rollback_to(6).unwrap());
+        assert_eq!(held_of(&table, 1, b"t", &owner_of_h), Some(U as u8));
+        assert!(h.locks.rollback_to(3).unwrap());
+        assert_eq!(held_of(&table, 1, b"t", &owner_of_h), None);
+    });
 }
