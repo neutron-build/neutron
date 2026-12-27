@@ -12,7 +12,7 @@ use nucleus_env::Env;
 use nucleus_mem::{Account, List, Refused, Reservation};
 use nucleus_store::sync::{Mutex, Primitives};
 
-use crate::wait::{Owner, Session, Waits};
+use crate::wait::{Acquire, Blocker, Owner, Session, Waits};
 use crate::write_set::{Change, Exclusive};
 use crate::{Seq, TreeId, TxnError};
 
@@ -348,6 +348,17 @@ impl<E: Env, P: Primitives> RowLocks<E, P> {
         self.waits.hold(shard)
     }
 
+    /// For tests: the tree of `tree`'s partition, as the directory holds it.
+    #[cfg(test)]
+    fn partition_of(&self, tree: TreeId) -> Option<Arc<Tree<P>>> {
+        let shard = self
+            .trees
+            .get((tree % Self::SHARDS) as usize)?
+            .lock()
+            .unwrap();
+        shard.get(&tree).cloned()
+    }
+
     /// For tests: the trees of the directory, ascending.
     #[cfg(test)]
     fn directory(&self) -> Vec<TreeId> {
@@ -428,6 +439,10 @@ pub struct Want<'a> {
 /// How an acquire answers live holders that are in the way (C-T0 §6.3 "NOWAIT, SKIP LOCKED").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Otherwise {
+    /// Wait for the holders, as [`Session::wait_for`] does: until one ends or lets go, the
+    /// acquire is cancelled, its `lock_timeout` passes or its search finds a cycle (C-T0 §6.3
+    /// "The wait"). Then the acquire looks again.
+    Wait,
     /// NOWAIT: [`TxnError::LockNotAvailable`], at once.
     NoWait,
     /// SKIP LOCKED: the row is skipped.
@@ -454,6 +469,9 @@ pub struct Taken {
 enum Look {
     /// The lock is held.
     Held(Taken),
+    /// More live holders are in the way than the blockers' list has room for: how many. A new
+    /// look follows once the room is made, outside any mutex.
+    More(usize),
     /// Live holders are in the way; one of them has data on the key.
     Busy(bool),
     /// The price was refused and the lock was free: nothing changed (53200).
@@ -468,8 +486,14 @@ pub struct TxnLocks<E: Env, P: Primitives> {
     trees: List<Arc<Tree<P>>>,
     /// The keys it locked, in the order of their acquisitions.
     held: List<Held>,
+    /// Those its last look found in the way, with the words it read under the mutex: what
+    /// `wait_for` is given. Empty outside an acquire's wait (they hold `Arc`s of other owners).
+    blockers: List<Blocker<P>>,
     /// What is charged but for the lists' buffers.
     memory: Reservation,
+    /// For tests: how often a look of this transaction ended in [`Look::More`].
+    #[cfg(test)]
+    more: usize,
 }
 
 impl<E: Env, P: Primitives> TxnLocks<E, P> {
@@ -485,7 +509,10 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
             owner: Arc::clone(owner),
             trees: List::new(account),
             held: List::new(account),
+            blockers: List::new(account),
             memory: Reservation::new(account),
+            #[cfg(test)]
+            more: 0,
         }
     }
 
@@ -556,15 +583,17 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
         })
     }
 
-    /// One look at the key, under its partition's mutex. The tree is in the transaction's list,
+    /// One look at a key, under its partition's mutex. The tree is in the transaction's list,
     /// room is made for a [`Held`], and the entry's price is charged or refused (`paid`): the
-    /// answer is kept, since an own entry needs no price. After any mutex that was let go the
-    /// caller makes a whole new look (card B-1b-A, rule 1).
+    /// answer is kept, since an own entry needs no price. The live holders in the way go into
+    /// the blockers, as many as `room` of them. After any mutex that was let go the caller makes
+    /// a whole new look (card B-1b-A, rule 1).
     fn look(
         &mut self,
         place: u32,
         want: &Want<'_>,
         paid: Result<(), Refused>,
+        room: usize,
     ) -> Result<Look, TxnError> {
         let waits = Arc::clone(&self.table.waits);
         let Some(tree) = self.trees.get(place as usize) else {
@@ -589,18 +618,29 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
                     .map(Look::Held);
             }
             // Others: only the live ones, and each read once where its entry stands (C-T0 §2.2
-            // "Ended owners are free", §6.3 "WAIT-NO-GEN-RECHECK"). A `Committed` owner that has
-            // not ended is live.
+            // "Ended owners are free", §6.3 "WAIT-NO-GEN-RECHECK"). The word that says whether
+            // its owner lives is the blocker's own, so `wait_for` re-checks the very word that
+            // made the entry count. A `Committed` owner that has not ended is live.
             let (mut n, mut data) = (0usize, false);
             for entry in keys
                 .get(key)
                 .into_iter()
                 .flat_map(|holders| holders.others(&self.owner))
             {
-                if entry.holds.modes() & want.mode.against() != 0 && !entry.ended() {
+                if entry.holds.modes() & want.mode.against() == 0 {
+                    continue;
+                }
+                if let Some(blocker) = entry.owner.blocker() {
                     n += 1;
                     data |= entry.holds.has_data();
+                    if n <= room {
+                        // Within the room the list has paid for, so the push cannot be refused.
+                        self.blockers.push(blocker).map_err(|_| Broken)?;
+                    }
                 }
+            }
+            if n > room {
+                return Ok(Look::More(n));
             }
             if n > 0 {
                 return Ok(Look::Busy(data));
@@ -642,53 +682,98 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
     /// `busy(data)` is called for each look that finds live holders in the way, with no mutex
     /// held: `data` says that one of them has data on the key. A key-existence operation passes
     /// one that answers 23505 there and then (C-T0 §5.1); its error ends the acquire. Others pass
-    /// `|_| Ok(())`. It runs before NOWAIT and SKIP LOCKED are looked at.
+    /// `|_| Ok(())`. It runs before NOWAIT and SKIP LOCKED are looked at, and again after each
+    /// wake.
     ///
     /// # Errors
     ///
-    /// [`TxnError::LockNotAvailable`] with NOWAIT; what `busy` answered; 53200 when the account
-    /// refused the tree or a new entry's price; the poison's error. Each with nothing changed that
-    /// stays: no entry of this transaction on the key, and every price that was not used given
-    /// back.
+    /// [`TxnError::LockNotAvailable`] with NOWAIT; what `busy` answered; what
+    /// [`Session::wait_for`] answers, in its order: the poison's error, 40P01, the cancel's
+    /// error, 55P03; 53200 when the account refused the tree, a new entry's price or the room
+    /// for the blockers. Each with no entry of this transaction on the key that it did not have
+    /// before, the blockers empty, and every price that was not used given back.
     pub fn acquire(
         &mut self,
         session: &mut Session<E, P>,
         want: Want<'_>,
         otherwise: Otherwise,
+        acquire: &mut Acquire,
         mut busy: impl FnMut(bool) -> Result<(), TxnError>,
     ) -> Result<Got, TxnError> {
         // The locks are those of the session's transaction.
         if !Arc::ptr_eq(&self.owner, session.owner()) {
             return Err(self.table.waits.stop());
         }
-        // Room and the price before any mutex (card B-1b-A, L-6).
+        // Every way out leaves the blockers empty: they hold `Arc`s of other owners.
+        let found = self.seek(session, &want, otherwise, acquire, &mut busy);
+        self.blockers.truncate(0);
+        found
+    }
+
+    /// [`TxnLocks::acquire`]'s loop: a look, and what answers it.
+    fn seek(
+        &mut self,
+        session: &mut Session<E, P>,
+        want: &Want<'_>,
+        otherwise: Otherwise,
+        acquire: &mut Acquire,
+        busy: &mut dyn FnMut(bool) -> Result<(), TxnError>,
+    ) -> Result<Got, TxnError> {
+        // Room and the price before any mutex (card B-1b-A, L-6): an account may take a mutex
+        // of its own.
         let waits = Arc::clone(&self.table.waits);
-        let place = self.tree_of(&waits, want.tree)?;
-        self.held.room(1)?;
-        // An entry's price, as if it were alone on its key (L-7). Charged before the look and
-        // kept until it ends: a strengthening needs none, so it succeeds though the price is
-        // refused.
-        let price = Tree::<P>::ENTRY + want.key.len();
-        let paid = self.memory.grow(price);
-        let found = self.look(place, &want, paid)?;
-        match found {
-            Look::Held(taken) => {
-                // Rule 5: the price goes back unless an entry was added.
-                if taken.before.is_some() {
+        loop {
+            let place = self.tree_of(&waits, want.tree)?;
+            self.held.room(1)?;
+            // An entry's price, as if it were alone on its key (L-7). Charged before the look
+            // and kept until it ends: a strengthening needs none, so it succeeds though the
+            // price is refused.
+            let price = Tree::<P>::ENTRY + want.key.len();
+            let paid = self.memory.grow(price);
+            // The blockers' room is what their list has paid for. No charge is made under a
+            // partition's mutex, so a look that finds more live holders than there is room for
+            // ends in `More`, and the room is made out here.
+            self.blockers.truncate(0);
+            let room = self.blockers.charged() / size_of::<Blocker<P>>();
+            let found = self.look(place, want, paid, room)?;
+            match found {
+                Look::Held(taken) => {
+                    // Rule 5: the price goes back unless an entry was added.
+                    if taken.before.is_some() {
+                        self.give_back(paid, price);
+                    }
+                    return Ok(Got::Held(taken));
+                }
+                Look::More(n) => {
+                    // Rule 1: nothing seen under a mutex counts once it is let go. The holders
+                    // may have changed, so a whole new look follows, with room for twice as many
+                    // blockers as were found.
                     self.give_back(paid, price);
+                    self.blockers.truncate(0);
+                    self.blockers.room(2 * n)?;
+                    #[cfg(test)]
+                    {
+                        self.more += 1;
+                    }
                 }
-                Ok(Got::Held(taken))
-            }
-            Look::Busy(data) => {
-                self.give_back(paid, price);
-                // With no mutex held, before NOWAIT and SKIP LOCKED are looked at.
-                busy(data)?;
-                match otherwise {
-                    Otherwise::NoWait => Err(TxnError::LockNotAvailable),
-                    Otherwise::SkipLocked => Ok(Got::Skipped),
+                Look::Busy(data) => {
+                    self.give_back(paid, price);
+                    // With no mutex held: before NOWAIT and SKIP LOCKED are looked at.
+                    busy(data)?;
+                    match otherwise {
+                        Otherwise::NoWait => return Err(TxnError::LockNotAvailable),
+                        Otherwise::SkipLocked => return Ok(Got::Skipped),
+                        Otherwise::Wait => {}
+                    }
+                    // Each blocker's word was read under the mutex where its entry stands, and
+                    // whoever changes an entry does so under that mutex and bumps only after it
+                    // (card B-1b-A, rule 2). So `wait_for` finds either a changed word, or it
+                    // puts an edge in whose removal that bump's walk sees. Its `Ok` says "look
+                    // again", not that the lock is free.
+                    session.wait_for(acquire, &self.blockers)?;
                 }
+                Look::Refused(refused) => return Err(refused.into()),
             }
-            Look::Refused(refused) => Err(refused.into()),
         }
     }
 
@@ -744,6 +829,12 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
     #[cfg(test)]
     fn account(&self) -> usize {
         self.memory.bytes()
+    }
+
+    /// For tests: how often a look of this transaction ended in [`Look::More`].
+    #[cfg(test)]
+    fn mores(&self) -> usize {
+        self.more
     }
 }
 

@@ -5,6 +5,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use nucleus_env::{Env, MemEnv, OpenMode};
@@ -19,7 +20,9 @@ use super::{Got, Otherwise, RowLocks, TREE, Taken, TxnLocks, Want};
 use crate::Seq;
 use crate::TxnError;
 use crate::row_locks::RowMode;
-use crate::wait::tests::{EVERY, Fewer, PCT, Said, expect, in_time, run, sessions, text};
+use crate::wait::tests::{
+    EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, ms, run, sessions, text,
+};
 use crate::wait::{Owner, Session, Waits};
 use crate::write_set::{Change, Exclusive};
 
@@ -228,9 +231,13 @@ impl<E: Env, P: Primitives> Txn<E, P> {
     /// Take the lock with NOWAIT. The test fails if it is not held.
     fn take(&mut self, tree: u64, key: &[u8], mode: RowMode, seq: Seq) -> Taken {
         let want = self.want(tree, key, mode, seq);
-        let got = self
-            .locks
-            .acquire(&mut self.session, want, Otherwise::NoWait, |_| Ok(()));
+        let got = self.locks.acquire(
+            &mut self.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
         match got {
             Ok(Got::Held(taken)) => taken,
             other => panic!("{mode:?} of {key:?} was not granted: {other:?}"),
@@ -241,8 +248,13 @@ impl<E: Env, P: Primitives> Txn<E, P> {
     fn refused(&mut self, tree: u64, key: &[u8], mode: RowMode, seq: Seq) -> bool {
         let want = self.want(tree, key, mode, seq);
         matches!(
-            self.locks
-                .acquire(&mut self.session, want, Otherwise::NoWait, |_| Ok(())),
+            self.locks.acquire(
+                &mut self.session,
+                want,
+                Otherwise::NoWait,
+                &mut acquire(None, NEVER),
+                |_| Ok(())
+            ),
             Err(TxnError::LockNotAvailable)
         )
     }
@@ -309,12 +321,16 @@ fn t_lock_modes_rows() {
                 // B asks with NOWAIT: busy runs first, with the flag an entry without data gives.
                 let mut seen = Vec::new();
                 let want = b.want(1, key, asked, 1);
-                let got = b
-                    .locks
-                    .acquire(&mut b.session, want, Otherwise::NoWait, |data| {
+                let got = b.locks.acquire(
+                    &mut b.session,
+                    want,
+                    Otherwise::NoWait,
+                    &mut acquire(None, NEVER),
+                    |data| {
                         seen.push(data);
                         Ok(())
-                    });
+                    },
+                );
                 if conflicts(asked, held) {
                     assert_eq!(
                         got.err(),
@@ -388,9 +404,13 @@ fn trees_come_and_go<P: Primitives>(shape: Shape) -> Said {
             let mut h_locks = h.locks;
             let purger = Shuttle::spawn(move || h_locks.purge());
             let taker = Shuttle::spawn(move || {
-                let got = a
-                    .locks
-                    .acquire(&mut a.session, want, Otherwise::NoWait, |_| Ok(()));
+                let got = a.locks.acquire(
+                    &mut a.session,
+                    want,
+                    Otherwise::NoWait,
+                    &mut acquire(None, NEVER),
+                    |_| Ok(()),
+                );
                 got.map(|_| a)
             });
             expect("the purge", Shuttle::join(purger)?, Ok(()))?;
@@ -485,9 +505,13 @@ fn purge_beside_an_acquire<P: Primitives>() -> Said {
     let mut h_locks = h.locks;
     let purger = Shuttle::spawn(move || h_locks.purge());
     let taker = Shuttle::spawn(move || {
-        let got = a
-            .locks
-            .acquire(&mut a.session, want, Otherwise::NoWait, |_| Ok(()));
+        let got = a.locks.acquire(
+            &mut a.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
         got.map(|_| a)
     });
     expect("the purge", Shuttle::join(purger)?, Ok(()))?;
@@ -563,4 +587,332 @@ fn a_live_owner_does_not_purge() {
         assert!(table.directory().is_empty(), "{:?}", table.directory());
         assert_eq!(memory.used(), 0);
     });
+}
+
+/// What the holder of `acquire_waits` does while the waiter waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// It ends, and nothing else.
+    Open,
+    /// Its record is appended, so it is `Committed(5)`, before the waiter comes; then it ends.
+    Committed,
+    /// Its thread ends it and purges its entries beside the waiter.
+    EndsAndPurges,
+}
+
+/// One holds, one waits, the holder ends: the waiter gets the lock (C-T0 §6.3 "The wait"). With
+/// `Committed`, a holder whose record is appended is still waited on until it ends (C-T0 §2.2 "a
+/// committed owner that is not yet released is a live holder"; mutant COMMITTED-IS-FREE). The
+/// waiter sleeps before the holder ends in every schedule: `await_waiting` returns only once a
+/// timed wait is registered, so a waiter granted at once leaves the harness with a deadlock.
+fn acquire_waits<P: Primitives>(holder: Holder) -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, w], table) = rig::<ModelEnv, P, 2>(Arc::clone(&env), 2);
+    let mut h = Txn::new(h, &table, BIG);
+    h.take(1, b"k", U, 1);
+    if holder == Holder::Committed {
+        h.session.owner().set_committed(5);
+    }
+    let mut w = Txn::new(w, &table, BIG);
+    let want = w.want(1, b"k", U, 1);
+    let waiter = Shuttle::spawn(move || {
+        let got = w.locks.acquire(
+            &mut w.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| w)
+    });
+    // Until the waiter sleeps.
+    env.await_waiting(1)?;
+    // The holder goes to its thread in the third form, and is waited for here otherwise.
+    let mut h = Some(h);
+    match holder {
+        Holder::EndsAndPurges => {
+            let mut h = h.take().unwrap();
+            let ender = Shuttle::spawn(move || {
+                h.session.end()?;
+                h.locks.purge()
+            });
+            expect("the holder", Shuttle::join(ender)?, Ok(()))?;
+        }
+        _ => h.as_mut().unwrap().end(),
+    }
+    let mut w = Shuttle::join(waiter)?.map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"k", w.session.owner()), Some(U as u8));
+    // The waiter paid for the tree and one entry.
+    assert_eq!(w.locks.account(), TREE + super::Tree::<P>::ENTRY + 1);
+    w.end();
+    w.purge();
+    if let Some(mut h) = h {
+        h.end();
+        h.purge();
+    }
+    assert!(table.directory().is_empty(), "{:?}", table.directory());
+    assert!(table.plain().is_empty(), "{:?}", table.plain());
+    Ok(())
+}
+
+/// One holds, one waits, the holder ends, and the waiter gets the lock: at PCT, depth 3, 1,000
+/// schedules, a fixed seed, in three forms. The third has the holder's end and purge in its own
+/// thread, beside the waiter: its every-schedule search does not end within the cap, so it is
+/// sampled only.
+#[test]
+fn t_acquire_waits() {
+    run("t_acquire_waits", PCT, || {
+        acquire_waits::<Shuttle>(Holder::Open)
+    });
+    run(
+        "t_acquire_waits, a holder that is Committed first",
+        PCT,
+        || acquire_waits::<Shuttle>(Holder::Committed),
+    );
+    run(
+        "t_acquire_waits, the holder's end and purge in its thread",
+        PCT,
+        || acquire_waits::<Shuttle>(Holder::EndsAndPurges),
+    );
+}
+
+/// The every-schedule form of `t_acquire_waits`, the holder only ends, on `Fewer` with `EVERY`.
+#[test]
+fn t_acquire_waits_every_schedule() {
+    timed("t_acquire_waits, every schedule", EVERY, || {
+        acquire_waits::<Fewer>(Holder::Open)
+    });
+    timed(
+        "t_acquire_waits, a holder that is Committed first, every schedule",
+        EVERY,
+        || acquire_waits::<Fewer>(Holder::Committed),
+    );
+}
+
+/// SHARE held by two, or by three: the waiter for UPDATE proceeds only after all of them have
+/// ended (C-T0 §6.3 "The wait"; mutant GRANT-AFTER-WAIT: after `wait_for` the lock is taken
+/// without a look at the others). After each holder but the last the waiter wakes, looks, finds
+/// the rest and sleeps again: the clock's entry of its first sleep is taken before the second is
+/// registered, so `await_waiting` returns only once it sleeps the second time. With three
+/// holders and an empty blockers list the waiter's first busy look ends in `More`: counted over
+/// the run, and it must be reached. Sampled only: its every-schedule search does not end.
+fn two_holders<P: Primitives>(holders: usize, more: &AtomicUsize) -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, sessions, table) = rig::<ModelEnv, P, 4>(Arc::clone(&env), holders as u32);
+    let mut sessions = sessions.into_iter();
+    let mut held: Vec<Txn<ModelEnv, P>> = (0..holders)
+        .map(|_| {
+            let mut h = Txn::new(sessions.next().unwrap(), &table, BIG);
+            h.take(1, b"k", S, 1);
+            h
+        })
+        .collect();
+    let mut w = Txn::new(sessions.next().unwrap(), &table, BIG);
+    let want = w.want(1, b"k", U, 1);
+    let waiter = Shuttle::spawn(move || {
+        let got = w.locks.acquire(
+            &mut w.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| w)
+    });
+    // Until the waiter sleeps on all of them.
+    env.await_waiting(1)?;
+    while held.len() > 1 {
+        let mut h = held.pop().unwrap();
+        h.end();
+        env.await_waiting(1)?;
+    }
+    held.pop().unwrap().end();
+    let mut w = Shuttle::join(waiter)?.map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"k", w.session.owner()), Some(U as u8));
+    let reached = w.locks.mores();
+    more.fetch_add(reached.min(1), Ordering::SeqCst);
+    w.end();
+    w.purge();
+    assert!(table.directory().is_empty(), "{:?}", table.directory());
+    Ok(())
+}
+
+#[test]
+fn t_two_holders() {
+    for holders in [2, 3] {
+        let more = Arc::new(AtomicUsize::new(0));
+        let for_run = Arc::clone(&more);
+        run(
+            &format!("t_two_holders, {holders} holders"),
+            PCT,
+            move || two_holders::<Shuttle>(holders, &for_run),
+        );
+        let more = more.load(Ordering::SeqCst);
+        println!("t_two_holders, {holders} holders: More reached in {more} schedules");
+        assert!(
+            more > 0,
+            "{holders} holders: in no schedule was More reached"
+        );
+    }
+}
+
+/// Two hold `k` in SHARE. The waiter holds `k0`, asks for `k` with UPDATE and waits for both.
+/// Its second blocker then waits for the waiter: it asks for `k0`, its search is due at once,
+/// and it finds the cycle through itself: 40P01, with no step of the clock (C-T0 §6.3
+/// "Deadlock"; mutants MORE-GOES-ON and WAIT-ONE-BLOCKER: the second blocker is not waited for,
+/// no cycle is found, and the second holder sleeps for ever). The waiter still waits, for the
+/// first holder and then for the second alone, and it gets `k` once both have ended.
+///
+/// Sampled, at PCT: its every-schedule search reached the harness's cap of 100,000 executions
+/// without ending.
+fn a_cycle_through_the_second_holder<P: Primitives>() -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [first, second, w], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 3);
+    let mut first = Txn::new(first, &table, BIG);
+    first.take(1, b"k", S, 1);
+    let mut second = Txn::new(second, &table, BIG);
+    second.take(1, b"k", S, 1);
+    let mut w = Txn::new(w, &table, BIG);
+    w.take(1, b"k0", U, 1);
+    let want = w.want(1, b"k", U, 1);
+    let waiter = Shuttle::spawn(move || {
+        let got = w.locks.acquire(
+            &mut w.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| w)
+    });
+    env.await_waiting(1)?;
+    // The waiter's second blocker waits for the waiter.
+    let want = second.want(1, b"k0", U, 1);
+    let got = second.locks.acquire(
+        &mut second.session,
+        want,
+        Otherwise::Wait,
+        &mut acquire(None, NOW),
+        |_| Ok(()),
+    );
+    assert_eq!(got.err(), Some(TxnError::Deadlock));
+    // The waiter goes on waiting, and gets k once both have ended.
+    first.end();
+    env.await_waiting(1)?;
+    second.end();
+    let mut w = Shuttle::join(waiter)?.map_err(text)?;
+    assert_eq!(held_of(&table, 1, b"k", w.session.owner()), Some(U as u8));
+    assert_eq!(held_of(&table, 1, b"k0", w.session.owner()), Some(U as u8));
+    w.end();
+    w.purge();
+    first.purge();
+    second.purge();
+    assert!(table.plain().is_empty(), "{:?}", table.plain());
+    Ok(())
+}
+
+#[test]
+fn t_a_cycle_through_the_second_holder() {
+    run(
+        "t_a_cycle_through_the_second_holder",
+        PCT,
+        a_cycle_through_the_second_holder::<Shuttle>,
+    );
+}
+
+/// One asleep in `acquire` and one beginning, while the test marks and broadcasts, as a poisoner
+/// does (S-STORE §9.2 item 4): both get the mark's error (C-T0 §6.3 "A poisoned store"; mutants
+/// POISON-WAITER-PARKED and POISON-LOST-WAKEUP, in `wait`: one of them stays asleep, and the
+/// harness reports a deadlock).
+fn poisoned_lock_waiters<P: Primitives>() -> Said {
+    let env = ModelEnv::new();
+    let (pool, _waits, [h, a, b], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 2);
+    let mut h = Txn::new(h, &table, BIG);
+    h.take(1, b"k", U, 1);
+    // One asleep in `acquire`.
+    let mut a = Txn::new(a, &table, BIG);
+    let want = a.want(1, b"k", U, 1);
+    let asleep = Shuttle::spawn(move || {
+        let got = a.locks.acquire(
+            &mut a.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| ())
+    });
+    env.await_waiting(1)?;
+    // One beginning: it races its look and its wait against the mark.
+    let mut b = Txn::new(b, &table, BIG);
+    let want = b.want(1, b"k", U, 1);
+    let beginning = Shuttle::spawn(move || {
+        let got = b.locks.acquire(
+            &mut b.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| ())
+    });
+    pool.poison().mark(ENGINE_INVARIANT);
+    pool.broadcast();
+    let stopped = Err(TxnError::Stopped(ENGINE_INVARIANT));
+    assert_eq!(Shuttle::join(asleep)?, stopped);
+    assert_eq!(Shuttle::join(beginning)?, stopped);
+    Ok(())
+}
+
+/// PCT, depth 3, 1,000 schedules, a fixed seed: the mark and its broadcast reach a waiter asleep
+/// in `acquire` and one beginning. Then on real threads, within a time limit: a thread panics
+/// while it holds a partition's mutex, taken as the table's own code takes it; the mark is made
+/// before the mutex is let go and the broadcast follows it, so the waiter gets XX000 and not a
+/// sleep for ever.
+#[test]
+fn t_gated_xx001_poisons_lock_waiter() {
+    run(
+        "t_gated_xx001_poisons_lock_waiter",
+        PCT,
+        poisoned_lock_waiters::<Shuttle>,
+    );
+    in_time(
+        "t_gated_xx001_poisons_lock_waiter, a panic under a partition's mutex",
+        || {
+            let (pool, waits, [h, w], table) =
+                rig::<MemEnv, StdPrimitives, 2>(Arc::new(MemEnv::new(7)), 1);
+            let mut h = Txn::new(h, &table, BIG);
+            h.take(1, b"k", U, 1);
+            // The tree's partition, as the directory holds it.
+            let tree = table.partition_of(1).unwrap();
+            let mut w = Txn::new(w, &table, BIG);
+            let want = w.want(1, b"k", U, 1);
+            let waiter = StdPrimitives::spawn(move || {
+                w.locks
+                    .acquire(
+                        &mut w.session,
+                        want,
+                        Otherwise::Wait,
+                        &mut acquire(None, NEVER),
+                        |_| Ok(()),
+                    )
+                    .map(|_| ())
+            });
+            // Until it sleeps. Were it slower than this, it would see the mark before it sleeps,
+            // which a correct build answers in the same way.
+            std::thread::sleep(ms(300));
+            let dies = StdPrimitives::spawn(move || {
+                let _held = tree.partition(&waits).unwrap();
+                panic!("the test's own, under a partition's mutex");
+            });
+            assert!(dies.join().is_err());
+            assert_eq!(
+                waiter.join().unwrap(),
+                Err(TxnError::Stopped(ENGINE_INVARIANT))
+            );
+            assert_eq!(pool.poison().class(), Some(ENGINE_INVARIANT));
+            // One broadcast, the panicking thread's.
+            assert_eq!(pool.broadcast_count(), 1);
+        },
+    );
 }
