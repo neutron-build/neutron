@@ -16,6 +16,7 @@ use nucleus_store::poison::ENGINE_INVARIANT;
 use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
 use nucleus_store_testkit::{Bounds, Harness, Shuttle};
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 use super::graph::{Edge, Graph};
 use super::queue::{Answer, Hook, Joined, Lock, Look, Mode, Modes, Object, Table};
@@ -347,7 +348,16 @@ fn round(
     let (mut stored, mut lists) = (BTreeSet::new(), BTreeSet::new());
     for &(draw, what, m, ref tos) in steps {
         let (slot, what, mode) = ((draw as usize % n) as u32, what % 5, mode(m % 8));
-        let place = (draw as usize / n % objects) as u32;
+        // Half the time, an object the session holds a lock on, if it holds one. A session
+        // that asks where it holds is the shape in which the searcher's own locks can hide a
+        // cycle from its search (C-T0 §6.3 "Deadlock", MARK-HIDES-START).
+        let place = match (
+            draw >> 31,
+            (0..objects as u32).find(|o| graph.object(*o).unwrap().holds(slot)),
+        ) {
+            (1, Some(held)) => held,
+            _ => (draw as usize / n % objects) as u32,
+        };
         // The session waits if it has a request, or a list of `wait_for` edges.
         let waiting = graph.request(slot).unwrap().is_some() || lists.contains(&slot);
         match what {
@@ -462,14 +472,20 @@ fn round(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2_000))]
+    #![proptest_config(ProptestConfig {
+        cases: 8_000,
+        rng_seed: RngSeed::Fixed(0xB2B2_0001),
+        ..ProptestConfig::default()
+    })]
 
     /// The queue, the walk and the search against a plain set of edges, as the model's `round`
     /// does (`model-B-2b-B/queue.rs`): random holds, joins, leaves, releases and `wait_for`
     /// edges, on up to three objects and two to eight sessions. After each step every search
     /// answers as a plain search over all the edges written out; a walk grants what granting
     /// the first that can go, again and again, grants, and visits each request once at most;
-    /// and every node knows its request's place.
+    /// and every node knows its request's place. 8,000 rounds of a fixed seed (the model met
+    /// the shape that hides a cycle about once in a thousand of its own rounds, without the
+    /// bias toward it that this generator has).
     #[test]
     fn the_queue_is_a_set_of_edges(
         n in 2u32..=8,
