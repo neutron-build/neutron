@@ -4,6 +4,7 @@
 //! harness helpers of `wait`'s tests.
 #![allow(clippy::indexing_slicing)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -15,13 +16,16 @@ use nucleus_store::poison::ENGINE_INVARIANT;
 use nucleus_store::sync::{Primitives, StdPrimitives};
 use nucleus_store_testkit::clock::ModelEnv;
 use nucleus_store_testkit::{Bounds, EXHAUSTIVE, Harness, Shuttle};
+use proptest::prelude::*;
+use proptest::test_runner::{Config as ProptestConfig, RngSeed, TestRunner};
 
-use super::{Got, Otherwise, RowLocks, TREE, Taken, TxnLocks, Want};
+use super::{Entry, Got, Holders, Holds, Otherwise, RowLocks, TREE, Taken, TxnLocks, Want};
 use crate::Seq;
 use crate::TxnError;
 use crate::row_locks::RowMode;
 use crate::wait::tests::{
-    EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, ms, run, sessions, text,
+    EVERY, Fewer, NEVER, NOW, PCT, Said, acquire, expect, in_time, ms, run, sessions, step, text,
+    waits,
 };
 use crate::wait::{Cancel, Owner, Session, Waits};
 use crate::write_set::{Change, Exclusive};
@@ -279,6 +283,14 @@ impl<E: Env, P: Primitives> Txn<E, P> {
     /// The transaction ends.
     fn end(&mut self) {
         self.session.end().unwrap();
+    }
+
+    /// The transaction begins again with `cap` bytes of `lock_mem`: for a cap computed from
+    /// what the lists and the entries cost.
+    fn recap(&mut self, table: &Arc<RowLocks<E, P>>, cap: usize) {
+        self.session.end().unwrap();
+        self.locks.purge().unwrap();
+        self.begin(table, cap).unwrap();
     }
 
     /// The transaction has ended: its entries are purged, and nothing is charged but for the
@@ -1248,4 +1260,1055 @@ fn t_rollback_keeps_the_operations_lock() {
         assert!(h.locks.rollback_to(3).unwrap());
         assert_eq!(held_of(&table, 1, b"t", &owner_of_h), None);
     });
+}
+
+/// What one owner holds on one key, as the plain model keeps it: the first seq of each of the
+/// four modes, and of the data flag. 0 is not held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct Plain {
+    first: [Seq; 4],
+    data: Seq,
+}
+
+impl Plain {
+    /// From what the table shows.
+    fn of(holds: Holds) -> Plain {
+        Plain {
+            first: holds.first,
+            data: holds.data,
+        }
+    }
+
+    /// A bit for each mode held.
+    fn modes(self) -> u8 {
+        MODES.iter().zip(self.first).fold(0, |modes, (mode, seq)| {
+            modes | (u8::from(seq != 0) * (*mode as u8))
+        })
+    }
+
+    /// Whether it has data.
+    fn has_data(self) -> bool {
+        self.data != 0
+    }
+
+    /// The rule of a seq that may come again: kept if it is held, at the lower of the two.
+    fn least(held: Seq, seq: Seq) -> Seq {
+        match held {
+            0 => seq,
+            _ => held.min(seq),
+        }
+    }
+
+    fn with(self, mode: RowMode, seq: Seq) -> Plain {
+        let mut plain = self;
+        for (m, first) in MODES.iter().zip(plain.first.iter_mut()) {
+            if *m == mode {
+                *first = Plain::least(*first, seq);
+            }
+        }
+        plain
+    }
+
+    fn with_data(self, seq: Seq) -> Plain {
+        Plain {
+            data: Plain::least(self.data, seq),
+            ..self
+        }
+    }
+
+    /// What `ROLLBACK TO s` leaves: the first seqs below `s`, the data flag too.
+    fn left(self, s: Seq) -> Plain {
+        Plain {
+            first: self.first.map(|seq| if seq >= s { 0 } else { seq }),
+            data: if self.data >= s { 0 } else { self.data },
+        }
+    }
+}
+
+/// What one acquire told its transaction, as the model keeps it for an undo: the receipt, and
+/// what the table gave for it.
+#[derive(Debug)]
+struct Receipt {
+    key: Vec<u8>,
+    tree: u64,
+    /// What the transaction held before; `None` if it had no entry.
+    before: Option<Plain>,
+    /// How many acquires of the key the transaction had made, this one included.
+    uses: u32,
+    /// Whether the acquire changed the entry.
+    changed: bool,
+}
+
+/// One transaction's own bookkeeping, as the model keeps it.
+#[derive(Debug, Default)]
+struct One {
+    /// Its transaction has begun and not ended.
+    live: bool,
+    /// It has ended, and nothing has purged it.
+    ended: bool,
+    /// The next command's seq. It never goes back (C-T0 §5.5).
+    next: Seq,
+    /// The live savepoints, each the seq of its command.
+    savepoints: Vec<Seq>,
+    /// What it is charged for once it has ended, until its purge: the entries it had then and
+    /// its trees, which stay charged though another's acquire may replace them.
+    frozen: usize,
+    /// The trees it has used, charged until its purge.
+    trees: BTreeSet<u64>,
+    /// Another's acquire replaced an entry of it on a key: its purge then finds nothing there.
+    replaced: bool,
+}
+
+/// The plain model: a list of (owner, tree, key, what is held), with what each transaction
+/// knows of its own.
+#[derive(Debug, Default)]
+struct Model {
+    entries: BTreeMap<(usize, u64, Vec<u8>), Plain>,
+    uses: BTreeMap<(usize, u64, Vec<u8>), u32>,
+    ones: [One; 4],
+}
+
+/// The number of the first command.
+const FIRST: Seq = 1;
+
+impl Model {
+    /// Four transactions, each begun.
+    fn new() -> Model {
+        let mut model = Model::default();
+        for one in &mut model.ones {
+            one.live = true;
+            one.next = FIRST;
+        }
+        model
+    }
+
+    /// The seq of an acquire: the next command's, or, as the operation that goes on after a
+    /// BEFORE trigger does (C-T0 §2.1), a lower one that was used already.
+    fn seq_of(&mut self, who: usize, lower: bool, pick: usize) -> Seq {
+        let one = &mut self.ones[who];
+        if lower && one.next > FIRST + 1 {
+            FIRST + (pick as Seq) % (one.next - 1 - FIRST)
+        } else {
+            one.next += 1;
+            one.next - 1
+        }
+    }
+
+    /// A savepoint: its command's seq, live from now on.
+    fn savepoint(&mut self, who: usize) -> Seq {
+        let seq = self.seq_of(who, false, 0);
+        self.ones[who].savepoints.push(seq);
+        seq
+    }
+
+    /// An acquire with NOWAIT: whether it is granted; the flag `busy` gets; and what it tells
+    /// the transaction. A live holder in the way refuses it with 55P03. Otherwise the own entry
+    /// takes the mode, or a new one is made, and the ended entries on the key give way to it
+    /// (C-T0 §2.2 "an acquirer replaces it").
+    fn ask(
+        &mut self,
+        who: usize,
+        tree: u64,
+        key: &[u8],
+        mode: RowMode,
+        seq: Seq,
+    ) -> (bool, bool, Receipt) {
+        let at = (who, tree, key.to_vec());
+        // The tree is in the transaction's list from the first look on, whatever the acquire
+        // answers, and is paid for until the purge (card B-1b-A: the tree's charge stays).
+        self.ones[who].trees.insert(tree);
+        let in_the_way: Vec<Plain> = self
+            .entries
+            .iter()
+            .filter(|((owner, at, k), _)| {
+                *owner != who && *at == tree && k.as_slice() == key && self.ones[*owner].live
+            })
+            .map(|(_, plain)| *plain)
+            .filter(|plain| plain.modes() & mode.against() != 0)
+            .collect();
+        if !in_the_way.is_empty() {
+            return (
+                false,
+                in_the_way.iter().any(|plain| plain.has_data()),
+                Receipt {
+                    key: key.to_vec(),
+                    tree,
+                    before: None,
+                    uses: 0,
+                    changed: false,
+                },
+            );
+        }
+        let own = self.entries.get(&at).copied();
+        if own.is_none() {
+            let ended: Vec<usize> = self
+                .entries
+                .iter()
+                .filter(|((owner, at, k), _)| {
+                    *at == tree && k.as_slice() == key && self.ones[*owner].ended
+                })
+                .map(|((owner, _, _), _)| *owner)
+                .collect();
+            for owner in ended {
+                self.entries.remove(&(owner, tree, key.to_vec()));
+                self.ones[owner].replaced = true;
+            }
+        }
+        let after = own.unwrap_or_default().with(mode, seq);
+        self.entries.insert(at.clone(), after);
+        let uses = self.uses.get(&at).copied().unwrap_or(0) + 1;
+        self.uses.insert(at, uses);
+        (
+            true,
+            false,
+            Receipt {
+                key: key.to_vec(),
+                tree,
+                before: own,
+                uses,
+                changed: Some(after) != own,
+            },
+        )
+    }
+
+    /// The data flag is set at `seq` on the key the transaction holds.
+    fn set_data(&mut self, who: usize, tree: u64, key: &[u8], seq: Seq) {
+        if let Some(plain) = self.entries.get_mut(&(who, tree, key.to_vec())) {
+            *plain = plain.with_data(seq);
+        }
+    }
+
+    /// An undo-acquire of a receipt (C-T0 §5.1): whether something was released. One that
+    /// changed nothing undoes nothing; one whose key was used since stays (card B-1b-A, L-8).
+    fn undo(&mut self, who: usize, receipt: &Receipt) -> bool {
+        let at = (who, receipt.tree, receipt.key.clone());
+        if !self.entries.contains_key(&at) {
+            return false;
+        }
+        if !receipt.changed || self.uses.get(&at).copied() != Some(receipt.uses) {
+            return false;
+        }
+        match receipt.before {
+            Some(before) => {
+                self.entries.insert(at, before);
+            }
+            None => {
+                self.entries.remove(&at);
+            }
+        }
+        true
+    }
+
+    /// `ROLLBACK TO s`: whether something was released. Every mode, and the data flag, first
+    /// held at a seq `≥ s` goes from each of the transaction's keys; an entry with no mode left
+    /// goes. The savepoints after `s` are destroyed; the earlier records stay.
+    fn rollback_to(&mut self, who: usize, s: Seq) -> bool {
+        let mine: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|((owner, _, _), _)| *owner == who)
+            .map(|(at, plain)| (at.clone(), *plain))
+            .collect();
+        let mut released = false;
+        for (at, plain) in mine {
+            let left = plain.left(s);
+            if left == plain {
+                continue;
+            }
+            released = true;
+            if left.modes() == 0 {
+                self.entries.remove(&at);
+            } else {
+                self.entries.insert(at, left);
+            }
+        }
+        self.ones[who]
+            .savepoints
+            .retain(|savepoint| *savepoint <= s);
+        released
+    }
+
+    /// The transaction ends: its entries stay where they are, and nobody waits on them.
+    fn end(&mut self, who: usize, charged: usize) {
+        let one = &mut self.ones[who];
+        one.live = false;
+        one.ended = true;
+        one.frozen = charged;
+        one.savepoints.clear();
+    }
+
+    /// What has ended is purged: its entries and trees go, and its charge with them.
+    fn purge(&mut self, who: usize) {
+        self.entries.retain(|(owner, _, _), _| *owner != who);
+        self.ones[who].trees.clear();
+        self.ones[who].ended = false;
+    }
+
+    /// The session's next transaction.
+    fn begin(&mut self, who: usize) {
+        self.ones[who] = One {
+            live: true,
+            next: FIRST,
+            ..One::default()
+        };
+    }
+
+    /// I-LOCK: no two live holders of one key hold modes that conflict.
+    fn lock_holds(&self) -> Result<(), TestCaseError> {
+        let live: Vec<((u64, Vec<u8>), Plain)> = self
+            .entries
+            .iter()
+            .filter(|((who, _, _), _)| self.ones[*who].live)
+            .map(|((_, tree, key), plain)| ((*tree, key.clone()), *plain))
+            .collect();
+        for a in 0..live.len() {
+            for b in a + 1..live.len() {
+                if live[a].0 != live[b].0 {
+                    continue;
+                }
+                for mode_a in MODES {
+                    for mode_b in MODES {
+                        prop_assert!(
+                            !held(live[a].1, mode_a)
+                                || !held(live[b].1, mode_b)
+                                || !conflicts(mode_a, mode_b),
+                            "two live holders of {:?}: {:?} and {:?}",
+                            live[a].0,
+                            live[a].1,
+                            live[b].1
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many live holders a key has, at the most.
+    fn most_holders(&self) -> usize {
+        let mut by_key: BTreeMap<(u64, Vec<u8>), usize> = BTreeMap::new();
+        for (who, tree, key) in self.entries.keys() {
+            if self.ones[*who].live {
+                *by_key.entry((*tree, key.clone())).or_default() += 1;
+            }
+        }
+        by_key.into_values().max().unwrap_or(0)
+    }
+}
+
+/// Whether `plain` holds `mode`.
+fn held(plain: Plain, mode: RowMode) -> bool {
+    let at = MODES.iter().position(|m| *m == mode).unwrap();
+    plain.first[at] != 0
+}
+
+/// What the run reached, over all its cases (the harness's threads share one).
+static TWO_HOLDERS: AtomicUsize = AtomicUsize::new(0);
+static THREE_HOLDERS: AtomicUsize = AtomicUsize::new(0);
+static REPLACED_PURGED: AtomicUsize = AtomicUsize::new(0);
+static DATA_SEEN: AtomicUsize = AtomicUsize::new(0);
+static LOWER_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// The table, the accounts and I-LOCK against the plain model, after a step.
+fn check_plain(
+    table: &RowLocks<MemEnv, StdPrimitives>,
+    txns: &[Txn<MemEnv, StdPrimitives>],
+    model: &Model,
+) -> Result<(), TestCaseError> {
+    let entry = super::Tree::<StdPrimitives>::ENTRY;
+    // The table is the plain one, an ended owner's entries included until its purge.
+    let want: Vec<(u64, Vec<u8>, usize, Plain)> = model
+        .entries
+        .iter()
+        .map(|((owner, tree, key), plain)| {
+            (
+                *tree,
+                key.clone(),
+                who(txns[*owner].session.owner()),
+                *plain,
+            )
+        })
+        .collect();
+    let mut got: Vec<(u64, Vec<u8>, usize, Plain)> = table
+        .plain()
+        .into_iter()
+        .map(|(tree, key, owner, holds)| (tree, key.to_vec(), owner, Plain::of(holds)))
+        .collect();
+    got.sort();
+    let mut want = want;
+    want.sort();
+    prop_assert_eq!(got, want, "the table");
+    model.lock_holds()?;
+    // Each account shows exactly the entries and the trees there are: an ended transaction's
+    // stays as it was at its end until its purge, since a replaced entry is paid until then.
+    for (who, txn) in txns.iter().enumerate() {
+        let one = &model.ones[who];
+        let expected = if one.ended {
+            one.frozen
+        } else if one.live {
+            model
+                .entries
+                .iter()
+                .filter(|((owner, _, _), _)| *owner == who)
+                .map(|((_, _, key), _)| entry + key.len())
+                .sum::<usize>()
+                + TREE * one.trees.len()
+        } else {
+            0
+        };
+        prop_assert_eq!(txn.locks.account(), expected, "{}'s account", who);
+    }
+    Ok(())
+}
+
+/// A call of the table that failed, as a failing case.
+fn failed(error: impl std::fmt::Display) -> TestCaseError {
+    TestCaseError::fail(error.to_string())
+}
+
+/// One run: random acquires with NOWAIT, `set_data`, undoes, savepoints, `ROLLBACK TO`, ends,
+/// purges and begins of four transactions over two trees and four keys, in one thread, against
+/// the plain model (C-T0 §2.2 I-LOCK, §5.1, §5.5; card B-1b-A, L-3 to L-8). The seqs also go
+/// back, as after a trigger.
+fn plain_round(steps: &[(u8, u8, u8, u8, u8, u8, bool)]) -> Result<(), TestCaseError> {
+    let (_pool, _waits, sessions, table) =
+        rig::<MemEnv, StdPrimitives, 4>(Arc::new(MemEnv::new(7)), 1);
+    let mut txns: Vec<Txn<MemEnv, StdPrimitives>> = sessions
+        .into_iter()
+        .map(|session| Txn::new(session, &table, BIG))
+        .collect();
+    // Each transaction's receipts, with what the table gave for them.
+    let mut receipts: [Vec<(Taken, Receipt)>; 4] = Default::default();
+    let mut model = Model::new();
+    let (mut two, mut three, mut replaced) = (false, false, false);
+    for (who, action, tree, key, mode, pick, lower) in steps {
+        let who = usize::from(*who % 4);
+        let tree = u64::from(*tree % 2);
+        let key = [*key % 4];
+        let mode = MODES[usize::from(*mode % 4)];
+        let pick = usize::from(*pick);
+        let txn = txns.get_mut(who).unwrap();
+        let live = model.ones[who].live;
+        match action % 8 {
+            // An acquire, with NOWAIT; half of them for a write, whose data flag is set.
+            0 | 1 if live => {
+                let writes = action % 8 == 1;
+                let seq = model.seq_of(who, *lower, pick);
+                if seq < model.ones[who].next - 1 {
+                    LOWER_SEQ.fetch_add(1, Ordering::SeqCst);
+                }
+                let (granted, data, receipt) = model.ask(who, tree, &key, mode, seq);
+                let mut want = txn.want(tree, &key, mode, seq);
+                want.writes = writes;
+                let mut seen = Vec::new();
+                let got = txn.locks.acquire(
+                    &mut txn.session,
+                    want,
+                    Otherwise::NoWait,
+                    &mut acquire(None, NEVER),
+                    |data| {
+                        seen.push(data);
+                        Ok(())
+                    },
+                );
+                if granted {
+                    prop_assert!(
+                        matches!(got, Ok(Got::Held(_))),
+                        "{} asks {:?} of {:?} at {}: {:?}",
+                        who,
+                        mode,
+                        key,
+                        seq,
+                        got
+                    );
+                    prop_assert!(seen.is_empty());
+                    if let Ok(Got::Held(taken)) = got {
+                        if writes {
+                            let at = seq.saturating_sub(pick as Seq % 3).max(FIRST);
+                            model.set_data(who, tree, &key, at);
+                            txn.locks.set_data(&taken, at).map_err(failed)?;
+                        }
+                        receipts.get_mut(who).unwrap().push((taken, receipt));
+                    }
+                } else {
+                    prop_assert_eq!(
+                        got.err(),
+                        Some(TxnError::LockNotAvailable),
+                        "{} asks {:?} of {:?} at {}",
+                        who,
+                        mode,
+                        key,
+                        seq
+                    );
+                    prop_assert_eq!(seen, [data], "{} asks {:?} of {:?}", who, mode, key);
+                    if data {
+                        DATA_SEEN.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            // The undo of one of the transaction's receipts.
+            2 if live && !receipts[who].is_empty() => {
+                let at = pick % receipts[who].len();
+                let (taken, receipt) = receipts.get_mut(who).unwrap().swap_remove(at);
+                let released = model.undo(who, &receipt);
+                txn.locks.undo(&mut txn.session, taken).map_err(failed)?;
+                if released {
+                    txn.session.unblocked().map_err(failed)?;
+                }
+            }
+            // A savepoint.
+            3 if live => {
+                model.savepoint(who);
+            }
+            // ROLLBACK TO one of the live savepoints.
+            4 if live && !model.ones[who].savepoints.is_empty() => {
+                let at = pick % model.ones[who].savepoints.len();
+                let s = model.ones[who].savepoints[at];
+                let released = model.rollback_to(who, s);
+                let got = txn.locks.rollback_to(s).map_err(failed)?;
+                prop_assert_eq!(got, released, "{} rolls back to {}", who, s);
+                if released {
+                    txn.session.unblocked().map_err(failed)?;
+                }
+                // The receipts before it are spent: no operation undoes across a rollback.
+                receipts.get_mut(who).unwrap().clear();
+            }
+            // The transaction ends.
+            5 if live => {
+                txn.end();
+                let charged = txn.locks.account();
+                model.end(who, charged);
+                receipts.get_mut(who).unwrap().clear();
+            }
+            // What has ended is purged.
+            6 if model.ones[who].ended => {
+                txn.purge();
+                model.purge(who);
+                if model.ones[who].replaced {
+                    replaced = true;
+                }
+            }
+            // The session's next transaction.
+            7 if !live && !model.ones[who].ended => {
+                txn.begin(&table, BIG).map_err(failed)?;
+                model.begin(who);
+            }
+            _ => {}
+        }
+        check_plain(&table, &txns, &model)?;
+        match model.most_holders() {
+            n if n >= 3 => three = true,
+            2 => two = true,
+            _ => {}
+        }
+    }
+    // All end and purge: no key, no tree and no charge is left.
+    for who in 0..4 {
+        if model.ones[who].live {
+            txns.get_mut(who).unwrap().end();
+            let charged = txns[who].locks.account();
+            model.end(who, charged);
+        }
+        if model.ones[who].ended {
+            txns.get_mut(who).unwrap().purge();
+            model.purge(who);
+        }
+    }
+    check_plain(&table, &txns, &model)?;
+    prop_assert!(table.plain().is_empty(), "{:?}", table.plain());
+    prop_assert!(table.directory().is_empty(), "{:?}", table.directory());
+    if two {
+        TWO_HOLDERS.fetch_add(1, Ordering::SeqCst);
+    }
+    if three {
+        THREE_HOLDERS.fetch_add(1, Ordering::SeqCst);
+    }
+    if replaced {
+        REPLACED_PURGED.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// The table is the plain one (card B-1b-A): in one thread, four transactions over two trees
+/// and four keys make random acquires with NOWAIT, set data flags, undo, take savepoints, roll
+/// back, end, purge and begin again, with seqs that also go back. After each step who is
+/// granted and who gets 55P03 is the model's, `busy`'s flag is the model's, no two live holders
+/// conflict (I-LOCK), and each account shows exactly the entries and the trees there are; at
+/// the end all is purged. Seeded: 1,000 cases. The run must have reached a case with two and
+/// one with three live holders on a key, one with `busy(true)`, one with a purge after a
+/// replacement, and one with a seq that went back (mutants ENDED-STILL-BLOCKS, ACQUIRE-LEAK,
+/// RESEQ-ON-RETAKE, SEQ-FIRST-NOT-LEAST, ROLLBACK-BY-DATA-ONLY, ROLLBACK-KEEPS-DATA,
+/// DATA-FLAG-LOST, PURGE-TAKES-OTHERS, TREE-LOST, PRICE-KEPT, REMOVED-NOT-CREDITED,
+/// UNDO-IGNORES-USES).
+#[test]
+fn the_table_is_the_plain_one() {
+    for count in [
+        &TWO_HOLDERS,
+        &THREE_HOLDERS,
+        &REPLACED_PURGED,
+        &DATA_SEEN,
+        &LOWER_SEQ,
+    ] {
+        count.store(0, Ordering::SeqCst);
+    }
+    let config = ProptestConfig {
+        cases: 1_000,
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(0xB1B0_0001),
+        ..ProptestConfig::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let steps = prop::collection::vec(
+        (
+            0u8..4,
+            0u8..8,
+            0u8..2,
+            0u8..4,
+            0u8..4,
+            0u8..8,
+            any::<bool>(),
+        ),
+        1..120,
+    );
+    let ran = runner.run(&steps, |steps| plain_round(&steps));
+    if let Err(e) = ran {
+        panic!("{e}");
+    }
+    let (two, three, replaced, data, lower) = (
+        TWO_HOLDERS.load(Ordering::SeqCst),
+        THREE_HOLDERS.load(Ordering::SeqCst),
+        REPLACED_PURGED.load(Ordering::SeqCst),
+        DATA_SEEN.load(Ordering::SeqCst),
+        LOWER_SEQ.load(Ordering::SeqCst),
+    );
+    println!(
+        "the_table_is_the_plain_one: 1,000 cases; two live holders on a key in {two}, three in {three}, a purge after a replacement in {replaced}; busy(true) {data} times, a seq that went back {lower} times"
+    );
+    assert!(two > 0, "in no case did two live holders share a key");
+    assert!(three > 0, "in no case did three live holders share a key");
+    assert!(replaced > 0, "in no case did a purge follow a replacement");
+    assert!(data > 0, "in no case did busy get true");
+    assert!(lower > 0, "in no case did a seq go back");
+}
+
+/// Holders keep their shape (C-T0 §2.2 "an acquirer replaces it"; mutant ONE-STAYS-MANY): a
+/// `Many` with one entry left is a `One`; one with more room than twice its length and two
+/// gives it back; the `One` that is the owner's says so and stays for the caller, who takes the
+/// key out; and a new entry takes the place of the ended ones.
+#[test]
+fn holders_lose_one_and_keep_their_shape() {
+    let store: Arc<Waits<MemEnv, StdPrimitives>> = waits(Arc::new(MemEnv::new(7)), 4, 1);
+    let [a, b, c, gone] = sessions(&store);
+    // Three transactions live on, and the fourth ends with its session.
+    let (a, b, c) = (
+        Arc::clone(a.owner()),
+        Arc::clone(b.owner()),
+        Arc::clone(c.owner()),
+    );
+    let d = Arc::clone(gone.owner());
+    drop(gone);
+    let entry = |owner: &Arc<Owner<StdPrimitives>>| Entry {
+        owner: Arc::clone(owner),
+        holds: Holds::default(),
+        uses: 1,
+    };
+    // Two: one left is a One, and it is the other's.
+    let mut holders = Holders::Many(vec![entry(&a), entry(&b)]);
+    assert!(holders.remove(&a));
+    assert!(matches!(holders, Holders::One(_)));
+    assert!(holders.mine(&a).is_none() && holders.mine(&b).is_some());
+    assert!(!holders.remove(&a), "nothing of a's was there to go");
+    // Three: two left stay Many, and room nobody needs is given back.
+    let mut many = Vec::with_capacity(20);
+    many.extend([entry(&a), entry(&b), entry(&c)]);
+    let mut holders = Holders::Many(many);
+    assert!(holders.remove(&a));
+    let Holders::Many(many) = &holders else {
+        panic!("two left is still a Many");
+    };
+    assert_eq!(many.len(), 2);
+    assert!(
+        many.capacity() <= 2 * many.len() + 2,
+        "capacity {} is more than the entries need",
+        many.capacity()
+    );
+    assert!(holders.mine(&b).is_some() && holders.mine(&c).is_some());
+    // The One that is the owner's says so, and stays: the caller takes the key out.
+    let mut holders = Holders::One(entry(&b));
+    assert!(!holders.remove(&a));
+    assert!(holders.remove(&b));
+    assert!(holders.mine(&b).is_some(), "a One is the key's last holder");
+    // A new entry takes the place of the ended ones, and stays beside the live ones.
+    assert!(d.has_ended(), "a session that goes ends its transaction");
+    let holders = Holders::replace(
+        Some(Holders::Many(vec![entry(&d), entry(&b)])),
+        Arc::clone(&c),
+        Holds::default(),
+    );
+    assert!(holders.mine(&d).is_none(), "the ended one gave way");
+    assert!(holders.mine(&b).is_some() && holders.mine(&c).is_some());
+    assert_eq!(holders.entries().count(), 2);
+    let holders = Holders::replace(
+        Some(Holders::One(entry(&d))),
+        Arc::clone(&c),
+        Holds::default(),
+    );
+    assert!(matches!(holders, Holders::One(_)) && holders.mine(&c).is_some());
+    let holders = Holders::replace(None, Arc::clone(&d), Holds::default());
+    assert!(matches!(holders, Holders::One(_)) && holders.mine(&d).is_some());
+}
+
+/// How an acquire ended, for `t_every_way_out`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// A wait, ended by a cancel request.
+    Cancel,
+    /// A wait, ended by 40P01: the holder had come to wait for the asker.
+    Deadlock,
+    /// A wait, ended by `lock_timeout`.
+    LockTimeout,
+    /// NOWAIT.
+    NoWait,
+    /// SKIP LOCKED.
+    SkipLocked,
+    /// `busy`'s error, here with SKIP LOCKED, which it comes before.
+    Busy,
+    /// A wait, ended by the poison's mark and broadcast.
+    Poison,
+}
+
+/// Each way out of an acquire that found the key held (C-T0 §6.3 "The wait", "NOWAIT, SKIP
+/// LOCKED, `lock_timeout`", "Cancellation", "A poisoned store"; mutants NOWAIT-WAITS,
+/// SKIP-BEFORE-BUSY, BLOCKERS-KEPT, PRICE-KEPT). Each time: no entry of the asker on the key,
+/// its blockers empty, its account as before, and after the holder's end another gets the key.
+/// The asker holds another key of the tree first, so that its tree and its lists are paid for
+/// before the acquire that fails.
+fn way_out<P: Primitives>(way: Way) -> Said {
+    let env = ModelEnv::new();
+    let (pool, _waits, [h, a, c], table) = rig::<ModelEnv, P, 3>(Arc::clone(&env), 3);
+    let mut h = Txn::new(h, &table, BIG);
+    h.take(1, b"k", U, 1);
+    let mut a = Txn::new(a, &table, BIG);
+    a.take(1, b"k0", U, 1);
+    let owner_of_a = Arc::clone(a.session.owner());
+    let before = a.locks.account();
+    let want = a.want(1, b"k", U, 1);
+    let canceller = a.session.canceller();
+    // The holder's wait for the asker, in the form of the cycle.
+    let mut holder = None;
+    let mut h = Some(h);
+    let (got, mut a): (Result<Got, TxnError>, Txn<ModelEnv, P>) = match way {
+        Way::NoWait => {
+            let got = a.locks.acquire(
+                &mut a.session,
+                want,
+                Otherwise::NoWait,
+                &mut acquire(None, NEVER),
+                |_| Ok(()),
+            );
+            (got, a)
+        }
+        Way::SkipLocked | Way::Busy => {
+            // A key-existence operation's `busy` answers 23505 (here any error) for a holder
+            // without data: before SKIP LOCKED is looked at (C-T0 §5.1).
+            let error =
+                (way == Way::Busy).then_some(TxnError::Limits("23505, as the SQL layer says"));
+            let got = a.locks.acquire(
+                &mut a.session,
+                want,
+                Otherwise::SkipLocked,
+                &mut acquire(None, NEVER),
+                move |data| {
+                    assert!(!data, "the holder has no data on the key");
+                    match &error {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(()),
+                    }
+                },
+            );
+            (got, a)
+        }
+        Way::Cancel | Way::LockTimeout | Way::Poison => {
+            let mut timed = match way {
+                Way::LockTimeout => acquire(Some(ms(100)), NEVER),
+                _ => acquire(None, NEVER),
+            };
+            let asker = Shuttle::spawn(move || {
+                let got = a.locks.acquire(
+                    &mut a.session,
+                    want,
+                    Otherwise::Wait,
+                    &mut timed,
+                    |_| Ok(()),
+                );
+                (got, a)
+            });
+            // Until the asker sleeps: the key is held, so it must.
+            env.await_waiting(1)?;
+            match way {
+                Way::Cancel => canceller.cancel(Cancel::Request).map_err(text)?,
+                Way::LockTimeout => step(&env, 1, ms(100))?,
+                _ => {
+                    pool.poison().mark(ENGINE_INVARIANT);
+                    pool.broadcast();
+                }
+            }
+            Shuttle::join(asker)?
+        }
+        Way::Deadlock => {
+            // The holder comes to wait for the asker: for k0, which the asker holds.
+            let mut h = h.take().unwrap();
+            let want_h = h.want(1, b"k0", U, 1);
+            let waits_for = Shuttle::spawn(move || {
+                let got = h.locks.acquire(
+                    &mut h.session,
+                    want_h,
+                    Otherwise::Wait,
+                    &mut acquire(None, NEVER),
+                    |_| Ok(()),
+                );
+                (got, h)
+            });
+            env.await_waiting(1)?;
+            // The asker asks for k with its search due at once: it finds the cycle through the
+            // holder (C-T0 §6.3 "Deadlock").
+            let got = a.locks.acquire(
+                &mut a.session,
+                want,
+                Otherwise::Wait,
+                &mut acquire(None, NOW),
+                |_| Ok(()),
+            );
+            holder = Some(waits_for);
+            (got, a)
+        }
+    };
+    // What it answered.
+    let expected: Result<(), TxnError> = match way {
+        Way::Cancel => Err(TxnError::Canceled(Cancel::Request)),
+        Way::Deadlock => Err(TxnError::Deadlock),
+        Way::LockTimeout => Err(TxnError::LockTimeout),
+        Way::NoWait => Err(TxnError::LockNotAvailable),
+        Way::SkipLocked => Ok(()),
+        Way::Busy => Err(TxnError::Limits("23505, as the SQL layer says")),
+        Way::Poison => Err(TxnError::Stopped(ENGINE_INVARIANT)),
+    };
+    if way == Way::SkipLocked {
+        assert!(matches!(got, Ok(Got::Skipped)), "{way:?}: {got:?}");
+    } else {
+        assert_eq!(got.err(), expected.err(), "{way:?}");
+    }
+    // No entry of the asker on the key, its blockers are empty, and its account is as before.
+    assert_eq!(held_of(&table, 1, b"k", &owner_of_a), None, "{way:?}");
+    assert!(a.locks.blockers.is_empty(), "{way:?}: blockers are kept");
+    assert_eq!(a.locks.account(), before, "{way:?}: the price stayed");
+    assert_eq!(a.locks.held.len(), 1, "{way:?}");
+    // The asker ends, which lets the holder go where it waited for the asker.
+    a.session.clear_cancelled();
+    a.end();
+    a.purge();
+    drop(a);
+    let mut h = match holder {
+        Some(waits_for) => {
+            let (got, h) = Shuttle::join(waits_for)?;
+            assert!(got.is_ok(), "{way:?}: the holder did not get k0: {got:?}");
+            h
+        }
+        None => h.take().unwrap(),
+    };
+    // Another finds the key held while the holder lives, and gets it once the holder has ended.
+    let mut c = Txn::new(c, &table, BIG);
+    assert!(c.refused(1, b"k", U, 1), "{way:?}");
+    h.end();
+    c.take(1, b"k", U, 1);
+    assert_eq!(held_of(&table, 1, b"k", c.session.owner()), Some(U as u8));
+    h.purge();
+    c.end();
+    c.purge();
+    assert!(
+        table.directory().is_empty(),
+        "{way:?}: {:?}",
+        table.directory()
+    );
+    Ok(())
+}
+
+/// Each charge of an acquire refused in turn (the tree, the room for a `Held` record, the
+/// entry's price, the room for the blockers), with the key free or held as that charge needs:
+/// 53200, nothing changed, and the key free for another afterwards (C-T0 §6.1 "Memory"; card
+/// B-1b-A L-6, rule 5). The price is charged before the look and given back before the blockers'
+/// room is asked, so that room is refused only where it is more than the price: six live
+/// holders, whose twelve places cost more than a 1-byte key's entry. And a strengthening whose
+/// entry's price is refused still succeeds, while a re-take that needs no price gives it back
+/// (mutant PRICE-KEPT, on an own entry).
+fn refused_charges() {
+    let entry = super::Tree::<StdPrimitives>::ENTRY;
+    let one = size_of::<super::Held>();
+    let slot = size_of::<Arc<super::Tree<StdPrimitives>>>();
+    let price = |key: &[u8]| entry + key.len();
+    let refused = |got: Result<Got, TxnError>| {
+        assert!(matches!(got, Err(TxnError::OutOfMemory(_))), "{got:?}");
+        assert_eq!(got.err().unwrap().sqlstate(), "53200");
+    };
+    // (1) The tree's charge: nothing of the asker's is made.
+    {
+        let (_pool, _waits, [a, _h, c], table) =
+            rig::<MemEnv, StdPrimitives, 3>(Arc::new(MemEnv::new(7)), 1);
+        let mut a = Txn::new(a, &table, TREE - 1);
+        let want = a.want(1, b"k", U, 1);
+        refused(a.locks.acquire(
+            &mut a.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        ));
+        assert_eq!(a.locks.account(), 0);
+        assert!(a.locks.trees.is_empty());
+        assert!(a.locks.held.is_empty() && a.locks.blockers.is_empty());
+        let mut c = Txn::new(c, &table, BIG);
+        c.take(1, b"k", U, 1);
+    }
+    // (2) The room for a second Held record: the asker holds one key, its list has one place,
+    // and the cap stops one byte short of the second.
+    {
+        let (_pool, _waits, [a, _h, c], table) =
+            rig::<MemEnv, StdPrimitives, 3>(Arc::new(MemEnv::new(7)), 1);
+        let mut a = Txn::new(a, &table, slot + TREE + one + price(b"k0") + one - 1);
+        a.take(1, b"k0", U, 1);
+        let before = a.locks.account();
+        let want = a.want(1, b"k", U, 1);
+        refused(a.locks.acquire(
+            &mut a.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        ));
+        assert_eq!(a.locks.account(), before);
+        assert_eq!(a.locks.held.len(), 1);
+        assert!(a.locks.blockers.is_empty());
+        let mut c = Txn::new(c, &table, BIG);
+        c.take(1, b"k", U, 1);
+    }
+    // (3) The entry's price: the asker holds three keys, so its list has room for a fourth.
+    {
+        let (_pool, _waits, [a, _h, c], table) =
+            rig::<MemEnv, StdPrimitives, 3>(Arc::new(MemEnv::new(7)), 1);
+        let paid = price(b"k0") + price(b"k1") + price(b"k2");
+        let mut a = Txn::new(a, &table, slot + TREE + 4 * one + paid + price(b"k") - 1);
+        a.take(1, b"k0", KS, 1);
+        a.take(1, b"k1", U, 1);
+        a.take(1, b"k2", U, 1);
+        let before = a.locks.account();
+        assert_eq!(before, TREE + paid);
+        let want = a.want(1, b"k", U, 1);
+        refused(a.locks.acquire(
+            &mut a.session,
+            want,
+            Otherwise::NoWait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        ));
+        assert_eq!(a.locks.account(), before);
+        assert_eq!(a.locks.held.len(), 3);
+        // A strengthening when the entry's price is refused still succeeds.
+        let taken = a.take(1, b"k0", NKU, 2);
+        assert_eq!(
+            held_of(&table, 1, b"k0", a.session.owner()),
+            Some(KS as u8 | NKU as u8)
+        );
+        assert_eq!(a.locks.account(), before);
+        drop(taken);
+        let mut c = Txn::new(c, &table, BIG);
+        c.take(1, b"k", U, 1);
+    }
+    // (4) The room for the blockers: six live holders have the key, so the asker's look finds
+    // more of them than its blockers' list has room for, and the room costs more than the
+    // price, which was charged and given back first. `busy` never runs.
+    {
+        let (_pool, _waits, sessions, table) =
+            rig::<MemEnv, StdPrimitives, 8>(Arc::new(MemEnv::new(7)), 1);
+        let mut sessions = sessions.into_iter();
+        let mut next = || Txn::new(sessions.next().unwrap(), &table, BIG);
+        let mut holders: Vec<_> = (0..6)
+            .map(|_| {
+                let mut h = next();
+                h.take(1, b"k", S, 1);
+                h
+            })
+            .collect();
+        let mut a = next();
+        let before = a.locks.account();
+        assert_eq!(before, 0);
+        a.recap(&table, slot + TREE + one + price(b"k"));
+        let want = a.want(1, b"k", U, 1);
+        let mut asked = false;
+        refused(a.locks.acquire(
+            &mut a.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_data| {
+                asked = true;
+                Ok(())
+            },
+        ));
+        assert!(
+            !asked,
+            "the room is asked before the holders are shown to busy"
+        );
+        // The tree stays in the asker's list, as after any acquire; the price went back.
+        assert_eq!(a.locks.account(), before + TREE);
+        assert!(a.locks.blockers.is_empty());
+        assert!(a.locks.held.is_empty());
+        // After the holders' end another gets the key.
+        let mut c = next();
+        assert!(c.refused(1, b"k", U, 1));
+        for h in &mut holders {
+            h.end();
+        }
+        c.take(1, b"k", U, 1);
+    }
+    // (5) A re-take that needs no price gives it back: the asker's list has room, and the key
+    // is its own.
+    {
+        let (_pool, _waits, [_a, _h, _c], table) =
+            rig::<MemEnv, StdPrimitives, 3>(Arc::new(MemEnv::new(7)), 1);
+        let mut a = Txn::new(_a, &table, BIG);
+        a.take(1, b"k0", U, 1);
+        a.take(1, b"k1", U, 1);
+        a.take(1, b"k2", U, 1);
+        let before = a.locks.account();
+        a.take(1, b"k0", U, 2);
+        assert_eq!(a.locks.account(), before);
+    }
+}
+
+/// Each way out of an acquire: NOWAIT, SKIP LOCKED, `busy`'s error, a cancel and `lock_timeout`,
+/// each over every schedule of its fixture; 40P01 and the poison, sampled; and, on one thread,
+/// each charge refused in turn and the strengthening whose price is refused.
+#[test]
+fn t_every_way_out() {
+    for way in [
+        Way::NoWait,
+        Way::SkipLocked,
+        Way::Busy,
+        Way::Cancel,
+        Way::LockTimeout,
+    ] {
+        run(
+            &format!("t_every_way_out, {way:?}"),
+            EXHAUSTIVE,
+            move || way_out::<Shuttle>(way),
+        );
+    }
+    // The cycle and the mark beside a thread that begins have a thread more, and their search
+    // of every schedule reached the harness's cap of 100,000 executions: sampled.
+    for way in [Way::Deadlock, Way::Poison] {
+        run(&format!("t_every_way_out, {way:?}"), PCT, move || {
+            way_out::<Shuttle>(way)
+        });
+    }
+    in_time("t_every_way_out, a refused charge", refused_charges);
 }
