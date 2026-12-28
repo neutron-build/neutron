@@ -38,6 +38,20 @@
 //! that acts is the one note the disk makes itself, by the rule of
 //! [`LogEnv::begins`]: it knows that note as [`Began`], and a workload whose
 //! note can be made from it (`N: From<Began>`) gets it as its own type.
+//!
+//! # What a crash may leave of a write
+//!
+//! A write of more than one sector may be torn. The first torn form of this
+//! disk keeps every second sector of the write's own grid, from the second on,
+//! so it always loses the write's first sector ([`Keep::AllTorn`],
+//! [`Keep::OnlyTorn`]). Card B-1c-F added a second (verdict S-2a-7, F1): a
+//! group batch is one `write_at` of several records, and a disk may keep the
+//! first of them whole and tear the next. So for a write that touches more
+//! than one sector of the file's grid, [`Keep::AllHead`] and [`Keep::OnlyHead`]
+//! keep the first `s` of those sectors and lose the rest: `s` is 1, half and
+//! all but the last, each once. A sector is 512 bytes of the file, not of the
+//! write: a write that begins inside a sector is cut at the file's boundaries.
+//! The old form keeps its own grid, so no state it made changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -631,6 +645,12 @@ pub enum Keep {
     AllTorn(usize),
     /// The `i`-th alone, with every second sector only.
     OnlyTorn(usize),
+    /// All, the `i`-th, a write, with its first `s` sectors of the file's grid
+    /// only; the rest of it is lost.
+    AllHead(usize, usize),
+    /// The `i`-th alone, a write, with its first `s` sectors of the file's
+    /// grid only.
+    OnlyHead(usize, usize),
     /// Those whose bit is set, the first one's the lowest.
     These(u64),
 }
@@ -654,17 +674,70 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-/// `bytes` written into `file` at `off`; with `torn`, every second sector.
-fn put(file: &mut Vec<u8>, off: u64, bytes: &[u8], torn: bool) {
-    let off = off as usize;
-    if file.len() < off + bytes.len() {
-        file.resize(off + bytes.len(), 0);
+/// A sector of a disk: 512 bytes, counted from the start of the file.
+const SECTOR: u64 = 512;
+
+/// How much of a loose write a crash state keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Every byte.
+    Whole,
+    /// Every second sector of the write's own grid, from the second on: the
+    /// first torn form.
+    Odd,
+    /// The first `s` sectors of the file's grid that the write touches; the
+    /// rest of the write is lost.
+    Head(usize),
+}
+
+/// How many of `bytes`, written at `off`, lie in the first `s` sectors of the
+/// file's grid that the write touches.
+fn head(off: u64, bytes: &[u8], s: usize) -> usize {
+    let end = (off / SECTOR + s as u64) * SECTOR;
+    bytes.len().min(end.saturating_sub(off) as usize)
+}
+
+/// `bytes` written into `file` at `off`, with `kept` of it there. The file
+/// grows to the write's end in every state: what is lost is zeros.
+fn put(file: &mut Vec<u8>, off: u64, bytes: &[u8], kept: Kept) {
+    let (off, end) = (off as usize, off as usize + bytes.len());
+    if file.len() < end {
+        file.resize(end, 0);
     }
-    for (i, sector) in bytes.chunks(512).enumerate() {
-        if !torn || i % 2 == 1 {
-            file[off + i * 512..][..sector.len()].copy_from_slice(sector);
+    // `bytes[from..to]`, each sector of 512 from `from` on, or each second one.
+    let mut there = |from: usize, to: usize, every: usize| {
+        for (i, sector) in bytes[from..to].chunks(512).enumerate() {
+            if every == 1 || i % 2 == 1 {
+                file[off + from + i * 512..][..sector.len()].copy_from_slice(sector);
+            }
+        }
+    };
+    match kept {
+        Kept::Whole => there(0, bytes.len(), 1),
+        Kept::Odd => there(0, bytes.len(), 2),
+        Kept::Head(s) => there(0, head(off as u64, bytes, s), 1),
+    }
+}
+
+/// The numbers of sectors the torn form that keeps a beginning offers for
+/// `l`: 1, half, and all but the last, each once, of the sectors of the file's
+/// grid that a write touches, when they are more than one; none otherwise.
+fn heads(l: &Loose) -> Vec<usize> {
+    let Loose::Write(_, off, bytes) = l else {
+        return Vec::new();
+    };
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    // Sectors of the file's grid that the write touches: more than one, or none is offered.
+    let n = ((off + bytes.len() as u64 - 1) / SECTOR - off / SECTOR + 1) as usize;
+    let mut out = Vec::new();
+    for s in [1, n / 2, n - 1] {
+        if n > 1 && !out.contains(&s) {
+            out.push(s);
         }
     }
+    out
 }
 
 /// Whether `sync` covers `l`, logged at `when`.
@@ -725,7 +798,7 @@ impl Crash {
         for (l, when) in loose.into_iter().zip(std::mem::take(&mut self.when)) {
             if covers(sync, &l, when) {
                 self.supersede(&l);
-                self.apply(&l, false);
+                self.apply(&l, Kept::Whole);
             } else {
                 self.loose.push(l);
                 self.when.push(when);
@@ -772,10 +845,10 @@ impl Crash {
         }
     }
 
-    fn apply(&mut self, l: &Loose, torn: bool) {
+    fn apply(&mut self, l: &Loose, kept: Kept) {
         match l {
             Loose::Write(id, off, bytes) => {
-                put(self.durable.get_mut(id).unwrap(), *off, bytes, torn);
+                put(self.durable.get_mut(id).unwrap(), *off, bytes, kept);
             }
             Loose::SetLen(id, len) => self.durable.get_mut(id).unwrap().resize(*len as usize, 0),
             Loose::Entry(id, from, to) => {
@@ -804,7 +877,9 @@ impl Crash {
 
     /// Every choice this module makes at this cut. `fresh` says whether the last
     /// step added a loose operation; if not, the choices that keep one
-    /// operation alone were made at an earlier cut.
+    /// operation alone were made at an earlier cut. The choices of the first
+    /// form of this disk come first, each as it was; then the torn form that
+    /// keeps a write's beginning ([`Keep::AllHead`], [`Keep::OnlyHead`]).
     pub fn choices(&self, fresh: bool) -> Vec<Keep> {
         let n = self.loose.len();
         let write = |i: &usize| matches!(self.loose[*i], Loose::Write(..));
@@ -818,11 +893,23 @@ impl Crash {
             out.push(Keep::Only(n - 1));
             out.extend(Some(n - 1).filter(write).map(Keep::OnlyTorn));
         }
+        out.extend((0..n).flat_map(|i| {
+            heads(&self.loose[i])
+                .into_iter()
+                .map(move |s| Keep::AllHead(i, s))
+        }));
+        if fresh {
+            out.extend(
+                heads(&self.loose[n - 1])
+                    .into_iter()
+                    .map(|s| Keep::OnlyHead(n - 1, s)),
+            );
+        }
         out
     }
 
-    /// Every set of the operations that are not synced, if they are few; else
-    /// [`Crash::choices`].
+    /// Every set of the operations that are not synced, if they are few, and
+    /// then each write torn, by either torn form; else [`Crash::choices`].
     pub fn subsets(&self) -> Vec<Keep> {
         if self.loose.len() > 7 {
             return self.choices(true);
@@ -830,7 +917,7 @@ impl Crash {
         let torn = self
             .choices(true)
             .into_iter()
-            .filter(|k| matches!(k, Keep::AllTorn(_)));
+            .filter(|k| matches!(k, Keep::AllTorn(_) | Keep::AllHead(..)));
         (0..1 << self.loose.len())
             .map(Keep::These)
             .chain(torn)
@@ -842,17 +929,19 @@ impl Crash {
         let mut after = self.clone();
         let loose = std::mem::take(&mut after.loose);
         for (i, l) in loose.iter().enumerate() {
-            let (kept, torn) = match keep {
-                Keep::None => (false, false),
-                Keep::All => (true, false),
-                Keep::AllBut(j) => (i != j, false),
-                Keep::Only(j) => (i == j, false),
-                Keep::AllTorn(j) => (true, i == j),
-                Keep::OnlyTorn(j) => (i == j, true),
-                Keep::These(set) => (set >> i & 1 == 1, false),
+            let (kept, part) = match keep {
+                Keep::None => (false, Kept::Whole),
+                Keep::All => (true, Kept::Whole),
+                Keep::AllBut(j) => (i != j, Kept::Whole),
+                Keep::Only(j) => (i == j, Kept::Whole),
+                Keep::AllTorn(j) => (true, if i == j { Kept::Odd } else { Kept::Whole }),
+                Keep::OnlyTorn(j) => (i == j, Kept::Odd),
+                Keep::AllHead(j, s) => (true, if i == j { Kept::Head(s) } else { Kept::Whole }),
+                Keep::OnlyHead(j, s) => (i == j, Kept::Head(s)),
+                Keep::These(set) => (set >> i & 1 == 1, Kept::Whole),
             };
             if kept {
-                after.apply(l, torn);
+                after.apply(l, part);
             }
         }
         let Crash {
@@ -866,5 +955,236 @@ impl Crash {
             .filter(|(name, _)| parent(name).is_empty() || dirs.iter().any(|d| d == parent(name)))
             .map(|(name, id)| (name, durable.remove(&id).unwrap_or_default()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `len` bytes that tell where they are: the `i`-th sector from `from` is
+    /// `from + i + 1`, never 0, which is what a lost sector leaves.
+    fn block(from: usize, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (from + i / 512 + 1) as u8).collect()
+    }
+
+    /// A crash state at the end of a log made by hand: file `wal-1`, id 1, was
+    /// created and its entry synced, then `ops` came, none of them synced.
+    fn at(ops: &[Op<()>]) -> Crash {
+        let mut crash = Crash::default();
+        [Op::Create("wal-1".into(), 1), Op::SyncDir(String::new(), 1)]
+            .iter()
+            .chain(ops)
+            .for_each(|op| crash.step(op));
+        crash
+    }
+
+    /// What the crash leaves of file `wal-1`.
+    fn file(crash: &Crash, keep: Keep) -> Vec<u8> {
+        crash.files(keep).remove("wal-1").unwrap()
+    }
+
+    /// Whether `got` is `n` zero bytes.
+    fn zeros(got: &[u8], n: usize) -> bool {
+        got.len() == n && got.iter().all(|b| *b == 0)
+    }
+
+    /// The `s` of each `Keep::AllHead(i, s)` in `ways`, for the write `i`.
+    fn heads_in(ways: &[Keep], i: usize) -> Vec<usize> {
+        ways.iter()
+            .filter_map(|k| match k {
+                Keep::AllHead(j, s) if *j == i => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// S-2a-7 F1: a group batch is one `write_at` of several records, and the
+    /// first torn form of this disk always loses the write's first sector, so
+    /// "the first record whole, the next torn" never occurred. With the torn
+    /// form that keeps a beginning it does: for two records in one write, a
+    /// state with the first whole and the second cut inside it is made, by the
+    /// new choices and by none of the old ones.
+    #[test]
+    fn t_torn_keeps_its_beginning() {
+        // 1024 + 600 bytes from 0: the sectors 0 to 3 of the file.
+        let (first, second) = ([0xAA; 1024], [0xBB; 600]);
+        let mut batch = first.to_vec();
+        batch.extend_from_slice(&second);
+        let crash = at(&[Op::Write(1, 0, batch.clone())]);
+        let torn = |keep: Keep| {
+            let got = file(&crash, keep);
+            got.len() == batch.len()
+                && got[..1024] == first[..]
+                && got[1024..1536] == second[..512]
+                && got[1536..].iter().all(|b| *b == 0)
+        };
+        let ways = crash.choices(true);
+        let found: Vec<Keep> = ways.iter().copied().filter(|k| torn(*k)).collect();
+        assert_eq!(
+            found,
+            [Keep::AllHead(0, 3), Keep::OnlyHead(0, 3)],
+            "the states with the first record whole and the second torn, of {ways:?}"
+        );
+        // The half: the first record whole and the second wholly lost.
+        let got = file(&crash, Keep::AllHead(0, 2));
+        assert!(got[..1024] == first[..] && got[1024..].iter().all(|b| *b == 0));
+    }
+
+    /// A sector is 512 bytes of the file, not of the write. A write that begins
+    /// inside a sector is cut at the file's boundaries, and the sectors it is
+    /// said to touch are the file's.
+    #[test]
+    fn t_torn_on_the_files_grid() {
+        // [100, 1300): 1200 bytes, two sectors and a piece of the write's own
+        // grid, but the sectors 0, 1 and 2 of the file.
+        let (off, bytes) = (100usize, block(7, 1200));
+        let crash = at(&[Op::Write(1, off as u64, bytes.clone())]);
+        let ways = crash.choices(true);
+        assert_eq!(heads_in(&ways, 0), [1, 2], "{ways:?}");
+        for s in [1usize, 2] {
+            // The write's bytes inside the file's sectors 0 to `s`.
+            let there = (s * 512 - off).min(bytes.len());
+            let want = |got: &[u8]| {
+                got.len() == off + bytes.len()
+                    && got[off..off + there] == bytes[..there]
+                    && got[..off]
+                        .iter()
+                        .chain(got[off + there..].iter())
+                        .all(|b| *b == 0)
+            };
+            assert!(want(&file(&crash, Keep::AllHead(0, s))), "AllHead(0, {s})");
+            assert!(
+                want(&file(&crash, Keep::OnlyHead(0, s))),
+                "OnlyHead(0, {s})"
+            );
+        }
+        // A write inside one sector of the file touches one sector: no such choice.
+        let one = at(&[Op::Write(1, 300, block(3, 212))]);
+        assert!(heads_in(&one.choices(true), 0).is_empty());
+        // [300, 800) touches two: `s` is 1 alone, which keeps [300, 512).
+        let two = at(&[Op::Write(1, 300, block(3, 500))]);
+        assert_eq!(heads_in(&two.choices(true), 0), [1]);
+        let got = file(&two, Keep::AllHead(0, 1));
+        assert_eq!(&got[300..512], &block(3, 500)[..212]);
+        assert!(got[512..800].iter().all(|b| *b == 0));
+        // [300, 1336) touches three (1036 bytes): `s` is 1 and 2.
+        let three = at(&[Op::Write(1, 300, block(3, 1036))]);
+        assert_eq!(heads_in(&three.choices(true), 0), [1, 2]);
+    }
+
+    /// Card B-1c-F changes no state that the disk made before: every old
+    /// choice is still made, first and in its order, and gives the files it
+    /// gave; the torn form that keeps a beginning comes beside the old ones.
+    #[test]
+    fn t_old_choices_stay() {
+        // Three loose operations of file 1: a write of 4 sectors, a set_len
+        // and a write of 2.
+        let (a, b) = (block(1, 2000), block(5, 600));
+        let crash = at(&[
+            Op::Write(1, 0, a.clone()),
+            Op::SetLen(1, 4096),
+            Op::Write(1, 4096, b.clone()),
+        ]);
+        let old = [
+            Keep::None,
+            Keep::All,
+            Keep::AllBut(0),
+            Keep::AllBut(1),
+            Keep::AllBut(2),
+            Keep::AllTorn(0),
+            Keep::AllTorn(2),
+            Keep::Only(2),
+            Keep::OnlyTorn(2),
+        ];
+        let ways = crash.choices(true);
+        assert_eq!(&ways[..old.len()], &old[..], "{ways:?}");
+        let added = [
+            Keep::AllHead(0, 1),
+            Keep::AllHead(0, 2),
+            Keep::AllHead(0, 3),
+            Keep::AllHead(2, 1),
+            Keep::OnlyHead(2, 1),
+        ];
+        assert_eq!(&ways[old.len()..], &added[..], "{ways:?}");
+        // Without a fresh operation the choices that keep one alone are not
+        // made, the new one no more than the old.
+        let old = [
+            Keep::None,
+            Keep::All,
+            Keep::AllBut(0),
+            Keep::AllBut(1),
+            Keep::AllBut(2),
+            Keep::AllTorn(0),
+            Keep::AllTorn(2),
+        ];
+        let ways = crash.choices(false);
+        assert_eq!(&ways[..old.len()], &old[..], "{ways:?}");
+        assert_eq!(&ways[old.len()..], &added[..4], "{ways:?}");
+
+        // What the old choices give, by hand.
+        let mut whole = a.clone();
+        whole.resize(4096, 0);
+        whole.extend_from_slice(&b);
+        assert_eq!(file(&crash, Keep::All), whole, "all");
+        assert!(file(&crash, Keep::None).is_empty(), "none");
+        let got = file(&crash, Keep::AllBut(1));
+        assert_eq!(got.len(), 4696);
+        assert_eq!(
+            &got[..2000],
+            &a[..],
+            "AllBut(1): the set_len lost, the writes there"
+        );
+        assert_eq!(&got[2000..], &whole[2000..]);
+        let got = file(&crash, Keep::Only(2));
+        assert_eq!(got.len(), 4096 + 600);
+        assert!(zeros(&got[..4096], 4096));
+        assert_eq!(&got[4096..], &b[..]);
+        // The old torn form keeps every second sector of the write's own grid,
+        // from the second on.
+        let got = file(&crash, Keep::AllTorn(0));
+        assert!(zeros(&got[..512], 512));
+        assert_eq!(&got[512..1024], &a[512..1024]);
+        assert!(zeros(&got[1024..1536], 512));
+        assert_eq!(&got[1536..2000], &a[1536..2000]);
+        assert_eq!(&got[4096..], &b[..]);
+        let got = file(&crash, Keep::OnlyTorn(2));
+        assert!(zeros(&got[..4096], 4096));
+        assert!(zeros(&got[4096..4608], 512));
+        assert_eq!(&got[4608..], &b[512..]);
+        // Even for a write that begins inside a sector: its own grid.
+        let (w, off) = (block(9, 1200), 100usize);
+        let inside = at(&[Op::Write(1, off as u64, w.clone())]);
+        let got = file(&inside, Keep::AllTorn(0));
+        assert_eq!(got.len(), 1300);
+        assert!(zeros(&got[off..off + 512], 512));
+        assert_eq!(&got[off + 512..off + 1024], &w[512..1024]);
+        assert!(zeros(&got[off + 1024..], 176));
+
+        // The sets of few operations: every set, then each write torn by the
+        // old form and by the new.
+        let sets = crash.subsets();
+        let each: Vec<Keep> = (0..8).map(Keep::These).collect();
+        assert_eq!(&sets[..8], &each);
+        let torn = [
+            Keep::AllTorn(0),
+            Keep::AllTorn(2),
+            Keep::AllHead(0, 1),
+            Keep::AllHead(0, 2),
+            Keep::AllHead(0, 3),
+            Keep::AllHead(2, 1),
+        ];
+        assert_eq!(&sets[8..], &torn[..]);
+        // The new form cuts its write and keeps the others whole.
+        let got = file(&crash, Keep::AllHead(0, 3));
+        assert_eq!(got.len(), 4696);
+        assert_eq!(&got[..1536], &a[..1536]);
+        assert!(zeros(&got[1536..4096], 2560));
+        assert_eq!(&got[4096..], &b[..]);
+        let got = file(&crash, Keep::OnlyHead(2, 1));
+        assert_eq!(got.len(), 4096 + 600);
+        assert!(zeros(&got[..4096], 4096));
+        assert_eq!(&got[4096..4608], &b[..512]);
+        assert!(zeros(&got[4608..], 88));
     }
 }
