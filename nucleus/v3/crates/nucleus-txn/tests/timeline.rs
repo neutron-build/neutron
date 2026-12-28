@@ -801,3 +801,34 @@ fn t_ckpt_pair_one_point_census() {
         println!("t_ckpt_pair_one_point, {name}: {said:?}");
     }
 }
+
+/// A mutant's share of 1,000 where the testkit's census cannot count (S-STORE §15): with
+/// `NV3_FORM` (`pair_one` or `pair_two`) and `NV3_SEED` set, one PCT execution, depth 3, of that
+/// form under that seed. A shell runs it once per seed and counts.
+#[test]
+#[ignore = "the census of the mutants' runs: one execution of one form, by NV3_FORM and NV3_SEED"]
+fn t_pct_one_seed() {
+    let Ok(form) = std::env::var("NV3_FORM") else {
+        return;
+    };
+    let seed: u64 = std::env::var("NV3_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let bounds = Bounds {
+        explore: Explore::Pct {
+            seed,
+            depth: 3,
+            executions: 1,
+        },
+        max_steps: 100_000,
+    };
+    let said = match form.as_str() {
+        "pair_one" => check(bounds, || one_point::<Shuttle>(1, 4)),
+        "pair_two" => check(bounds, || one_point::<Shuttle>(2, 2)),
+        other => panic!("no such form: {other}"),
+    };
+    if let Err(f) = said {
+        panic!("{form}, seed {seed}: {f}");
+    }
+}

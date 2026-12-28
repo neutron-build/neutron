@@ -34,6 +34,7 @@ use nucleus_store::sync::{Primitives, yield_now};
 use nucleus_store::wal::append::Appended;
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId};
+use nucleus_store_testkit::clock::ModelEnv;
 use nucleus_store_testkit::disk as kit;
 use nucleus_store_testkit::disk::Files;
 use nucleus_store_testkit::{Harness, Shuttle, census, check};
@@ -75,20 +76,16 @@ fn closed() -> Files {
 }
 
 /// Whether `files` is the damage the card asks for: the store opens, tree 2 reads well, and the
-/// key's read gives XX001.
+/// key's read gives XX001. How that XX001 is told, and whether the store goes on, is the tests'
+/// own to judge: the fixture is found by the class alone.
 fn is_the_damage(files: &Files) -> bool {
     let Ok(t) = Txns::<MemEnv, Std>::open(&plain(files), &opts(), 4, 2) else {
         return false;
     };
     matches!(t.newest(2, b"c"), Ok(Newest::Live { ts: 2 }))
-        && matches!(
-            t.newest(1, b"a"),
-            Err(TxnError::Read {
-                class: Sqlstate::DataCorrupted,
-                ..
-            })
-        )
-        && t.store().pool.poison().class().is_none()
+        && t.newest(1, b"a")
+            .as_ref()
+            .is_err_and(|e| e.sqlstate() == "XX001")
 }
 
 /// The damaged leaf, found by trying (card B-1c-E, E-5; S-STORE §9.2 "Physical failures poison
@@ -454,43 +451,50 @@ pub(super) fn tick_real() {
     std::thread::sleep(Duration::from_millis(2));
 }
 
+/// The arrangement over the damaged store under the harness, with what a stopped store refuses:
+/// the body of the harness's forms of `t_gated_xx001_poisons`.
+pub(super) fn gated_under_harness<H: Harness + Primitives>(
+    a_mode: CommitMode,
+) -> Result<(), String> {
+    // C's wait for A's lock is a timed wait, as every `wait_for` is; under the harness a timed
+    // wait needs a live clock (card B-1c-B says the same of `t_release_after_visible`). The
+    // store's own environment stays the logging disk, since the damage is a file's byte.
+    let _clock = ModelEnv::new();
+    let env = Arc::new(kit::disk::<Note>(damaged()));
+    let t = Arc::new(Txns::<Disk, H>::open(&env, &opts(), 8, 2).map_err(text)?);
+    // A session for the later begin, made before the stop.
+    let mut later = t.session().map_err(text)?;
+    let told = gated(&t, a_mode, &tick_model)?;
+    judge_gated(&told, &t, &mut later)?;
+    Ok(())
+}
+
+/// The WAL variant under the harness: `own` chooses its second form, the WAL's own waiters.
+pub(super) fn wal_under_harness<H: Harness + Primitives>(own: bool) -> Result<(), String> {
+    if own {
+        wal_own_waiters::<H>(&tick_model)
+    } else {
+        wal_two_need_it::<H>(&tick_model)
+    }
+}
+
 #[test]
 #[ignore = "about 100 s: the suite has the real threads' form; the harness's form is run on the tip"]
 fn t_gated_xx001_poisons_under_the_harness() {
-    let tick = &tick_model;
-    let report = check(PCT, move || {
-        let env = Arc::new(kit::disk::<Note>(damaged()));
-        let t = Arc::new(Txns::<Disk, Shuttle>::open(&env, &opts(), 8, 2).map_err(text)?);
-        let told = gated(&t, CommitMode::On, tick)?;
-        judge_gated(&told, &t, &mut t.session().map_err(text)?)?;
-        Ok(())
-    })
-    .unwrap_or_else(|f| panic!("t_gated_xx001_poisons, under the harness: {f}"));
-    println!(
-        "t_gated_xx001_poisons, under the harness: {} executions",
-        report.executions
-    );
-    let report = check(PCT, move || {
-        let env = Arc::new(kit::disk::<Note>(damaged()));
-        let t = Arc::new(Txns::<Disk, Shuttle>::open(&env, &opts(), 8, 2).map_err(text)?);
-        let told = gated(&t, CommitMode::Off, tick)?;
-        judge_gated(&told, &t, &mut t.session().map_err(text)?)?;
-        Ok(())
-    })
-    .unwrap_or_else(|f| panic!("t_gated_xx001_poisons, A off, under the harness: {f}"));
-    println!(
-        "t_gated_xx001_poisons, A off, under the harness: {} executions",
-        report.executions
-    );
-    for (name, form) in [
-        ("two commits need the sync", 0usize),
-        ("the WAL's own waiters", 1),
+    for (name, a_mode) in [("A on", CommitMode::On), ("A off", CommitMode::Off)] {
+        let report = check(PCT, move || gated_under_harness::<Shuttle>(a_mode))
+            .unwrap_or_else(|f| panic!("t_gated_xx001_poisons, {name}, under the harness: {f}"));
+        println!(
+            "t_gated_xx001_poisons, {name}, under the harness: {} executions",
+            report.executions
+        );
+    }
+    for (name, own) in [
+        ("two commits need the sync", false),
+        ("the WAL's own waiters", true),
     ] {
-        let report = check(PCT, move || match form {
-            0 => wal_two_need_it::<Shuttle>(tick).map(|_| ()),
-            _ => wal_own_waiters::<Shuttle>(tick).map(|_| ()),
-        })
-        .unwrap_or_else(|f| panic!("the WAL variant, {name}, under the harness: {f}"));
+        let report = check(PCT, move || wal_under_harness::<Shuttle>(own))
+            .unwrap_or_else(|f| panic!("the WAL variant, {name}, under the harness: {f}"));
         println!(
             "t_gated_xx001_poisons, the WAL variant, {name}, under the harness: {} executions",
             report.executions
@@ -872,29 +876,25 @@ fn t_client_read_xx001_no_poison() {
 
 /// The share of 1,000 of `t_gated_xx001_poisons`' arrangements under the harness, printed:
 /// 0 of 1,000 on a correct build.
+/// The share of 1,000 of `t_gated_xx001_poisons`'s arrangements under the harness (S-STORE §15:
+/// "how many of the executions fail"), printed: 0 of 1,000 on a correct build. The testkit's
+/// census counts a body that answers `Err`; one that deadlocks, or runs to the step limit, ends
+/// its run in a way the census cannot restart from, and this test panics then: such a share is
+/// `t_pct_one_seed`'s, one process for each seed.
 #[test]
 #[ignore = "about 100 s: the census of the mutants' runs"]
 fn t_gated_xx001_poisons_census() {
     for (name, a_mode) in [("A on", CommitMode::On), ("A off", CommitMode::Off)] {
-        let said = census(PCT, move || {
-            let env = Arc::new(kit::disk::<Note>(damaged()));
-            let t = Arc::new(Txns::<Disk, Shuttle>::open(&env, &opts(), 8, 2).map_err(text)?);
-            let told = gated(&t, a_mode, &tick_model)?;
-            judge_gated(&told, &t, &mut t.session().map_err(text)?)?;
-            Ok(())
-        })
-        .unwrap_or_else(|f| panic!("{f}"));
+        let said = census(PCT, move || gated_under_harness::<Shuttle>(a_mode))
+            .unwrap_or_else(|f| panic!("{name}: {f}"));
         println!("t_gated_xx001_poisons, {name}: {said:?}");
     }
-    for (name, form) in [
-        ("two commits need the sync", 0usize),
-        ("the WAL's own waiters", 1),
+    for (name, own) in [
+        ("two commits need the sync", false),
+        ("the WAL's own waiters", true),
     ] {
-        let said = census(PCT, move || match form {
-            0 => wal_two_need_it::<Shuttle>(&tick_model).map(|_| ()),
-            _ => wal_own_waiters::<Shuttle>(&tick_model).map(|_| ()),
-        })
-        .unwrap_or_else(|f| panic!("{f}"));
+        let said = census(PCT, move || wal_under_harness::<Shuttle>(own))
+            .unwrap_or_else(|f| panic!("{name}: {f}"));
         println!("t_gated_xx001_poisons, the WAL variant, {name}: {said:?}");
     }
 }

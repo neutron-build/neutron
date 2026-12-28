@@ -33,10 +33,12 @@ use nucleus_store::wal::store::{StoreWal, WalOptions};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use nucleus_store_testkit::disk as kit;
-use nucleus_store_testkit::{Harness, Shuttle, census, check};
+use nucleus_store_testkit::{Bounds, Explore, Harness, Shuttle, census, check};
 
 use super::super::{CommitError, Txns};
-use super::poison_tests::{Acked, OwnerOnce, tick_model, tick_real};
+use super::poison_tests::{
+    Acked, OwnerOnce, gated_under_harness, tick_model, tick_real, wal_under_harness,
+};
 use super::{
     Disk, Note, Std, base, begin_unlocked, entries, in_time, limits, mem, opts, put, said, text,
     two_trees, within,
@@ -165,8 +167,10 @@ impl<P: Primitives> Bare<P> {
 /// sync, one (B) for its visibility, while a third thread makes the mark and broadcasts
 /// (`stop_with`). Both return with XX001. The sync A sleeps for is S's, held inside its call:
 /// A's own record is not covered by it, so A waits for the next. B is done and higher than A,
-/// so it sleeps for the prefix (S-STORE §9.2 items 3 and 4; mutants POISON-WAITER-PARKED,
-/// POISON-LOST-WAKEUP).
+/// so it sleeps for the prefix. The held sync is let go only after A and B have returned, so
+/// that nothing but the broadcast ends their waits: the writer's own progress, when S's sync
+/// ends, would wake A whatever the broadcast reached (S-STORE §9.2 items 3 and 4; mutants
+/// POISON-WAITER-PARKED, POISON-LOST-WAKEUP).
 fn wakeup_race<H: Harness + Primitives>() -> Result<(), String> {
     let b = bare::<H>()?;
     let (mut sa, mut sb, mut ss) = (b.session()?, b.session()?, b.session()?);
@@ -234,10 +238,12 @@ fn wakeup_race<H: Harness + Primitives>() -> Result<(), String> {
         })
     };
     H::join(third).map_err(text)??;
-    go.store(true, Ordering::SeqCst);
-    let (s_ticket, s) = H::join(s).map_err(text)??;
+    // A and B return by the broadcast alone: S's sync is held still, so nothing else moves the
+    // WAL's queue or the prefix. Only then is it let go.
     let (a_ticket, a) = H::join(a).map_err(text)??;
     let b = H::join(b_answer).map_err(text)??;
+    go.store(true, Ordering::SeqCst);
+    let (s_ticket, s) = H::join(s).map_err(text)??;
     let stopped = |r: &Result<(), StoreError>| matches!(r, Err(StoreError::Stopped(c)) if *c == Sqlstate::DataCorrupted);
     if !stopped(&a) || !stopped(&s) {
         return Err(format!("A: {a:?}, S: {s:?}"));
@@ -330,10 +336,11 @@ fn wakeup_race_commit_path<H: Harness + Primitives>(tick: &impl Fn()) -> Result<
         })
     };
     H::join(third).map_err(text)??;
-    go.store(true, Ordering::SeqCst);
-    let s = H::join(s).map_err(text)??;
+    // A and B return by the broadcast alone, as in the bare store's form.
     let a = H::join(a).map_err(text)??;
     let b = H::join(b).map_err(text)??;
+    go.store(true, Ordering::SeqCst);
+    let s = H::join(s).map_err(text)??;
     let unknown = Err(CommitError::Unknown(TxnError::Stopped(
         Sqlstate::DataCorrupted,
     )));
@@ -379,9 +386,9 @@ fn t_poison_wakeup_race_under_the_harness() {
 }
 
 /// The share of 1,000 of `t_poison_wakeup_race`'s two forms under the harness (S-STORE §15:
-/// "how many of the executions fail"), printed: 0 of 1,000 on a correct build.
-/// The share of 1,000 of `t_poison_wakeup_race`'s two forms under the harness (S-STORE §15:
-/// "how many of the executions fail"), printed: 0 of 1,000 on a correct build.
+/// "how many of the executions fail"), printed: 0 of 1,000 on a correct build. A body that
+/// deadlocks ends the census's run in a way it cannot restart from, and the test panics then:
+/// such a share is `t_pct_one_seed`'s, one process for each seed.
 #[test]
 #[ignore = "about 30 s: the census of the mutants' runs"]
 fn t_poison_wakeup_race_census() {
@@ -520,4 +527,48 @@ fn t_entry_unique_on_the_apply() {
         Ok(())
     })
     .unwrap();
+}
+
+/// A mutant's share of 1,000 where the testkit's census cannot count (S-STORE §15: "how many of
+/// the executions fail"): a body that deadlocks, or runs to the step limit, ends the census's
+/// run in a way it cannot restart from. With `NV3_FORM` and `NV3_SEED` set, this runs one PCT
+/// execution, depth 3, of that form under that seed, and fails as the form does; a shell runs
+/// it once per seed and counts. Without them it does nothing.
+#[test]
+#[ignore = "the census of the mutants' runs: one execution of one form, by NV3_FORM and NV3_SEED"]
+fn t_pct_one_seed() {
+    let Ok(form) = std::env::var("NV3_FORM") else {
+        return;
+    };
+    let seed: u64 = std::env::var("NV3_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let bounds = Bounds {
+        explore: Explore::Pct {
+            seed,
+            depth: 3,
+            executions: 1,
+        },
+        max_steps: 100_000,
+    };
+    let tick = &tick_model;
+    let said = match form.as_str() {
+        "wake_bare" => check(bounds, wakeup_race::<Shuttle>),
+        "wake_commit" => check(bounds, move || {
+            wakeup_race_commit_path::<Shuttle>(tick).map(|_| ())
+        }),
+        "gated_on" => check(bounds, move || {
+            gated_under_harness::<Shuttle>(CommitMode::On)
+        }),
+        "gated_off" => check(bounds, move || {
+            gated_under_harness::<Shuttle>(CommitMode::Off)
+        }),
+        "wal_two" => check(bounds, move || wal_under_harness::<Shuttle>(false)),
+        "wal_own" => check(bounds, move || wal_under_harness::<Shuttle>(true)),
+        other => panic!("no such form: {other}"),
+    };
+    if let Err(f) = said {
+        panic!("{form}, seed {seed}: {f}");
+    }
 }
