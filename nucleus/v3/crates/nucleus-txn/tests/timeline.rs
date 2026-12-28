@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::channel;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nucleus_env::{Env, MemEnv, OpenMode};
 use nucleus_store::StoreError;
@@ -743,19 +743,16 @@ const PAIR: Bounds = Bounds {
     max_steps: 100_000,
 };
 
-/// The search that must end: every schedule, once (S-STORE §15).
-const EVERY: Bounds = Bounds {
-    explore: Explore::Exhaustive {
-        max_executions: 100_000_000,
-    },
-    max_steps: 10_000,
-};
-
 /// S-STORE §13 step 0 item 2, I-WAL-TS-ORDER, through this crate's own sequencer (card B-1c-E;
 /// mutant CKPT-PAIR-SPLIT-READ: `flip` reads `ts_hi`, lets `order` go and takes it again, so a
 /// commit's reservation falls between the two reads). Under the harness at PCT, depth 3, 1,000
 /// executions: first one committing thread and one that cuts, four times each; then two
 /// committing threads, sampled, twice each.
+///
+/// Its every-schedule form, one commit and one cut on two threads, was dropped (card B-1c-E:
+/// "If one has not ended in 100 s, drop it and say so"): with the commit's own thirty-odd
+/// scheduling points and the cut's ten it had not ended in 100 s on a test machine. How many
+/// schedules it has is UNMEASURED.
 #[test]
 fn t_ckpt_pair_one_point() {
     let report = check(PAIR, || one_point::<Shuttle>(1, 4))
@@ -769,21 +766,6 @@ fn t_ckpt_pair_one_point() {
     println!(
         "t_ckpt_pair_one_point, two committing threads: {} executions",
         report.executions
-    );
-}
-
-/// `t_ckpt_pair_one_point`'s first form over every schedule (S-STORE §15): one commit and one
-/// cut, two threads, each schedule once. It passes only if the search ends.
-#[test]
-#[ignore = "every schedule"]
-fn t_ckpt_pair_one_point_every_schedule() {
-    let begun = Instant::now();
-    let report = check(EVERY, || one_point::<Shuttle>(1, 1))
-        .unwrap_or_else(|f| panic!("t_ckpt_pair_one_point, every schedule: {f}"));
-    println!(
-        "t_ckpt_pair_one_point, every schedule: {} executions in {:?}",
-        report.executions,
-        begun.elapsed()
     );
 }
 
