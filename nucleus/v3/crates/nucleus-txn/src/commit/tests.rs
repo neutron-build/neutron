@@ -3,8 +3,10 @@
 //!
 //! A commit of these tests has three rows in two trees: a key that every commit writes, an own
 //! key, and one that odd commits delete. One value has 700 bytes, which goes to an overflow
-//! chain and makes the record longer than a sector. The model of every judge is a plain map in
-//! the test: it calls nothing of `commit`.
+//! chain and makes the record longer than a sector. Both flags are on the rows (card B-1c-E,
+//! B-1c-B-F2): the 700-byte put is a key-changed one, so the apply stores tag 5, and the delete
+//! is a moved one, tag 3. The model of every judge is a plain map in the test: it calls nothing
+//! of `commit`.
 #![allow(clippy::indexing_slicing)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +26,7 @@ use nucleus_mem::{Account, Capped, Refused};
 use nucleus_store::btree::{LiveTree, Rooted, TreeKind};
 use nucleus_store::ckpt::{CreateOptions, create};
 use nucleus_store::entry::{Tag, decode_key, decode_value, entry_key};
+use nucleus_store::page::v_inline;
 use nucleus_store::poison::{ENGINE_INVARIANT, Sqlstate};
 use nucleus_store::recover::open::OpenOptions;
 use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
@@ -37,7 +40,7 @@ use nucleus_store_testkit::{Harness, Shuttle, check};
 /// largest size and its hop.
 const SEG: u32 = 8 << 20;
 
-fn opts() -> OpenOptions {
+pub(crate) fn opts() -> OpenOptions {
     OpenOptions {
         frames: 128,
         callers: 4,
@@ -48,7 +51,7 @@ fn opts() -> OpenOptions {
 }
 
 /// What a small transaction of these tests may hold.
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         page_size: 4096,
         rows: 1000,
@@ -58,7 +61,7 @@ fn limits() -> Limits {
 }
 
 /// More `ws_mem` and `lock_mem` than any test here needs, unless a test wants a cap.
-fn mem() -> Arc<dyn Account> {
+pub(crate) fn mem() -> Arc<dyn Account> {
     Capped::new(1 << 24, None)
 }
 
@@ -67,7 +70,11 @@ type Std = StdPrimitives;
 /// A store with two relation trees, 1 and 2: made by a commit at the first ts and put into
 /// the image by a checkpoint. What every test begins from. The transaction of that commit is
 /// `n` 1000, which no test's transaction reaches.
-fn two_trees<E, P>(env: &Arc<E>, sessions: u32, places: u32) -> Result<Arc<Txns<E, P>>, String>
+pub(crate) fn two_trees<E, P>(
+    env: &Arc<E>,
+    sessions: u32,
+    places: u32,
+) -> Result<Arc<Txns<E, P>>, String>
 where
     E: Env + Send + Sync + 'static,
     E::File: Send + Sync,
@@ -119,38 +126,99 @@ where
     Ok(t)
 }
 
+/// What a row of [`rows`] writes: a put, with its `key_changed`, or a delete, with its `moved`
+/// (S-STORE §7.3, §9.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// A put of `value`.
+    Put {
+        /// The value.
+        value: Vec<u8>,
+        /// Whether the write changed the key.
+        key_changed: bool,
+    },
+    /// A delete.
+    Delete {
+        /// Whether the delete moved the row.
+        moved: bool,
+    },
+}
+
 /// What commit `k` writes: a key that every commit writes (tree 1, `a`), an own key (tree 1,
-/// `b`, `k`), and one that odd commits delete (tree 2, `c`).
-fn rows(k: u64) -> Vec<(u64, Vec<u8>, Option<Vec<u8>>)> {
+/// `b`, `k`), and one that odd commits delete (tree 2, `c`). The own key's put has
+/// `key_changed`, on the 700-byte value that goes to a chain, and the delete has `moved` (card
+/// B-1c-E, B-1c-B-F2): the apply stores tags 5 and 3 for them, and a lost flag shows.
+fn rows(k: u64) -> Vec<(u64, Vec<u8>, Written)> {
     vec![
-        (1, b"a".to_vec(), Some(vec![k as u8; 30])),
-        (1, vec![b'b', k as u8], Some(vec![k as u8; 700])),
+        (
+            1,
+            b"a".to_vec(),
+            Written::Put {
+                value: vec![k as u8; 30],
+                key_changed: false,
+            },
+        ),
+        (
+            1,
+            vec![b'b', k as u8],
+            Written::Put {
+                value: vec![k as u8; 700],
+                key_changed: true,
+            },
+        ),
         (
             2,
             b"c".to_vec(),
             if k.is_multiple_of(2) {
-                Some(vec![k as u8; 9])
+                Written::Put {
+                    value: vec![k as u8; 9],
+                    key_changed: false,
+                }
             } else {
-                None
+                Written::Delete { moved: true }
             },
         ),
     ]
 }
 
 /// The change of one row of [`rows`].
-fn change(value: &Option<Vec<u8>>) -> Change<'_> {
-    match value {
-        Some(value) => Change::Write {
+pub(crate) fn change(written: &Written) -> Change<'_> {
+    match written {
+        Written::Put { value, key_changed } => Change::Write {
             value,
-            key_changed: false,
+            key_changed: *key_changed,
         },
-        None => Change::Delete { moved: false },
+        Written::Delete { moved } => Change::Delete { moved: *moved },
+    }
+}
+
+/// What the trees hold for one row's write at its ts, as [`entries`] reads it: the tag the apply
+/// gives it (S-STORE §9.1, §7.3), a chain by its bytes.
+fn kept(written: &Written) -> (u8, Vec<u8>) {
+    match written {
+        Written::Put { value, key_changed } => {
+            let tag = match (value.len() > v_inline(4096), key_changed) {
+                (false, false) => Tag::Live,
+                (false, true) => Tag::LiveKeyChanged,
+                (true, false) => Tag::Chain,
+                (true, true) => Tag::ChainKeyChanged,
+            };
+            (tag as u8, value.clone())
+        }
+        Written::Delete { moved } => (
+            if *moved {
+                Tag::MovedTombstone as u8
+            } else {
+                Tag::Tombstone as u8
+            },
+            Vec::new(),
+        ),
     }
 }
 
 /// The transaction takes `mode` on `key` of `tree`, as an operation that writes it would, so
 /// that `set_data` may follow. NOWAIT: the test fails if it is not held.
-fn lock<E, P>(
+pub(crate) fn lock<E, P>(
     txn: &mut Txn<'_, E, P>,
     tree: u64,
     key: &[u8],
@@ -181,7 +249,7 @@ where
 }
 
 /// Puts one row into the transaction: its key's lock, its data flag and its write set's layer.
-fn put<E, P>(
+pub(crate) fn put<E, P>(
     txn: &mut Txn<'_, E, P>,
     tree: u64,
     key: &[u8],
@@ -249,9 +317,9 @@ where
         let mut from = Vec::new();
         while let Rooted::Live(Some((key, value))) = live.seek_ge(&from).map_err(text)? {
             let e = decode_value(&value).map_err(text)?;
-            // A chain reads as the value it holds, as the model has it: tag 0 and the bytes.
+            // A chain reads as the value it holds, with its own tag, 4 or 5 (card B-1c-B-F2).
             let it = if e.holds_chain() {
-                (Tag::Live as u8, live.read_chain(&value).map_err(text)?)
+                (e.tag as u8, live.read_chain(&value).map_err(text)?)
             } else {
                 (e.tag as u8, e.body.to_vec())
             };
@@ -304,11 +372,8 @@ fn model(all: &BTreeMap<u64, u64>, frontier: u64) -> Kept {
     let mut want = BTreeMap::new();
     for (ts, k) in all {
         if *ts <= frontier {
-            for (tree, key, value) in rows(*k) {
-                want.insert(
-                    (tree, entry_key(&key, *ts)),
-                    value.map_or((Tag::Tombstone as u8, Vec::new()), |v| (Tag::Live as u8, v)),
-                );
+            for (tree, key, written) in rows(*k) {
+                want.insert((tree, entry_key(&key, *ts)), kept(&written));
             }
         }
     }
@@ -1386,9 +1451,10 @@ fn judge(
 
 /// Judges every cut of one log after the open, at every state the disk allows there, against
 /// the plain model: the one rule. `a_is_off` says whether A commits `off` in this log. Where more than 7 operations are loose the states are
-/// `Crash::subsets`', elsewhere `Crash::choices`'. A failure comes back with the log's
-/// operations up to its cut, beside the keep.
-fn sweep_of(ops: &[Did], a_is_off: bool) -> Result<Counts, String> {
+/// `Crash::subsets`', elsewhere `Crash::choices`'. With `whole`, the ignored wholes,
+/// `Crash::subsets`' at every cut with something loose, 1 to 7 loose included (card B-1c-E,
+/// B-1c-B-F3). A failure comes back with the log's operations up to its cut, beside the keep.
+fn sweep_of(ops: &[Did], a_is_off: bool, whole: bool) -> Result<Counts, String> {
     let from = ops
         .iter()
         .position(|o| *o == Did::Note(Note::Opened))
@@ -1460,7 +1526,7 @@ fn sweep_of(ops: &[Did], a_is_off: bool) -> Result<Counts, String> {
             // It is `All`, since what that keep means is judged too: an `off` commit told must
             // be there when the process dies (mutant OFF-NOT-WRITTEN).
             vec![Keep::All]
-        } else if crash.loose() > 7 {
+        } else if whole || crash.loose() > 7 {
             crash.subsets()
         } else {
             crash.choices(fresh)
@@ -1579,7 +1645,7 @@ fn suite_runs() -> Vec<(At, Beside)> {
 
 /// The runs of `runs` for `mode`, each judged at every cut, on four threads; and the counts
 /// summed. Then what the card asks to be reached is asserted.
-fn judge_runs(name: &str, mode: CommitMode, runs: &[(At, Beside)]) -> Duration {
+fn judge_runs(name: &str, mode: CommitMode, runs: &[(At, Beside)], whole: bool) -> Duration {
     let next = AtomicUsize::new(0);
     let out = std::sync::Mutex::new(Vec::new());
     let begun = Instant::now();
@@ -1600,7 +1666,7 @@ fn judge_runs(name: &str, mode: CommitMode, runs: &[(At, Beside)]) -> Duration {
                         );
                         panic!("a commit or the checkpoint failed at {place:?} {what:?}");
                     }
-                    let counted = match sweep_of(&run.ops, mode == CommitMode::Off) {
+                    let counted = match sweep_of(&run.ops, mode == CommitMode::Off, whole) {
                         Ok(c) => c,
                         Err(e) => {
                             eprintln!("at {place:?} {what:?}, {mode:?}: {e}");
@@ -1703,20 +1769,28 @@ fn t_power_cut_at_every_call() {
         within(
             "t_power_cut_at_every_call",
             Duration::from_secs(600),
-            move || judge_runs("t_power_cut_at_every_call", mode, &suite_runs()),
+            move || judge_runs("t_power_cut_at_every_call", mode, &suite_runs(), false),
         );
     }
 }
 
-/// [`t_power_cut_at_every_call`] over all 40 runs for each mode.
-#[ignore = "every run: about 110 s for the two modes; the suite judges a fixed third of the runs, which catch every mutant and reach every state the card names"]
+/// [`t_power_cut_at_every_call`] over all 40 runs for each mode, and at every cut with something
+/// loose every set of the loose operations (card B-1c-E, B-1c-B-F3).
+#[ignore = "every run, every set of the loose operations: about 105 s for the two modes; the suite judges a fixed third of the runs, which catch every mutant and reach every state the card names"]
 #[test]
 fn t_power_cut_at_every_call_every_run() {
     for mode in [CommitMode::On, CommitMode::Off] {
         within(
             "t_power_cut_at_every_call_every_run",
             Duration::from_secs(900),
-            move || judge_runs("t_power_cut_at_every_call_every_run", mode, &all_runs()),
+            move || {
+                judge_runs(
+                    "t_power_cut_at_every_call_every_run",
+                    mode,
+                    &all_runs(),
+                    true,
+                )
+            },
         );
     }
 }
@@ -1800,7 +1874,7 @@ fn failing(name: &'static str, every_call: bool) {
                     while let Some((place, what, n)) = jobs.get(next.fetch_add(1, Ordering::SeqCst))
                     {
                         let run = beside(*place, *what, CommitMode::On, Some(*n));
-                        let counted = match sweep_of(&run.ops, false) {
+                        let counted = match sweep_of(&run.ops, false, every_call) {
                             Ok(c) => c,
                             Err(e) => {
                                 eprintln!("at {place:?} {what:?}, call {n}: {e}");
@@ -1865,7 +1939,7 @@ fn t_power_cut_after_a_failed_call() {
 }
 
 /// [`t_power_cut_after_a_failed_call`] with every call of each arrangement failing.
-#[ignore = "every call: about 60 s; the suite fails each read and every fourth other call, which catches every mutant the card names"]
+#[ignore = "every call, and every set of the loose operations (card B-1c-E, B-1c-B-F3): about 20 s; the suite fails each read and every fourth other call, which catches every mutant the card names"]
 #[test]
 fn t_power_cut_after_every_failed_call() {
     failing("t_power_cut_after_every_failed_call", true);
@@ -1987,7 +2061,7 @@ fn harness(name: &'static str, logs: Option<usize>) {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let Some(n) = chosen.get(next.fetch_add(1, Ordering::SeqCst)) {
-                    match sweep_of(&kept.log(*n), false) {
+                    match sweep_of(&kept.log(*n), false, logs.is_none()) {
                         Ok(c) => out.lock().unwrap().push(c),
                         Err(e) => {
                             eprintln!("{name}, log {n}: {e}");
@@ -2032,7 +2106,7 @@ fn t_power_cut_under_the_harness() {
 }
 
 /// [`t_power_cut_under_the_harness`] with every log that differs judged.
-#[ignore = "every distinct log: about 100 s more than the suite's 12; the suite's part judges a fixed twelfth, spread over them"]
+#[ignore = "every distinct log, and every set of the loose operations (card B-1c-E, B-1c-B-F3); the suite's part judges a fixed twelfth of the logs, spread over them"]
 #[test]
 fn t_power_cut_under_the_harness_every_log() {
     harness("t_power_cut_under_the_harness_every_log", None);
@@ -2589,3 +2663,14 @@ fn t_syncs_are_shared() {
         Ok(())
     }));
 }
+
+/// Card B-1c-E's tests, in files of their own: children of this module, for its fixtures and
+/// `commit`'s private fields, declared here so that `commit.rs` is not touched. The newest
+/// probe; the damaged leaf and the commit path that meets it; the wake-up race and the unique
+/// entry.
+#[path = "newest_tests.rs"]
+mod newest_tests;
+#[path = "poison_tests.rs"]
+mod poison_tests;
+#[path = "stop_tests.rs"]
+mod stop_tests;

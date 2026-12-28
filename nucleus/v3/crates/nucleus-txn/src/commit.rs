@@ -9,12 +9,9 @@
 //!
 //! | Answer | Only if |
 //! |---|---|
-//! | **committed** | [`StoreWal::commit`] has returned `Ok` for this record **and**
-//! [`Timeline::wait_visible`] has returned `Ok`. `On`: the record is synced. `Off`: it is
-//! written. A transaction with no data: its end alone |
+//! | **committed** | [`StoreWal::commit`] has returned `Ok` for this record **and** [`Timeline::wait_visible`] has returned `Ok`. `On`: the record is synced. `Off`: it is written. A transaction with no data: its end alone |
 //! | **aborted** | the append ([`StoreWal::append_commit`]) was **never called** |
-//! | **unknown** | everything else: every error and every panic from the call of the append on.
-//! The store has stopped, each time |
+//! | **unknown** | everything else: every error and every panic from the call of the append on. The store has stopped, each time |
 //!
 //! After a power cut: committed with `On` is there, whole. Aborted is not there. Unknown and
 //! `Off` are there whole, or not at all. What is there is a prefix of the ts. After the death of
@@ -47,12 +44,12 @@
 //! | Step | Held | An error | A panic | The client |
 //! |---|---|---|---|---|
 //! | before `admit`: a cancel, 54000, 53200 | nothing | the transaction ends | the same | aborted |
-//! | `admit` | it has stopped the store already | | (it marks) | aborted: nothing was appended |
+//! | `admit` | nothing | the store has stopped already | (it marks) | aborted: nothing was appended |
 //! | room, before the append (`section` refuses) | the room, given back | the transaction ends | the same | aborted |
-//! | the append | the store has marked; the section goes between its mark and its broadcast | the same | | unknown |
-//! | apply, sync, up to `done` | the class of the error; the ticket is dropped | the ticket stops the store | | unknown |
-//! | `done`, `applied`, `wait_visible` | | **the phase** stops the store | the poison's error | unknown |
-//! | `end`, `purge`, `Off`'s write | | the phase | the poison's error | unknown |
+//! | the append | the room, then the append's; the sequencer's section and `outer` | the store has marked; the section goes between its mark and its broadcast | the same | unknown |
+//! | apply, sync, up to `done` | nothing | the class of the error; the ticket is dropped | the ticket stops the store | unknown |
+//! | `done`, `applied`, `wait_visible` | nothing | **the phase** stops the store | the poison's error | unknown |
+//! | `end`, `purge`, `Off`'s write | nothing | the phase | the poison's error | unknown |
 //!
 //! **The hole.** After `done` the ticket is used up, and `visible_ts ≥ c` may still be far,
 //! behind a lower commit. A thread that leaves there would drop the session, whose `Drop` ends
