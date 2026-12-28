@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -19,7 +20,9 @@ use nucleus_store_testkit::{Bounds, EXHAUSTIVE, Harness, Shuttle, census};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, RngSeed, TestRunner};
 
-use super::{Entry, Got, Holders, Holds, Otherwise, RowLocks, TREE, Taken, TxnLocks, Want};
+use super::{
+    Entry, Got, Holders, Holds, Otherwise, PURGE, Purge, RowLocks, TREE, Taken, TxnLocks, Want,
+};
 use crate::Seq;
 use crate::TxnError;
 use crate::row_locks::RowMode;
@@ -1174,6 +1177,143 @@ fn t_undo_wakes_the_whole_race_every_schedule() {
     );
 }
 
+/// The waiter sleeps first; then the lock that was strengthened is taken back to its weaker
+/// mode, and the waiter is granted (card B-1c-B, F3; verdict B-1b-A-F3; mutant
+/// UNDO-RESTORE-NO-WAKE: the undo of a strengthening does not bump and wake). H holds KEY SHARE,
+/// strengthens it to UPDATE, and W waits for SHARE, which UPDATE is in the way of. H's operation
+/// ends with no write and no lock: the undo gives KEY SHARE back. The entry is changed under the
+/// partition's mutex, and the bump and the wake follow it (the wake rule); without the wake, W
+/// sleeps for ever and the harness reports a deadlock.
+fn undo_of_a_stronger_mode_wakes<P: Primitives>() -> Said {
+    let env = ModelEnv::new();
+    let (_pool, _waits, [h, w], table) = rig::<ModelEnv, P, 2>(Arc::clone(&env), 2);
+    let mut h = Txn::new(h, &table, BIG);
+    // KEY SHARE at 1, strengthened to UPDATE at 2.
+    h.take(1, b"k", KS, 1);
+    let stronger = h.take(1, b"k", U, 2);
+    let owner_of_h = Arc::clone(h.session.owner());
+    // A mode taken again is kept beside the first: H holds KEY SHARE and UPDATE.
+    assert_eq!(
+        held_of(&table, 1, b"k", &owner_of_h),
+        Some(KS as u8 | U as u8)
+    );
+    let mut w = Txn::new(w, &table, BIG);
+    let want = w.want(1, b"k", S, 1);
+    let waiter = Shuttle::spawn(move || {
+        let got = w.locks.acquire(
+            &mut w.session,
+            want,
+            Otherwise::Wait,
+            &mut acquire(None, NEVER),
+            |_| Ok(()),
+        );
+        got.map(|_| w)
+    });
+    // Until the waiter sleeps: every schedule then has it asleep when the entry changes.
+    env.await_waiting(1)?;
+    h.locks.undo(&mut h.session, stronger).map_err(text)?;
+    let mut w = Shuttle::join(waiter)?.map_err(text)?;
+    assert!(!h.session.owner().has_ended());
+    // H is back at KEY SHARE, and W holds SHARE beside it.
+    assert_eq!(held_of(&table, 1, b"k", &owner_of_h), Some(KS as u8));
+    assert_eq!(held_of(&table, 1, b"k", w.session.owner()), Some(S as u8));
+    w.end();
+    w.purge();
+    h.end();
+    h.purge();
+    assert!(table.directory().is_empty(), "{:?}", table.directory());
+    Ok(())
+}
+
+/// At PCT, depth 3, 1,000 schedules, a fixed seed.
+#[test]
+fn t_undo_of_a_stronger_mode_wakes() {
+    run("t_undo_of_a_stronger_mode_wakes", PCT, || {
+        undo_of_a_stronger_mode_wakes::<Shuttle>()
+    });
+}
+
+/// Two transactions purge one tree at once, on real threads (card B-1c-B, F1; verdict
+/// B-1b-A-F1; mutant PURGE-CLONE-LAST: the clone is dropped after the shard's mutex is let
+/// go). The harness switches threads only at `Primitives`, so it cannot see an `Arc`'s count:
+/// here the two purges wait for each other, at every tree, at the two points of [`Purge`]. At
+/// `Cloned` both hold a clone before either takes the shard's mutex, and at `Let` the first to
+/// let go waits until the other has looked: the one meeting in which the old order left the
+/// tree in the directory, uncharged, for ever. With the clone gone under the mutex, whoever
+/// looks last sees the true count and takes the tree out. After both purges the directory is
+/// empty, no key is left, and the accounts are at 0.
+#[test]
+fn t_two_purges_leave_no_tree() {
+    /// One purge on a thread of its own: the hook at the two points of each tree, then the
+    /// purge; the locks come back, with the purge's answer.
+    fn purge(
+        mut locks: TxnLocks<MemEnv, StdPrimitives>,
+        gates: &Arc<Vec<Arc<Barrier>>>,
+    ) -> (TxnLocks<MemEnv, StdPrimitives>, Result<(), TxnError>) {
+        // How many trees this purge has come to: the `n`-th from the end of its list.
+        let mut seen = 0usize;
+        let gates = Arc::clone(gates);
+        PURGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |at: Purge| {
+                let gate = match at {
+                    Purge::Cloned => {
+                        let n = seen;
+                        seen += 1;
+                        2 * n
+                    }
+                    Purge::Let => 2 * (seen - 1) + 1,
+                };
+                gates.get(gate).unwrap().wait();
+            }));
+        });
+        let done = locks.purge();
+        (locks, done)
+    }
+
+    in_time("t_two_purges_leave_no_tree", || -> Result<(), TxnError> {
+        const TREES: usize = 256;
+        let (_pool, _waits, [x, y], table) =
+            rig::<MemEnv, StdPrimitives, 2>(Arc::new(MemEnv::new(7)), 2);
+        let (mut x, mut y) = (Txn::new(x, &table, BIG), Txn::new(y, &table, BIG));
+        // Each holds one key of every tree, using them in the same order, so that both lists
+        // are the same and both purges walk them together.
+        for tree in 0..TREES as u64 {
+            x.take(tree, b"x", S, 1);
+            y.take(tree, b"y", S, 1);
+        }
+        x.end();
+        y.end();
+        assert_eq!(table.directory().len(), TREES);
+        // A barrier for each point of each tree. A purge takes its trees from the end of its
+        // list, so the `n`-th `Cloned` of a purge is the `n`-th tree from the end, for both.
+        let gates: Arc<Vec<Arc<Barrier>>> =
+            Arc::new((0..2 * TREES).map(|_| Arc::new(Barrier::new(2))).collect());
+        let begun = Instant::now();
+        let ((x, x_done), (y, y_done)) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| purge(x.locks, &gates));
+            let b = scope.spawn(|| purge(y.locks, &gates));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        println!(
+            "t_two_purges_leave_no_tree: two purges of {TREES} trees met at every tree in {:?}",
+            begun.elapsed()
+        );
+        x_done?;
+        y_done?;
+        assert!(
+            table.directory().is_empty(),
+            "{} trees stay in the directory: {:?}",
+            table.directory().len(),
+            table.directory()
+        );
+        assert!(table.plain().is_empty(), "{:?}", table.plain());
+        // Nothing is charged: the trees' price and the entries' are back.
+        assert_eq!((x.account(), y.account()), (0, 0));
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// One holds a key taken after a savepoint, one waits for it, and the holder rolls back to the
 /// savepoint: the lock goes, the caller bumps once after the release and wakes its waiter, and
 /// the waiter gets the lock while the holder lives on (C-T0 §5.5 step 3 and "Waking"; mutants
@@ -2048,6 +2188,93 @@ fn holders_lose_one_and_keep_their_shape() {
     assert!(matches!(holders, Holders::One(_)) && holders.mine(&c).is_some());
     let holders = Holders::replace(None, Arc::clone(&d), Holds::default());
     assert!(matches!(holders, Holders::One(_)) && holders.mine(&d).is_some());
+    // The room of the ended ones goes back with them (card B-1c-B, F2): 62 ended among 64, two
+    // live and the new one, and the list keeps at most twice its length and two (L-7).
+    let mut many = Vec::with_capacity(64);
+    many.extend((0..62).map(|_| entry(&d)));
+    many.extend([entry(&b), entry(&c)]);
+    assert_eq!(many.capacity(), 64);
+    let Holders::Many(many) =
+        Holders::replace(Some(Holders::Many(many)), Arc::clone(&a), Holds::default())
+    else {
+        panic!("three live holders are a Many");
+    };
+    assert_eq!(many.len(), 3);
+    assert!(
+        many.capacity() <= 2 * many.len() + 2,
+        "capacity {} is more than the entries need",
+        many.capacity()
+    );
+}
+
+/// A replace on the table gives back the room of the ended holders (card B-1c-B, F2; verdict
+/// B-1b-A-F2; L-7). 64 holders share a key. All but two end, and their entries stay in the table
+/// until somebody replaces them: a new one acquires the key, the ended entries give way, and
+/// the key's list keeps the room of those that are left, not the room of 64. The accounts are
+/// those of the live holders alone: the new one pays as if it were alone on its key, the same
+/// as the first of the 64 did, and each ended one gives back at its purge just what it paid.
+#[test]
+fn a_replace_gives_the_ended_ones_room_back() {
+    in_time(
+        "a_replace_gives_the_ended_ones_room_back",
+        || -> Result<(), TxnError> {
+            const HELD: usize = 64;
+            let (_pool, _waits, sessions, table) =
+                rig::<MemEnv, StdPrimitives, { HELD + 1 }>(Arc::new(MemEnv::new(7)), 1);
+            let mut all: Vec<Txn<MemEnv, StdPrimitives>> = sessions
+                .into_iter()
+                .map(|session| Txn::new(session, &table, BIG))
+                .collect();
+            let mut new = all.pop().unwrap();
+            let holders = &mut all[..];
+            for holder in &mut *holders {
+                holder.take(1, b"k", S, 1);
+            }
+            let alone = holders[0].locks.account();
+            match table.room(1, b"k") {
+                Some((HELD, room)) if room >= HELD => {}
+                other => panic!("64 holders keep the room of 64: {other:?}"),
+            }
+            // All but two end. Their locks stay, so nothing purges their entries yet.
+            let mut paid = Vec::new();
+            for holder in &mut holders[2..] {
+                holder.end();
+                paid.push(holder.locks.account());
+            }
+            // The new one acquires the key: the ended entries give way.
+            new.take(1, b"k", S, 1);
+            // The two that live and the new one; the list keeps the room of these alone.
+            let Some((n, room)) = table.room(1, b"k") else {
+                panic!("the key is held");
+            };
+            assert_eq!(n, 3);
+            assert!(
+                room <= 2 * n + 2,
+                "room for {room} entries, {n} held: L-7 allows {}",
+                2 * n + 2
+            );
+            // The new one pays as if it were alone on its key: what the first of the 64 paid.
+            assert_eq!(new.locks.account(), alone);
+            // Each ended one finds nothing of its own on the key, and gives back what it paid.
+            for (holder, was) in holders[2..].iter_mut().zip(paid) {
+                assert_eq!(holder.locks.account(), was);
+                holder.purge();
+            }
+            assert_eq!(table.room(1, b"k").map(|(n, _)| n), Some(3));
+            for holder in &mut holders[..2] {
+                holder.end();
+            }
+            for holder in &mut holders[..2] {
+                holder.purge();
+            }
+            new.end();
+            new.purge();
+            assert!(table.directory().is_empty(), "{:?}", table.directory());
+            assert!(table.plain().is_empty(), "{:?}", table.plain());
+            Ok(())
+        },
+    )
+    .unwrap();
 }
 
 /// How an acquire ended, for `t_every_way_out`.

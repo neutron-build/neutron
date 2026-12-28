@@ -225,6 +225,11 @@ pub struct Snapshot {
     pub ts_hi: u64,
     /// The open-chunk set (§12.6), by `txn.n`.
     pub open: BTreeMap<u64, OpenChunk>,
+    /// How many commits above the apply frontier the section still keeps
+    /// (§12.6's first term): those that no flip and no [`Writer::applied`] has
+    /// dropped. It decides nothing; the commit path's tests read it (card
+    /// B-1c-B, C-12).
+    pub above: usize,
 }
 
 /// The start and the `crc` of the record before another: that one's own
@@ -991,6 +996,7 @@ where
             head: s.head,
             ts_hi: *ts_hi,
             open: s.open.iter().map(|(n, m)| (*n, m.chunk)).collect(),
+            above: s.above.len(),
         })
     }
 

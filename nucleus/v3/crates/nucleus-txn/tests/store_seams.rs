@@ -23,6 +23,7 @@ use nucleus_store::wal::segment::{WalDir, create_wal};
 use nucleus_store::wal::store::{StoreWal, WalOptions};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId};
+use nucleus_store_testkit::disk::LogEnv;
 use nucleus_store_testkit::{Bounds, Explore, FLOOR_EXECUTIONS, Harness, Shuttle, check};
 
 /// The least segment that `create` takes, and the least buffer for it: one record of
@@ -299,4 +300,113 @@ fn the_seams_under_the_harness() {
     };
     let report = check(bounds, || seams::<Shuttle>(Base::small)).unwrap_or_else(|f| panic!("{f}"));
     println!("the seams: {} executions", report.executions);
+}
+
+/// The options of a second WAL for the store that is open, as its own were.
+fn again(store: &Store<LogEnv<()>, StdPrimitives>) -> WalOptions {
+    WalOptions {
+        dir: WalDir::of(&store.report.meta.identity),
+        seg_size: u64::from(SEG),
+        boot: store.report.boot,
+        at: Resume {
+            append_pos: 0,
+            prev_lsn: u64::MAX,
+            prev_crc: 0,
+            durable_end: 0,
+        },
+        frontier: store.report.frontier,
+        w_buf: buffer(SEG),
+    }
+}
+
+/// T-0-F1 (card B-1c-B; mutant OWN-SECOND-WAL): a second [`StoreWal`] on one pool would have
+/// waiters that no broadcast of the store reaches. It is `Invalid`, and the first one's waiters
+/// are woken as before. One record is appended and not synced; two threads commit for it. The
+/// one that claims the sync is held inside its `sync_data` until the main thread lets it go,
+/// and the other sleeps for the frontier. The store stops: the sleeper returns the poison's
+/// error, and the held one returns it once its call ends.
+#[test]
+fn a_second_wal_is_refused() {
+    let env = Arc::new(LogEnv::<()>::new(None));
+    create::<_, StdPrimitives>(
+        &*env,
+        &CreateOptions {
+            page_size: 4096,
+            wal_seg_size: SEG,
+            frames: 128,
+            callers: 4,
+        },
+    )
+    .unwrap();
+    let opts = OpenOptions {
+        frames: 128,
+        callers: 4,
+        recovery_bytes: u64::from(SEG),
+        table_bytes: 1 << 20,
+        wal_buffer: buffer(SEG),
+    };
+    let store = Arc::new(open(&env, &opts, |ts| Arc::new(move || Ok(ts))).unwrap());
+    let second = StoreWal::new(
+        Arc::clone(&env),
+        Arc::clone(&store.pool),
+        &again(&store),
+        Arc::new(|| Ok(0)),
+    )
+    .err();
+    assert!(
+        matches!(second, Some(StoreError::Invalid(_))),
+        "a second WAL on one pool: {second:?}"
+    );
+    let rec = Record {
+        txn: TxnId {
+            boot: store.report.boot,
+            n: 7,
+        },
+        body: Body::Commit {
+            commit_ts: 1,
+            ops: Vec::new(),
+        },
+    };
+    let wal = store.checkpointer.side();
+    let end = wal
+        .append_commit(wal.admit(&rec).unwrap(), (), |_| Ok(1))
+        .unwrap()
+        .0
+        .end;
+    // The next `sync_data` is the commit's: it is held inside its call.
+    let (go, held) = channel();
+    let go = std::sync::Mutex::new(go);
+    env.during(env.next("sync_data", 0), move || {
+        held.recv().unwrap();
+    });
+    fn commit(store: &Store<LogEnv<()>, StdPrimitives>, end: u64) -> Result<(), StoreError> {
+        store.checkpointer.side().commit(end, CommitMode::On)
+    }
+    let (to, from) = channel();
+    for _ in 0..2 {
+        let (store, to) = (Arc::clone(&store), to.clone());
+        std::thread::spawn(move || {
+            let _ = to.send(commit(&store, end));
+        });
+    }
+    // One is held in its sync and the other sleeps. Were the other slower than this, it would
+    // see the mark before it sleeps, which a correct build answers in the same way.
+    std::thread::sleep(Duration::from_millis(300));
+    store
+        .pool
+        .poison()
+        .mark(nucleus_store::poison::Sqlstate::InternalError);
+    store.pool.broadcast();
+    // The sleeper is woken by the broadcast and returns before the held call ends. A thread
+    // that panics drops its sender, and the test fails by name.
+    let woke = from.recv_timeout(Duration::from_secs(20));
+    go.lock().unwrap().send(()).unwrap();
+    let ended = from.recv_timeout(Duration::from_secs(20));
+    for (what, got) in [("the sleeper", woke), ("the held sync", ended)] {
+        let got = got.unwrap_or_else(|e| panic!("{what}: no answer within 20 s: {e}"));
+        assert!(
+            matches!(got, Err(StoreError::Stopped(Sqlstate::InternalError))),
+            "{what}: {got:?}"
+        );
+    }
 }

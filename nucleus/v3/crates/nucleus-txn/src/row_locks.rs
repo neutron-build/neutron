@@ -39,9 +39,11 @@
 //!   stays in the transaction's list, and paid for, until its purge, whatever its acquires
 //!   answered; after the purge the account is where it was, but for the lists' buffers, which go
 //!   with the [`TxnLocks`].
-//! - **The directory's count** (L-3; the card's rule 4): a tree's `Arc` is cloned only under its
-//!   shard's mutex and leaves a transaction's list under it, so a purge that finds two holders
-//!   there, the directory's and its own clone, is the last, and takes the tree out.
+//! - **The directory's count** (L-3; the card's rule 4): a tree's `Arc` enters a transaction's
+//!   list only under its shard's mutex, and a purge counts the list's holders under that mutex
+//!   with none of its own beside: the clone it counts by is dropped before the mutex is let go
+//!   (card B-1c-B, F1). So a purge that finds two holders there, the directory's and its own
+//!   clone, is the last, and takes the tree out; whoever looks last sees the true count.
 //! - **A live owner's locks stay** (L-12): a purge before the end, and a [`TxnLocks`] dropped
 //!   with its entries while its owner lives, stop the store, since without them its writes
 //!   would have no lock.
@@ -276,7 +278,11 @@ impl<P: Primitives> Holders<P> {
 
     /// `owner`'s entry on a key where it has none: the ended entries give way, and those that
     /// stay keep their order around the new one (C-T0 §2.2 "an acquirer replaces it"). The
-    /// caller has looked, so no live entry conflicts with it.
+    /// caller has looked, so no live entry conflicts with it. The room the ended ones took in
+    /// the list goes back here, as [`Holders::settle`] gives it back (card B-1c-B, F2; verdict
+    /// B-1b-A-F2): the purges of those owners find nothing of theirs on the key, so nobody else
+    /// would, and a row that is always held would keep the room of its busiest moment, which
+    /// nobody pays for (L-7: a list keeps at most twice its length and two).
     fn replace(old: Option<Holders<P>>, owner: Arc<Owner<P>>, holds: Holds) -> Holders<P> {
         let mut stays = match old {
             None => Vec::new(),
@@ -297,7 +303,9 @@ impl<P: Primitives> Holders<P> {
             holds,
             uses: 1,
         });
-        Holders::Many(stays)
+        let mut holders = Holders::Many(stays);
+        holders.settle();
+        holders
     }
 
     /// Take `owner`'s entry out, if it is there: `true` if it is `owner`'s.
@@ -361,6 +369,8 @@ impl<P: Primitives> Tree<P> {
         &'a self,
         waits: &'a Waits<E, P>,
     ) -> Result<crate::wait::Held<'a, E, P, Keys<P>>, TxnError> {
+        #[cfg(test)]
+        PARTITIONS.with(|n| n.set(n.get() + 1));
         waits.hold(&self.keys)
     }
 }
@@ -384,10 +394,59 @@ fn under<E: Env, P: Primitives, T>(
     done.map_err(|_| waits.stop())
 }
 
+// For tests (card B-1c-B, I-RELEASE-O1): this thread's two counters of the lock table, how many
+// times it took a partition's mutex and how many keys' holders it visited in a take-out. They
+// are bumped inside the functions that do it, never by a caller, so that a test can read that
+// the end of a transaction touches the table not at all. Plain thread-locals, and not the sync
+// layer's: they add no scheduling point.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many keys' holders a take-out visited.
+    pub(crate) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests (card B-1c-B, F1): where a purge stands in the step that takes a tree out of the
+/// directory, for a test that makes two purges meet. The harness switches threads only at
+/// `Primitives`, so it cannot see an `Arc`'s count: the test runs on real threads and makes the
+/// two purges wait for each other at these points.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purge {
+    /// The clone is made; the shard's mutex is not taken yet.
+    Cloned,
+    /// The shard's mutex is let go.
+    Let,
+}
+
+/// What runs at the points of [`Purge`] on one thread, if a test set it there.
+#[cfg(test)]
+pub(crate) type PurgeHook = Box<dyn FnMut(Purge)>;
+
+// For tests: the hook of this thread, for [`Purge`]. A plain thread-local, and not the sync
+// layer's: it adds no scheduling point to any other test.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PURGE: std::cell::RefCell<Option<PurgeHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Calls the hook of [`Purge`] on this thread, if a test set one.
+#[cfg(test)]
+fn pause(at: Purge) {
+    PURGE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(at);
+        }
+    });
+}
+
 /// Take `owner`'s entry out of the key, if it is there: by the owner's pointer, never by the key
 /// alone, since after an end another transaction may have replaced the entry (C-T0 §3.3 "Purge").
 /// `true` if one went.
 fn take_mine<P: Primitives>(keys: &mut Keys<P>, key: &[u8], owner: &Arc<Owner<P>>) -> bool {
+    #[cfg(test)]
+    VISITS.with(|n| n.set(n.get() + 1));
     match keys.get_mut(key) {
         None => false,
         Some(Holders::One(only)) if Arc::ptr_eq(&only.owner, owner) => {
@@ -448,7 +507,7 @@ impl<E: Env, P: Primitives> RowLocks<E, P> {
 
     /// For tests: the trees of the directory, ascending.
     #[cfg(test)]
-    fn directory(&self) -> Vec<TreeId> {
+    pub(crate) fn directory(&self) -> Vec<TreeId> {
         let mut all = Vec::new();
         for shard in &self.trees {
             all.extend(shard.lock().unwrap().keys().copied());
@@ -469,6 +528,29 @@ impl<E: Env, P: Primitives> RowLocks<E, P> {
         tree.get(key)
             .and_then(|holders| holders.mine(owner))
             .map(|e| e.holds)
+    }
+
+    /// For tests: how many entries the table holds, those of ended owners included until
+    /// their purge (card B-1c-B).
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> usize {
+        self.plain().len()
+    }
+
+    /// For tests: how many holders `key` of `tree` has and how much room its list keeps: a
+    /// `One` is one entry with room for one; `None` if nothing holds the key (card B-1c-B, F2).
+    #[cfg(test)]
+    fn room(&self, tree: TreeId, key: &[u8]) -> Option<(usize, usize)> {
+        let shard = self
+            .trees
+            .get((tree % Self::SHARDS) as usize)?
+            .lock()
+            .unwrap();
+        let tree = shard.get(&tree)?.keys.lock().unwrap();
+        match tree.get(key)? {
+            Holders::One(_) => Some((1, 1)),
+            Holders::Many(many) => Some((many.len(), many.capacity())),
+        }
     }
 
     /// For tests: the whole table as a plain list of (tree, key, the owner's pointer as a
@@ -1102,19 +1184,29 @@ impl<E: Env, P: Primitives> TxnLocks<E, P> {
         // Each tree leaves this list under its shard's mutex (card B-1b-A, rule 4): two
         // transactions that leave together would otherwise each count the other, and the tree
         // would stay in the directory for ever. Under the mutex the count is 2 when only the
-        // directory and this clone are left.
+        // directory and this clone are left. The clone goes before the mutex is let go
+        // (card B-1c-B, F1; mutant PURGE-CLONE-LAST): a purge that lets go first and drops its
+        // clone after is counted by the next one, which holds the mutex, as a holder; that
+        // one keeps the tree, and so does the first, whose look is over. Then the table stays
+        // in the directory, uncharged, for ever. With the clone gone under the mutex, whoever
+        // looks last sees the true count.
         while !self.trees.is_empty() {
             let last = self.trees.len() - 1;
             let Some(mine) = self.trees.get(last) else {
                 return Err(waits.stop());
             };
             let clone = Arc::clone(mine);
+            #[cfg(test)]
+            pause(Purge::Cloned);
             let mut shard = self.table.shard(clone.id)?;
             self.trees.truncate(last);
             if Arc::strong_count(&clone) == 2 {
                 shard.remove(&clone.id);
             }
+            drop(clone);
             drop(shard);
+            #[cfg(test)]
+            pause(Purge::Let);
         }
         self.memory.shrink(self.memory.bytes());
         Ok(())

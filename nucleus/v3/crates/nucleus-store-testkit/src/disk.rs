@@ -44,14 +44,18 @@
 //! A write of more than one sector may be torn. The first torn form of this
 //! disk keeps every second sector of the write's own grid, from the second on,
 //! so it always loses the write's first sector ([`Keep::AllTorn`],
-//! [`Keep::OnlyTorn`]). Card B-1c-F added a second (verdict S-2a-7, F1): a
-//! group batch is one `write_at` of several records, and a disk may keep the
-//! first of them whole and tear the next. So for a write that touches more
-//! than one sector of the file's grid, [`Keep::AllHead`] and [`Keep::OnlyHead`]
-//! keep the first `s` of those sectors and lose the rest: `s` is 1, half and
-//! all but the last, each once. A sector is 512 bytes of the file, not of the
-//! write: a write that begins inside a sector is cut at the file's boundaries.
-//! The old form keeps its own grid, so no state it made changed.
+//! [`Keep::OnlyTorn`]). Card B-1c-F added a second (verdict S-2a-7, F1; its
+//! sentence corrected by verdict B-1c-F): the store's writer does not write a
+//! group batch with one `write_at`; `Writer::reserve` makes a flight of its own
+//! for each record, and `write_ready` one `write_at` for each of a flight's
+//! parts. So what the form is for is a record, or a page, of more than one
+//! sector, whose beginning is there and whose end is not. For a write that
+//! touches more than one sector of the file's grid, [`Keep::AllHead`] and
+//! [`Keep::OnlyHead`] keep the first `s` of those sectors and lose the rest:
+//! `s` is 1, half and all but the last, each once. A sector is 512 bytes of the
+//! file, not of the write: a write that begins inside a sector is cut at the
+//! file's boundaries. The old form keeps its own grid, so no state it made
+//! changed.
 //!
 //! # Random states where the sets are too many
 //!
@@ -1133,12 +1137,15 @@ mod tests {
             .collect()
     }
 
-    /// S-2a-7 F1: a group batch is one `write_at` of several records, and the
-    /// first torn form of this disk always loses the write's first sector, so
-    /// "the first record whole, the next torn" never occurred. With the torn
-    /// form that keeps a beginning it does: for two records in one write, a
-    /// state with the first whole and the second cut inside it is made, by the
-    /// new choices and by none of the old ones.
+    /// S-2a-7 F1, as verdict B-1c-F corrects its sentence: the store's writer
+    /// makes one `write_at` for each record, never one for a group batch, so
+    /// this disk's first torn form, which always loses the write's first
+    /// sector, can cut a record's beginning but cannot keep a beginning and
+    /// tear what follows it. The form that keeps a beginning is for a record,
+    /// or a page, of more than one sector whose beginning is there and whose
+    /// end is not. Here two records' bytes lie in one write: a state with the
+    /// first whole and the second cut inside it is made, by the new choices
+    /// and by none of the old ones. The test is right as a test of the disk.
     #[test]
     fn t_torn_keeps_its_beginning() {
         // 1024 + 600 bytes from 0: the sectors 0 to 3 of the file.
@@ -1320,6 +1327,34 @@ mod tests {
         assert!(zeros(&got[..4096], 4096));
         assert_eq!(&got[4096..4608], &b[..512]);
         assert!(zeros(&got[4608..], 88));
+
+        // What one `These` keeps, by hand (card B-1c-B, B-1c-F's NIT): the
+        // set_len lost, both writes there; then the writes lost, the set_len
+        // there, which leaves the file at its new length, all zeros.
+        let got = file(&crash, Keep::These(0b101));
+        assert_eq!(got.len(), 4696);
+        assert_eq!(&got[..2000], &a[..]);
+        assert!(zeros(&got[2000..4096], 2096));
+        assert_eq!(&got[4096..], &b[..]);
+        let got = file(&crash, Keep::These(0b010));
+        assert_eq!(got.len(), 4096);
+        assert!(zeros(&got, 4096));
+        // Two overlapping writes: a state keeps what it keeps in the log's
+        // order, so the later one's bytes are there where they overlap.
+        let (first, second) = (block(1, 600), block(3, 600));
+        let over = at(&[
+            Op::Write(1, 0, first.clone()),
+            Op::Write(1, 300, second.clone()),
+        ]);
+        // The second lost: the file does not grow to its end, since nothing of it is there.
+        assert_eq!(file(&over, Keep::These(0b01)), first);
+        let got = file(&over, Keep::These(0b10));
+        assert_eq!(got.len(), 900);
+        assert!(zeros(&got[..300], 300));
+        assert_eq!(&got[300..], &second[..]);
+        let got = file(&over, Keep::These(0b11));
+        assert_eq!(&got[..300], &first[..300]);
+        assert_eq!(&got[300..], &second[..]);
     }
 
     /// Whether two byte strings are the same.
