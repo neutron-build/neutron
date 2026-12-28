@@ -491,7 +491,7 @@ impl<E: Env, P: Primitives> RowLocks<E, P> {
 
     /// For tests: the trees of the directory, ascending.
     #[cfg(test)]
-    fn directory(&self) -> Vec<TreeId> {
+    pub(crate) fn directory(&self) -> Vec<TreeId> {
         let mut all = Vec::new();
         for shard in &self.trees {
             all.extend(shard.lock().unwrap().keys().copied());
@@ -512,6 +512,13 @@ impl<E: Env, P: Primitives> RowLocks<E, P> {
         tree.get(key)
             .and_then(|holders| holders.mine(owner))
             .map(|e| e.holds)
+    }
+
+    /// For tests: how many entries the table holds, those of ended owners included until
+    /// their purge (card B-1c-B).
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> usize {
+        self.plain().len()
     }
 
     /// For tests: how many holders `key` of `tree` has and how much room its list keeps: a

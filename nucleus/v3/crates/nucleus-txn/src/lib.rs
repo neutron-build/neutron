@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
+pub mod commit;
 pub mod error;
 pub mod row_locks;
 pub mod timeline;

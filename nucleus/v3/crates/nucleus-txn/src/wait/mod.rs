@@ -50,7 +50,7 @@ use nucleus_env::Env;
 use nucleus_mem::{Account, List};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{Joiner, Pool, Waiters};
-use nucleus_store::poison::ENGINE_INVARIANT;
+use nucleus_store::poison::{ENGINE_INVARIANT, Sqlstate};
 use nucleus_store::sync::{AtomicU64, Condvar, Mutex, MutexGuard, Primitives};
 
 use crate::TxnError;
@@ -405,7 +405,30 @@ impl<E: Env, P: Primitives> Waits<E, P> {
     /// The poison's error, after making the mark if nobody has, and a broadcast at once.
     /// The caller holds no mutex.
     pub(crate) fn stop(&self) -> TxnError {
-        if self.mark() {
+        self.stopped(ENGINE_INVARIANT)
+    }
+
+    /// The poison's error for a failure `e` of the store that this layer met on the commit
+    /// path (card B-1c-B): as [`Self::stop`], with the class of `e` if that class poisons in an
+    /// operation (docs/S-STORE.md §9.2), and XX000 otherwise. An error of a class that marks
+    /// nothing, met where only a failing store can answer, is an engine invariant violation
+    /// there, as the WAL's own `fail` has it. A mark made already stays, with its class: the
+    /// failing call has marked and broadcast, and this makes neither a second mark nor a second
+    /// broadcast. The caller holds no mutex.
+    pub(crate) fn stop_with(&self, e: &StoreError) -> TxnError {
+        let class = e.sqlstate();
+        let class = if class.poisons_in_operation() {
+            class
+        } else {
+            ENGINE_INVARIANT
+        };
+        self.stopped(class)
+    }
+
+    /// The mark with `class` if nobody has made it, the broadcast then, and the error of the
+    /// mark that stands.
+    fn stopped(&self, class: Sqlstate) -> TxnError {
+        if self.pool.poison().mark(class) {
             self.broadcast();
         }
         TxnError::Stopped(self.pool.poison().class().unwrap_or(ENGINE_INVARIANT))
