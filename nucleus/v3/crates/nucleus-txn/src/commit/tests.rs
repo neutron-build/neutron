@@ -7,28 +7,31 @@
 //! the test: it calls nothing of `commit`.
 #![allow(clippy::indexing_slicing)]
 
-use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{At, CommitError, Txn, Txns};
 use crate::TxnError;
 use crate::row_locks::{Got, Otherwise, RowMode, Taken, Want};
-use crate::wait::Cancel;
-use crate::wait::Session;
-use crate::wait::tests::{NEVER, acquire, in_time, text};
+use crate::wait::tests::{NEVER, PCT, Said, acquire, in_time, run, text};
+use crate::wait::{Cancel, Owner, Session};
 use crate::write_set::{At as Write, Change, Limits};
 use nucleus_env::{Env, MemEnv};
 use nucleus_mem::{Account, Capped, Refused};
 use nucleus_store::btree::{LiveTree, Rooted, TreeKind};
 use nucleus_store::ckpt::{CreateOptions, create};
-use nucleus_store::entry::{Tag, decode_value};
+use nucleus_store::entry::{Tag, decode_key, decode_value, entry_key};
 use nucleus_store::poison::{ENGINE_INVARIANT, Sqlstate};
 use nucleus_store::recover::open::OpenOptions;
-use nucleus_store::sync::{Primitives, StdPrimitives};
+use nucleus_store::sync::{Primitives, StdPrimitives, yield_now};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId, max_record_len};
+use nucleus_store_testkit::clock::ModelEnv;
+use nucleus_store_testkit::disk::{self as kit, Crash, Files, Keep, disk};
+use nucleus_store_testkit::{Harness, Shuttle, check};
 
 /// The least segment that `create` takes, and the least buffer for it: one record of the
 /// largest size and its hop.
@@ -246,8 +249,9 @@ where
         let mut from = Vec::new();
         while let Rooted::Live(Some((key, value))) = live.seek_ge(&from).map_err(text)? {
             let e = decode_value(&value).map_err(text)?;
+            // A chain reads as the value it holds, as the model has it: tag 0 and the bytes.
             let it = if e.holds_chain() {
-                (Tag::Chain as u8, live.read_chain(&value).map_err(text)?)
+                (Tag::Live as u8, live.read_chain(&value).map_err(text)?)
             } else {
                 (e.tag as u8, e.body.to_vec())
             };
@@ -257,6 +261,58 @@ where
         }
     }
     Ok(out)
+}
+
+/// What the crash tests note between two calls of the disk.
+#[derive(Debug, Clone, PartialEq)]
+enum Note {
+    /// The store is open: the cuts of the tests begin here.
+    Opened,
+    /// Transaction `n` has its ts: the judge takes who has which ts from these, in the whole log.
+    Stamped(u64, u64),
+    /// Transaction `n` was told `word`.
+    Said(u64, &'static str),
+    /// `visible_ts` as it stood.
+    Seen(u64),
+    /// The beginning of a call that acts: whether the store had stopped then.
+    Began(bool),
+}
+
+impl From<kit::Began> for Note {
+    fn from(b: kit::Began) -> Note {
+        Note::Began(b.stopped)
+    }
+}
+
+type Disk = kit::LogEnv<Note>;
+type Did = kit::Op<Note>;
+
+/// The files of a store with its two trees, all durable: what a crash test opens.
+fn base() -> &'static Files {
+    static BASE: OnceLock<Files> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let env = Arc::new(Disk::new(None));
+        let t = two_trees::<Disk, Std>(&env, 4, 2).unwrap();
+        drop(t);
+        env.now_there()
+    })
+}
+
+/// What the trees hold once the commits at or below `frontier` are there, each at its ts: the
+/// plain model. `all` says which transaction has which ts; a tombstone is tag 1, a value tag 0.
+fn model(all: &BTreeMap<u64, u64>, frontier: u64) -> Kept {
+    let mut want = BTreeMap::new();
+    for (ts, k) in all {
+        if *ts <= frontier {
+            for (tree, key, value) in rows(*k) {
+                want.insert(
+                    (tree, entry_key(&key, *ts)),
+                    value.map_or((Tag::Tombstone as u8, Vec::new()), |v| (Tag::Live as u8, v)),
+                );
+            }
+        }
+    }
+    want
 }
 
 /// The 14 places of [`At`], with the ts and the indexes a commit of these tests has: the
@@ -872,4 +928,1498 @@ fn t_a_panic_at_every_step() {
             Ok(())
         },
     ));
+}
+
+/// Begins a transaction in `session` whose write set holds the rows of commit `k` and whose
+/// locks are none: for a commit that runs beside another which holds the keys.
+fn begin_unlocked<'s, E, P>(
+    t: &Arc<Txns<E, P>>,
+    session: &'s mut Session<E, P>,
+    k: u64,
+) -> Result<Txn<'s, E, P>, TxnError>
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+    P: Primitives,
+{
+    let mut txn = t.begin(session, limits(), &mem(), &mem())?;
+    for (tree, key, value) in rows(k) {
+        txn.writes
+            .change(tree, &key, Write::command(1), change(&value))?;
+    }
+    Ok(txn)
+}
+
+/// How many entries of ts `ts` the trees hold.
+fn at_ts<E, P>(t: &Txns<E, P>, ts: u64) -> usize
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+    P: Primitives,
+{
+    let mut n = 0;
+    for id in [1, 2] {
+        let Ok(Some(tree)) = t.store().directory.tree(id) else {
+            continue;
+        };
+        let live = LiveTree::new(&t.store().pool, &tree);
+        let mut from = Vec::new();
+        while let Rooted::Live(Some((key, _))) = live.seek_ge(&from).unwrap_or(Rooted::Gone) {
+            if decode_key(&key).is_ok_and(|(_, at)| at == ts) {
+                n += 1;
+            }
+            from = key;
+            from.push(0);
+        }
+    }
+    n
+}
+
+/// A test body's answer as a [`TxnError`]: the text is printed, since a `TxnError` carries a
+/// static text only.
+fn said(e: String) -> TxnError {
+    eprintln!("{e}");
+    TxnError::Limits("a round failed; its text is above")
+}
+
+/// The ts a commit was told, if it was told one.
+fn ts_of(r: &Result<Option<u64>, CommitError>) -> Option<u64> {
+    r.as_ref().ok().copied().flatten()
+}
+
+/// What a commit was told, as the judge reads it.
+fn tell(env: &Disk, n: u64, mode: CommitMode, answer: &Result<Option<u64>, CommitError>) {
+    let word = match answer {
+        Ok(_) if mode == CommitMode::On => "committed",
+        Ok(_) => "off",
+        Err(CommitError::Aborted(_)) => "aborted",
+        Err(CommitError::Unknown(_)) => "unknown",
+    };
+    env.note(Note::Said(n, word));
+}
+
+/// What runs beside A at one of its places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Nothing,
+    /// A whole checkpoint.
+    Image,
+    /// A whole commit B on another thread.
+    Commit,
+    Both,
+}
+
+/// The transactions of the crash tests: A is the first of its store, B the second. Each
+/// commits the rows of [`rows`] at its own number plus one, which the judge knows.
+const A: u64 = 1;
+const B: u64 = 2;
+const fn rows_of(n: u64) -> u64 {
+    n + 1
+}
+
+/// A case that is reached in the run itself, which no state can show.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Reached {
+    /// A checkpoint ran while A stood between its inserts, with `M` below A: its image holds a
+    /// part of A above its `T`.
+    image_part: usize,
+    /// B's record was durable while none of A's entries were in the trees.
+    b_durable_a_unapplied: usize,
+}
+
+/// One run of [`beside`]: its log, and what the judge and the tests read of it.
+struct Run {
+    /// The log, every call and every note.
+    ops: Vec<Did>,
+    /// The calls made after the open: the range of a failing call's number.
+    calls: usize,
+    /// Whether a call was made to fail and did.
+    failed: bool,
+    /// What each transaction was told, in order.
+    said: Vec<(u64, &'static str)>,
+    /// Whether the store was marked when the run ended.
+    marked: bool,
+    /// The cases reached in the run itself.
+    reached: Reached,
+    /// The checkpoint's answer, if one ran.
+    image: Option<Result<(), String>>,
+    /// A's and B's answers.
+    a: Result<Option<u64>, CommitError>,
+    b: Option<Result<Option<u64>, CommitError>>,
+}
+
+/// Commit A, stopped at `place` by the hook; there, in turn, a whole checkpoint, a whole commit
+/// B (`on`) on another thread, or both. A goes on once B is at `Told` or has ended; the wait for
+/// B is capped at 60 s. The disk logs every call, and notes each call's beginning with whether
+/// the store had stopped then; call number `fail`, if given, fails.
+fn beside(place: At, what: Beside, mode: CommitMode, fail: Option<usize>) -> Run {
+    let env = Arc::new(disk::<Note>(base()));
+    let t = Txns::<Disk, Std>::open(&env, &opts(), 4, 2).unwrap();
+    env.note(Note::Opened);
+    {
+        let pool = Arc::clone(&t.store().pool);
+        env.begins(move || pool.poison().class().is_some());
+    }
+    env.fail_after(fail);
+    let reached = Arc::new(std::sync::Mutex::new(Reached::default()));
+    let image: Arc<std::sync::Mutex<Option<Result<(), String>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (at_told, told) = mpsc::channel::<()>();
+    let at_told = Arc::new(std::sync::Mutex::new(at_told));
+    let told = std::sync::Mutex::new(told);
+    let other: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<_>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    {
+        let (weak, env, reached, at_told, other, image) = (
+            Arc::downgrade(&t),
+            Arc::clone(&env),
+            Arc::clone(&reached),
+            Arc::clone(&at_told),
+            Arc::clone(&other),
+            Arc::clone(&image),
+        );
+        *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+            let Some(t) = weak.upgrade() else {
+                return;
+            };
+            if at >= At::Done {
+                env.note(Note::Seen(t.timeline().visible_ts()));
+            }
+            if let At::Stamped(ts) = at {
+                env.note(Note::Stamped(rows_of(n), ts));
+            }
+            if n == B && at == At::Told {
+                // B's sync is over. With A stopped from its stamp on, and before its apply,
+                // both records are durable and none of A's entries are in the trees.
+                let (written, durable) =
+                    t.store().checkpointer.side().writer().frontiers().unwrap();
+                let stopped_early = place > At::Stamped(2) && place < At::Applied;
+                if durable == written && stopped_early && at_ts(&t, 2) == 0 {
+                    reached.lock().unwrap().b_durable_a_unapplied += 1;
+                }
+                let _ = at_told.lock().unwrap().send(());
+            }
+            if n != A || at != place {
+                return;
+            }
+            if matches!(what, Beside::Commit | Beside::Both) {
+                let (t, env, at_told) = (Arc::clone(&t), Arc::clone(&env), Arc::clone(&at_told));
+                {
+                    let mut other = other.lock().unwrap();
+                    assert!(other.is_none(), "B was spawned twice");
+                    *other = Some(std::thread::spawn(move || {
+                        let answer = match t.session() {
+                            Ok(mut s) => match begin_unlocked(&t, &mut s, rows_of(B)) {
+                                Ok(txn) => txn.commit(CommitMode::On),
+                                Err(e) => Err(CommitError::Aborted(e)),
+                            },
+                            Err(e) => Err(CommitError::Aborted(e)),
+                        };
+                        tell(&env, B, CommitMode::On, &answer);
+                        // A goes on: B is at its end, told or not.
+                        let _ = at_told.lock().unwrap().send(());
+                        answer
+                    }));
+                }
+                // A goes on once B is at Told or has ended; the wait is capped at 60 s.
+                if told
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60))
+                    .is_err()
+                {
+                    eprintln!("at {place:?} {what:?}: B did not reach Told in 60 s");
+                    panic!("B did not reach Told");
+                }
+            }
+            if matches!(what, Beside::Image | Beside::Both) {
+                let before = t.timeline().materialized();
+                let mine = at_ts(&t, 2);
+                let made = t
+                    .store()
+                    .checkpointer
+                    .checkpoint()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                if made.is_ok()
+                    && matches!(place, At::Applying(1) | At::Applying(2))
+                    && before < 2
+                    && mine > 0
+                {
+                    reached.lock().unwrap().image_part += 1;
+                }
+                *image.lock().unwrap() = Some(made);
+            }
+        }));
+    }
+    let mut s = t.session().unwrap();
+    let txn = begin(&t, &mut s, rows_of(A)).unwrap();
+    let answer = txn.commit(mode);
+    tell(&env, A, mode, &answer);
+    let other = other.lock().unwrap().take().map(|h| h.join().unwrap());
+    *t.hook.lock().unwrap() = None;
+    let marked = t.store().pool.poison().class().is_some();
+    drop(s);
+    drop(t);
+    let ops = env.ops();
+    let opened = ops
+        .iter()
+        .position(|o| *o == Did::Note(Note::Opened))
+        .unwrap_or(0);
+    Run {
+        calls: ops[opened..]
+            .iter()
+            .filter(|o| !matches!(o, Did::Note(_)))
+            .count(),
+        failed: ops.iter().any(|o| matches!(o, Did::Failed(..))),
+        said: ops
+            .iter()
+            .filter_map(|o| {
+                if let Did::Note(Note::Said(n, word)) = o {
+                    Some((*n, *word))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        marked,
+        reached: Arc::try_unwrap(reached)
+            .map(|r| r.into_inner().unwrap())
+            .unwrap_or_default(),
+        image: Arc::try_unwrap(image)
+            .ok()
+            .and_then(|i| i.into_inner().unwrap()),
+        a: answer,
+        b: other,
+        ops,
+    }
+}
+
+/// The counts of one judged log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    /// The states judged, by the kind of their keep.
+    plain: usize,
+    sets: usize,
+    torn: usize,
+    heads: usize,
+    random: usize,
+    /// The cuts at which B's record was durable and B was not yet told.
+    before_ack: usize,
+    /// The states in which B's record is cut behind its header and A's is lost, both unsynced.
+    head: usize,
+    /// The states whose image has a `T` below A's ts while A is replayed.
+    part: usize,
+    /// The second opens, each after one commit more.
+    again: usize,
+}
+
+/// How many bytes of a write of `len` bytes at `off` the first `s` sectors of the file's grid
+/// keep, as the disk counts them.
+fn head(off: u64, len: usize, s: usize) -> usize {
+    let end = ((off / 512 + s as u64) * 512).min(off + len as u64);
+    end.saturating_sub(off) as usize
+}
+
+/// The log's operations up to a cut, each on a line: its name, file, offset and length.
+fn print_ops(ops: &[Did]) -> String {
+    let mut out = String::new();
+    for (i, op) in ops.iter().enumerate() {
+        let line = match op {
+            Did::CreateDir(d) => format!("create_dir {d}"),
+            Did::Create(name, id) => format!("create {name} as {id}"),
+            Did::Rename(from, to) => format!("rename {from} to {to}"),
+            Did::Remove(name) => format!("remove {name}"),
+            Did::SyncDir(d, from) => format!("sync_dir {d} (log {from})"),
+            Did::Write(id, off, bytes) => format!("write {id} at {off}, {} bytes", bytes.len()),
+            Did::SetLen(id, len) => format!("set_len {id} to {len}"),
+            Did::SyncData(id, from) => format!("sync_data {id} (log {from})"),
+            Did::SyncAll(id, from) => format!("sync_all {id} (log {from})"),
+            Did::Lost(inside) => format!("lost: {inside:?}"),
+            Did::Lock(id, taken) => format!("lock {id} {taken}"),
+            Did::Shared(id) => format!("shared {id}"),
+            Did::Quiet(name) => (*name).to_string(),
+            Did::Failed(name, acts) => format!("FAILED {name} (acts: {acts})"),
+            Did::Note(note) => format!("note {note:?}"),
+        };
+        out.push_str(&format!("  {i}: {line}\n"));
+    }
+    out
+}
+
+/// The entries as a line: the tree, the key, the tag and the value's length.
+fn brief(k: &Kept) -> Vec<(u64, Vec<u8>, u8, usize)> {
+    k.iter()
+        .map(|((tree, key), (tag, value))| (*tree, key.clone(), *tag, value.len()))
+        .collect()
+}
+
+/// Judges one state: it opens; every entry of every tree, chains read, is what the commits at
+/// or below the frontier write; what was told committed is there, no aborted is; with all of
+/// the unsynced kept, each `off` is there too; each `on` commit at or below `on_seen`, the
+/// newest `on` ts that was visible, is there; and in one state of 20, a commit more, `on`, and
+/// a second open that has it.
+fn judge(
+    files: &Files,
+    all: &BTreeMap<u64, u64>,
+    said: &[(u64, &'static str)],
+    on_seen: u64,
+    all_kept: bool,
+    again: bool,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    let env = Arc::new(disk::<Note>(files));
+    let t = Txns::<Disk, Std>::open(&env, &opts(), 4, 2).map_err(|e| format!("the open: {e}"))?;
+    let f = t.store().report.frontier;
+    // Each `on` commit at or below a `visible_ts` that was noted is there: a reader may have
+    // told somebody of it (C-T0 §3.1 step 3, §3.5). An `off` commit is visible before it is
+    // written, and may be lost by the power cut.
+    if f < on_seen {
+        return Err(format!(
+            "{on_seen}, an on commit, was visible, and the frontier is {f}"
+        ));
+    }
+    let have = entries(&t).map_err(|e| format!("the trees: {e}"))?;
+    let want = model(all, f);
+    if have != want {
+        return Err(format!(
+            "not the state at {f}: {:?} for {:?}",
+            brief(&have),
+            brief(&want)
+        ));
+    }
+    let there = |n: u64| all.iter().any(|(ts, k)| *k == rows_of(n) && *ts <= f);
+    for (n, word) in said {
+        let wrong = match *word {
+            "committed" => !there(*n),
+            "aborted" => there(*n),
+            "off" => all_kept && !there(*n),
+            _ => false,
+        };
+        if wrong {
+            return Err(format!("{n} was told {word}, and the frontier is {f}"));
+        }
+    }
+    if t.store().report.meta.t < 2 && f >= 2 {
+        counts.part += 1;
+    }
+    if again {
+        // One commit more, told committed with `on`; then the process dies, and the next open
+        // has it.
+        let k = 10 + (counts.again % 40) as u64;
+        let mut s = t.session().map_err(|e| format!("a session: {e}"))?;
+        let txn = begin(&t, &mut s, k).map_err(|e| format!("the begin: {e}"))?;
+        let ts = match txn.commit(CommitMode::On) {
+            Ok(Some(ts)) => ts,
+            other => return Err(format!("the commit more: {other:?}")),
+        };
+        let mut all = all.clone();
+        all.insert(ts, k);
+        let files = env.now_there();
+        drop(s);
+        drop(t);
+        let again = Arc::new(disk::<Note>(&files));
+        let t = Txns::<Disk, Std>::open(&again, &opts(), 4, 2)
+            .map_err(|e| format!("the second open: {e}"))?;
+        let f = t.store().report.frontier;
+        if f < ts {
+            return Err(format!(
+                "the second open lost the commit at {ts}: frontier {f}"
+            ));
+        }
+        let have = entries(&t).map_err(|e| format!("the trees, again: {e}"))?;
+        let want = model(&all, f);
+        if have != want {
+            return Err(format!(
+                "the second open is not the state at {f}: {:?} for {:?}",
+                brief(&have),
+                brief(&want)
+            ));
+        }
+        counts.again += 1;
+    }
+    Ok(())
+}
+
+/// Judges every cut of one log after the open, at every state the disk allows there, against
+/// the plain model: the one rule. `a_is_off` says whether A commits `off` in this log. Where more than 7 operations are loose the states are
+/// `Crash::subsets`', elsewhere `Crash::choices`'. A failure comes back with the log's
+/// operations up to its cut, beside the keep.
+fn sweep_of(ops: &[Did], a_is_off: bool) -> Result<Counts, String> {
+    let from = ops
+        .iter()
+        .position(|o| *o == Did::Note(Note::Opened))
+        .ok_or("the log has no Opened")?;
+    let all: BTreeMap<u64, u64> = ops
+        .iter()
+        .filter_map(|o| {
+            if let Did::Note(Note::Stamped(n, ts)) = o {
+                Some((*ts, *n))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let wal: BTreeSet<usize> = ops
+        .iter()
+        .filter_map(|o| match o {
+            Did::Create(name, id) if name.starts_with("wal-") => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut crash = Crash::default();
+    let (mut said, mut seen) = (Vec::new(), 0u64);
+    // The ts of A if it commits `off`, once it has one.
+    let mut off = None;
+    // The WAL writes that are loose, in their order, as the disk has them: A's record, then
+    // B's, then whatever else; a sync of the file settles them.
+    let mut loose: Vec<(usize, u64, usize)> = Vec::new();
+    let mut writes = 0usize;
+    let (mut b_durable, mut b_told) = (false, false);
+    let mut counts = Counts::default();
+    for (i, op) in ops.iter().enumerate() {
+        let was = crash.loose();
+        match op {
+            Did::Write(id, off, bytes) if wal.contains(id) => {
+                loose.push((*id, *off, bytes.len()));
+                writes += usize::from(i >= from);
+            }
+            Did::SyncData(id, _) | Did::SyncAll(id, _) => {
+                loose.retain(|(file, ..)| file != id);
+                // A sync of the WAL's file settles every record written before it: B's is the second.
+                if writes >= 2 {
+                    b_durable = true;
+                }
+            }
+            _ => {}
+        }
+        crash.step(op);
+        match op {
+            Did::Note(Note::Said(n, word)) => said.push((*n, *word)),
+            Did::Note(Note::Seen(v)) => seen = seen.max(*v),
+            Did::Note(Note::Stamped(k, ts)) if *k == rows_of(A) && a_is_off => off = Some(*ts),
+            _ => {}
+        }
+        if *op == Did::Note(Note::Said(B, "committed")) {
+            b_told = true;
+        }
+        // The disk's own notes of a call's beginning are no cut of their own: the call is.
+        let begun = matches!(op, Did::Note(Note::Began(_)));
+        if i < from || begun || !(op.acts() || matches!(op, Did::Note(_))) {
+            continue;
+        }
+        if b_durable && !b_told {
+            counts.before_ack += 1;
+        }
+        let fresh = crash.loose() > was;
+        let keeps = if crash.loose() > 7 {
+            crash.subsets()
+        } else {
+            crash.choices(fresh)
+        };
+        for keep in keeps {
+            match keep {
+                Keep::These(_) => counts.sets += 1,
+                Keep::AllTorn(_) | Keep::OnlyTorn(_) => counts.torn += 1,
+                Keep::AllHead(..) | Keep::OnlyHead(..) => counts.heads += 1,
+                Keep::Random { .. } => counts.random += 1,
+                _ => counts.plain += 1,
+            }
+            // A's record whole and B's cut behind its header, both unsynced: B's write is the
+            // second loose one, and the head keeps its first sector and no more.
+            if let Keep::AllHead(j, s) | Keep::OnlyHead(j, s) = keep
+                && let Some(&(_, off, len)) = loose.get(j)
+                && loose.len() == 2
+                && j == 1
+                && len > 512
+            {
+                let kept = head(off, len, s);
+                if kept >= 57 && kept < len && matches!(keep, Keep::AllHead(..)) {
+                    counts.head += 1;
+                }
+            }
+            let all_kept = matches!(keep, Keep::All)
+                || matches!(keep, Keep::These(m) if m == (1u64 << crash.loose()) - 1);
+            let every = counts.plain + counts.sets + counts.torn + counts.heads + counts.random;
+            let on_seen = all
+                .iter()
+                .filter(|(ts, _)| **ts <= seen && Some(**ts) != off)
+                .map(|(ts, _)| *ts)
+                .max()
+                .unwrap_or(0);
+            let judged = judge(
+                &crash.files(keep),
+                &all,
+                &said,
+                on_seen,
+                all_kept,
+                every % 20 == 0,
+                &mut counts,
+            );
+            if let Err(e) = judged {
+                return Err(format!(
+                    "op {i}, {keep:?} ({} loose): {e}\nthe log up to the cut:\n{}\nand the next 12 operations:\n{}",
+                    crash.loose(),
+                    print_ops(&ops[..=i]),
+                    print_ops(
+                        ops.get(i + 1..)
+                            .map_or(&[], |rest| &rest[..rest.len().min(12)])
+                    )
+                ));
+            }
+        }
+    }
+    Ok(counts)
+}
+
+/// The 13 places of the crash tests.
+const STEPS: [At; 13] = [
+    At::Begun,
+    At::Admitted,
+    At::Stamped(2),
+    At::Applying(0),
+    At::Applying(1),
+    At::Applying(2),
+    At::Applied,
+    At::Synced,
+    At::Done,
+    At::Told,
+    At::Visible,
+    At::Ended,
+    At::Purged,
+];
+
+/// The 40 runs: at each of the 13 places nothing (at `Begun` alone), a whole checkpoint, a whole
+/// commit B, and both; each judged at every cut, on four threads. Answers what they counted.
+fn every(mode: CommitMode) -> (Counts, Reached, Duration) {
+    let jobs: Vec<(At, Beside)> = STEPS
+        .iter()
+        .flat_map(|s| {
+            [Beside::Nothing, Beside::Image, Beside::Commit, Beside::Both].map(|w| (*s, w))
+        })
+        .filter(|(s, w)| *w != Beside::Nothing || *s == At::Begun)
+        .collect();
+    assert_eq!(jobs.len(), 40);
+    let next = AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(Vec::new());
+    let begun = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some((place, what)) = jobs.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let run = beside(*place, *what, mode, None);
+                    // B at A's Begun is the lower ts; from A's stamp on it is the higher.
+                    let told_committed = matches!(
+                        (ts_of(&run.a), run.b.as_ref().and_then(ts_of)),
+                        (Some(2), None) | (Some(2), Some(3)) | (Some(3), Some(2))
+                    );
+                    if !told_committed || run.image.as_ref().is_some_and(|r| r.is_err()) {
+                        eprintln!(
+                            "at {place:?} {what:?}: A {:?}, B {:?}, checkpoint {:?}",
+                            run.a, run.b, run.image
+                        );
+                        panic!("a commit or the checkpoint failed at {place:?} {what:?}");
+                    }
+                    let counted = match sweep_of(&run.ops, mode == CommitMode::Off) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("at {place:?} {what:?}, {mode:?}: {e}");
+                            panic!("the judge at {place:?} {what:?}");
+                        }
+                    };
+                    out.lock().unwrap().push((counted, run.reached));
+                }
+            });
+        }
+    });
+    let time = begun.elapsed();
+    let mut total = Counts::default();
+    let mut reached = Reached::default();
+    for (c, r) in out.into_inner().unwrap() {
+        total.plain += c.plain;
+        total.sets += c.sets;
+        total.torn += c.torn;
+        total.heads += c.heads;
+        total.random += c.random;
+        total.before_ack += c.before_ack;
+        total.head += c.head;
+        total.part += c.part;
+        total.again += c.again;
+        reached.image_part += r.image_part;
+        reached.b_durable_a_unapplied += r.b_durable_a_unapplied;
+    }
+    (total, reached, time)
+}
+
+/// Runs `body` on a thread of its own and fails, naming `what`, if it has not returned in
+/// `limit`: a hang is a failure with a name.
+fn within<T: Send + 'static>(
+    what: &'static str,
+    limit: Duration,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (to, from) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = to.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)));
+    });
+    match from.recv_timeout(limit) {
+        Ok(Ok(back)) => back,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!("{what}: its thread did not return in {limit:?}"),
+    }
+}
+
+/// Two sessions commit at once beside a checkpoint, the power goes at any call, and the rule
+/// holds (the one rule; mutants ACK-NO-SYNC, DONE-BEFORE-SYNC, APPLIED-OWN-TS, DONE-BEFORE-APPLY,
+/// OFF-NOT-WRITTEN, MODE-SWAPPED, APPLY-SKIPS-LAST, APPLY-WRONG-TAG). Commit A stops at each of
+/// the 13 places; there, nothing, a whole checkpoint, a whole commit B on another thread, or
+/// both: 40 runs for `on` and 40 for `off`, on real threads, where no sleep decides anything.
+/// Every cut of each log is judged at every state the disk allows. No call fails here, so every
+/// commit is told committed and every checkpoint succeeds. Reached, and asserted: an image that
+/// holds a part of A above its `T`; B durable and A not applied; a cut between B's sync and its
+/// ack; and A's record whole with B's cut behind its header, both unsynced.
+#[test]
+fn t_power_cut_at_every_call() {
+    let (on, off) = (
+        within(
+            "t_power_cut_at_every_call, on",
+            Duration::from_secs(600),
+            || every(CommitMode::On),
+        ),
+        within(
+            "t_power_cut_at_every_call, off",
+            Duration::from_secs(600),
+            || every(CommitMode::Off),
+        ),
+    );
+    for (mode, (c, r, time)) in [(CommitMode::On, on), (CommitMode::Off, off)] {
+        let states = c.plain + c.sets + c.torn + c.heads + c.random;
+        println!(
+            "t_power_cut_at_every_call, {mode:?}: {states} states in {time:?} (plain {}, sets {}, torn {}, heads {}, random {}); cuts between B's sync and its ack {}; B cut behind its header with A lost {}; images with a part of A above their T {}; second opens {}; reached in the runs: an image with a part of A {}, B durable and A unapplied {}",
+            c.plain,
+            c.sets,
+            c.torn,
+            c.heads,
+            c.random,
+            c.before_ack,
+            c.head,
+            c.part,
+            c.again,
+            r.image_part,
+            r.b_durable_a_unapplied
+        );
+        assert!(
+            c.head > 0,
+            "{mode:?}: A's record whole and B's cut behind its header, both unsynced, was never judged"
+        );
+        assert!(
+            c.before_ack > 0,
+            "{mode:?}: no cut between B's sync and its ack"
+        );
+        assert!(c.again > 0, "{mode:?}: no second open");
+        assert!(
+            r.image_part > 0,
+            "{mode:?}: no image with a part of A above its T"
+        );
+        assert!(
+            r.b_durable_a_unapplied > 0,
+            "{mode:?}: B was never durable while A was unapplied"
+        );
+    }
+}
+
+/// The same, with call `n` of the environment failing for every `n` of each arrangement, in
+/// three arrangements: (`Applying(1)`, both), (`Begun`, B) and (`Begun`, checkpoint). Every cut
+/// of each log is judged. What was said is counted: committed, aborted and unknown all occur
+/// (mutants APPLY-ERROR-ABORTS, PHASE-LATE). A commit told unknown leaves the store marked. In
+/// phase `Sent` the store has stopped: no call that acts begins after the mark (the disk notes
+/// each beginning with whether the store had stopped then).
+#[test]
+fn t_power_cut_after_a_failed_call() {
+    within(
+        "t_power_cut_after_a_failed_call",
+        Duration::from_secs(1500),
+        || {
+            let arrangements = [
+                (At::Applying(1), Beside::Both),
+                (At::Begun, Beside::Commit),
+                (At::Begun, Beside::Image),
+            ];
+            // What each arrangement does when no call fails: how many calls it makes, and that
+            // its commits are told committed and its checkpoint succeeds.
+            let jobs: Vec<(At, Beside, usize)> = arrangements
+                .iter()
+                .flat_map(|(place, what)| {
+                    let run = beside(*place, *what, CommitMode::On, None);
+                    assert!(
+                        matches!(
+                            (ts_of(&run.a), run.b.as_ref().and_then(ts_of)),
+                            (Some(2), None) | (Some(2), Some(3)) | (Some(3), Some(2))
+                        ),
+                        "{place:?} {what:?}: A {:?}, B {:?}",
+                        run.a,
+                        run.b
+                    );
+                    if matches!(what, Beside::Image | Beside::Both) {
+                        assert!(run.image.as_ref().is_some_and(|r| r.is_ok()), "{place:?}");
+                    }
+                    (0..run.calls).map(move |n| (*place, *what, n))
+                })
+                .collect();
+            let next = AtomicUsize::new(0);
+            let out = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while let Some((place, what, n)) =
+                            jobs.get(next.fetch_add(1, Ordering::SeqCst))
+                        {
+                            let run = beside(*place, *what, CommitMode::On, Some(*n));
+                            let counted = match sweep_of(&run.ops, false) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("at {place:?} {what:?}, call {n}: {e}");
+                                    panic!("the judge at {place:?} {what:?}, call {n}");
+                                }
+                            };
+                            out.lock().unwrap().push((run, counted));
+                        }
+                    });
+                }
+            });
+            let (mut said, mut states, mut after_mark, mut runs, mut failed) =
+                (BTreeMap::new(), 0, 0, 0, 0);
+            for (run, counted) in out.into_inner().unwrap() {
+                runs += 1;
+                states +=
+                    counted.plain + counted.sets + counted.torn + counted.heads + counted.random;
+                failed += usize::from(run.failed);
+                let mut unknown = false;
+                for (_, word) in &run.said {
+                    *said.entry(*word).or_insert(0usize) += 1;
+                    unknown |= *word == "unknown";
+                }
+                // A commit told unknown: the store has stopped.
+                if unknown {
+                    assert!(
+                        run.marked,
+                        "told unknown with the store alive: {:?}",
+                        run.said
+                    );
+                }
+                // No call that acts begins after the mark.
+                after_mark += run
+                    .ops
+                    .iter()
+                    .filter(|op| **op == Did::Note(Note::Began(true)))
+                    .count();
+            }
+            println!(
+                "t_power_cut_after_a_failed_call: {runs} runs with a failing call ({failed} of them failed a call), {states} states; said {said:?}; calls that began after the mark: {after_mark}"
+            );
+            assert!(
+                said.get("committed").is_some_and(|n| *n > 0),
+                "nobody was told committed"
+            );
+            assert!(
+                said.get("aborted").is_some_and(|n| *n > 0),
+                "nobody was told aborted"
+            );
+            assert!(
+                said.get("unknown").is_some_and(|n| *n > 0),
+                "nobody was told unknown"
+            );
+            assert_eq!(after_mark, 0, "calls that began after the mark");
+        },
+    );
+}
+
+/// Two sessions with two commits each and a checkpoint, under the harness at PCT (1,000
+/// executions, depth 3): each log that differs from the earlier ones in its calls and notes is
+/// judged at every cut, as the real threads' logs are. How many differ is printed: in a first
+/// try 40 schedules gave 4, so this is the lesser half of the evidence.
+fn under_the_harness<H: Harness>(logs: &Arc<std::sync::Mutex<Logs>>) -> Said {
+    let env = Arc::new(disk::<Note>(base()));
+    let t = Txns::<Disk, H>::open(&env, &opts(), 4, 3).map_err(text)?;
+    env.note(Note::Opened);
+    {
+        let env = Arc::clone(&env);
+        *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+            if let At::Stamped(ts) = at {
+                env.note(Note::Stamped(rows_of(n), ts));
+            }
+        }));
+    }
+    let one = || {
+        let (t, env) = (Arc::clone(&t), Arc::clone(&env));
+        H::spawn(move || -> Result<(), String> {
+            let mut s = t.session().map_err(text)?;
+            for _ in 0..2 {
+                let mut txn = t.begin(&mut s, limits(), &mem(), &mem()).map_err(text)?;
+                for (tree, key, value) in rows(rows_of(txn.id.n)) {
+                    txn.writes
+                        .change(tree, &key, Write::command(1), change(&value))
+                        .map_err(text)?;
+                }
+                let n = txn.id.n;
+                let answer = txn.commit(CommitMode::On);
+                tell(&env, n, CommitMode::On, &answer);
+                answer.map_err(text)?.ok_or("no ts")?;
+            }
+            Ok(())
+        })
+    };
+    let image = {
+        let t = Arc::clone(&t);
+        H::spawn(move || {
+            t.store()
+                .checkpointer
+                .checkpoint()
+                .map(|_| ())
+                .map_err(text)
+        })
+    };
+    let (a, b, c) = (one(), one(), image);
+    H::join(a)?.map_err(text)?;
+    H::join(b)?.map_err(text)?;
+    H::join(c).map_err(text)??;
+    *t.hook.lock().unwrap() = None;
+    let ops = env.ops();
+    let at = ops
+        .iter()
+        .position(|o| *o == Did::Note(Note::Opened))
+        .ok_or("no Opened")?;
+    logs.lock().unwrap().add(&ops[..=at], &ops[at + 1..]);
+    Ok(())
+}
+
+/// The logs of the harness's executions, kept once each. The calls before the open's note are
+/// the same in every execution, the restore of the store and the open; the rest is what the
+/// schedule made, and a log differs from another only there.
+#[derive(Default)]
+struct Logs {
+    /// The calls up to and including the `Opened` note, once.
+    prefix: Option<Vec<Did>>,
+    /// Each distinct rest, in the order met.
+    suffixes: Vec<Vec<Did>>,
+    /// The executions.
+    logs: usize,
+}
+
+impl Logs {
+    fn add(&mut self, prefix: &[Did], suffix: &[Did]) {
+        self.logs += 1;
+        match &self.prefix {
+            Some(kept) if kept != prefix => panic!("the open's calls differ between executions"),
+            None => self.prefix = Some(prefix.to_vec()),
+            Some(_) => {}
+        }
+        if !self.suffixes.iter().any(|kept| kept == suffix) {
+            self.suffixes.push(suffix.to_vec());
+        }
+    }
+
+    /// The `n`-th distinct log, whole.
+    fn log(&self, n: usize) -> Vec<Did> {
+        let mut ops = self.prefix.clone().unwrap_or_default();
+        ops.extend_from_slice(&self.suffixes[n]);
+        ops
+    }
+}
+
+#[test]
+fn t_power_cut_under_the_harness() {
+    let kept: Arc<std::sync::Mutex<Logs>> = Arc::default();
+    let report = {
+        let kept = Arc::clone(&kept);
+        check(PCT, move || under_the_harness::<Shuttle>(&kept))
+            .unwrap_or_else(|f| panic!("t_power_cut_under_the_harness: {f}"))
+    };
+    let kept = kept.lock().unwrap();
+    let distinct = kept.suffixes.len();
+    let next = AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for n in next.fetch_add(1, Ordering::SeqCst)..distinct {
+                    match sweep_of(&kept.log(n), false) {
+                        Ok(c) => out.lock().unwrap().push(c),
+                        Err(e) => {
+                            eprintln!("under the harness, log {n}: {e}");
+                            panic!("the judge under the harness");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut total = Counts::default();
+    for c in out.into_inner().unwrap() {
+        total.plain += c.plain;
+        total.sets += c.sets;
+        total.torn += c.torn;
+        total.heads += c.heads;
+        total.random += c.random;
+    }
+    let states = total.plain + total.sets + total.torn + total.heads + total.random;
+    println!(
+        "t_power_cut_under_the_harness: {} executions, {} logs of which {} differ, {states} states judged (plain {}, sets {}, torn {}, heads {}, random {})",
+        report.executions,
+        kept.logs,
+        distinct,
+        total.plain,
+        total.sets,
+        total.torn,
+        total.heads,
+        total.random
+    );
+    assert!(distinct >= 2, "every schedule made the same log");
+}
+
+/// The counters of the lock table on this thread (card B-1c-B, I-RELEASE-O1): how many times a
+/// partition's mutex was taken, and how many keys' holders were visited by a purge.
+fn partitions() -> usize {
+    crate::row_locks::PARTITIONS.with(|c| c.get())
+}
+
+fn visits() -> usize {
+    crate::row_locks::VISITS.with(|c| c.get())
+}
+
+/// A commit with one lock and one with 1,000 (I-RELEASE-O1; mutant RELEASE-OKEYS: the purge
+/// before the end): between `Visible` and `Ended` the lock table's two counters stand still,
+/// and at `Purged` they have moved, by the locks there are.
+#[test]
+fn t_release_o1_counter() {
+    done(in_time(
+        "t_release_o1_counter",
+        || -> Result<(), TxnError> {
+            let env = Arc::new(MemEnv::new(7));
+            let t = two_trees::<MemEnv, Std>(&env, 4, 2).unwrap();
+            for locks in [1usize, 1000] {
+                let mut s = t.session()?;
+                let mut txn = t.begin(&mut s, limits(), &mem(), &mem())?;
+                for i in 0..locks {
+                    let key = format!("k{i}");
+                    put(
+                        &mut txn,
+                        1,
+                        key.as_bytes(),
+                        Change::Write {
+                            value: b"v",
+                            key_changed: false,
+                        },
+                    )?;
+                }
+                let a_n = txn.id.n;
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                {
+                    let seen = Arc::clone(&seen);
+                    *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+                        if n == a_n && matches!(at, At::Visible | At::Ended | At::Purged) {
+                            seen.lock().unwrap().push((at, partitions(), visits()));
+                        }
+                    }));
+                }
+                let answer = txn.commit(CommitMode::On);
+                *t.hook.lock().unwrap() = None;
+                assert_eq!(answer, Ok(Some(1 + a_n)), "{locks} locks");
+                let seen = seen.lock().unwrap();
+                let at = |want: At| {
+                    seen.iter()
+                        .find(|(at, ..)| *at == want)
+                        .copied()
+                        .unwrap_or_else(|| panic!("{locks} locks: {want:?} was not reached"))
+                };
+                let (p_v, s_v) = (at(At::Visible).1, at(At::Visible).2);
+                let (p_e, s_e) = (at(At::Ended).1, at(At::Ended).2);
+                let (p_p, s_p) = (at(At::Purged).1, at(At::Purged).2);
+                // The end is one bump and one walk over the waiters: nothing of the table moves.
+                assert_eq!(
+                    (p_v, s_v),
+                    (p_e, s_e),
+                    "{locks} locks: the end touched the table"
+                );
+                // The purge takes each key's partition once and visits each key once.
+                assert_eq!(
+                    (p_p - p_e, s_p - s_e),
+                    (locks, locks),
+                    "{locks} locks: the purge"
+                );
+            }
+            Ok(())
+        },
+    ));
+}
+
+/// 1,000 commits and no checkpoint: the WAL's section forgets each commit as it is told
+/// (C-12; mutants M-STALE, NEVER-TOLD). `Snapshot::above` is 0 after each commit, and with two
+/// sessions committing beside each other at most the number of commits that are open.
+#[test]
+fn t_the_section_forgets() {
+    done(in_time(
+        "t_the_section_forgets",
+        || -> Result<(), TxnError> {
+            let env = Arc::new(MemEnv::new(7));
+            let t = two_trees::<MemEnv, Std>(&env, 4, 2).unwrap();
+            let wal = t.store().checkpointer.side();
+            let mut s = t.session()?;
+            for k in 2..1002u64 {
+                let txn = begin(&t, &mut s, k)?;
+                txn.commit(CommitMode::On).unwrap();
+                assert_eq!(
+                    wal.writer().snapshot().unwrap().above,
+                    0,
+                    "after commit {k}"
+                );
+            }
+            // Two sessions, each committing 200 times beside the other: at most two commits are
+            // open at once, so the section keeps at most two.
+            let most = Arc::new(AtomicUsize::new(0));
+            let run = |first: u64| {
+                let t = Arc::clone(&t);
+                let most = Arc::clone(&most);
+                std::thread::spawn(move || -> Result<(), TxnError> {
+                    let mut s = t.session()?;
+                    for k in first..first + 200 {
+                        let txn = begin_unlocked(&t, &mut s, k)?;
+                        txn.commit(CommitMode::On).unwrap();
+                        let above = t
+                            .store()
+                            .checkpointer
+                            .side()
+                            .writer()
+                            .snapshot()
+                            .unwrap()
+                            .above;
+                        most.fetch_max(above, Ordering::SeqCst);
+                        assert!(above <= 2, "{above} commits kept by the section");
+                    }
+                    Ok(())
+                })
+            };
+            let (a, b) = (run(2000), run(3000));
+            a.join().unwrap()?;
+            b.join().unwrap()?;
+            println!(
+                "t_the_section_forgets: at most {} commits kept by the section with two sessions",
+                most.load(Ordering::SeqCst)
+            );
+            assert_eq!(wal.writer().snapshot().unwrap().above, 0);
+            Ok(())
+        },
+    ));
+}
+
+/// One commit's room is all the buffer has left (a filler holds the rest), and commits still
+/// return (I-COMMIT-ROOM; mutants ROOM-ACROSS-WAIT, ROOM-TWICE). (a) A stands at `Begun`, where
+/// step 0's waits would be, until B has ended; (b) A and B commit at once. Under the harness at
+/// PCT, and 200 rounds on real threads.
+fn commit_room<H: Harness + Primitives>(wait: bool, rounds: usize) -> Result<(), String> {
+    for _ in 0..rounds {
+        let env = Arc::new(MemEnv::new(7));
+        let t = two_trees::<MemEnv, H>(&env, 4, 2).map_err(text)?;
+        let wal = t.store().checkpointer.side();
+        let len_a = {
+            let mut s = t.session().map_err(text)?;
+            let txn = begin_unlocked::<MemEnv, H>(&t, &mut s, 2).map_err(text)?;
+            txn.writes.record_len()
+        };
+        // The filler leaves room for one record the size of a commit's, and no more.
+        let w_buf = u64::from(SEG) / 4 + 57;
+        let len_f = w_buf - len_a - 115 - 1;
+        let bytes = vec![0u8; usize::try_from(len_f - 62).unwrap()];
+        let filler = wal
+            .admit(&Record {
+                txn: TxnId {
+                    boot: t.store().report.boot,
+                    n: 999,
+                },
+                body: Body::Commit {
+                    commit_ts: 1,
+                    ops: vec![Op::Ddl { bytes: &bytes }],
+                },
+            })
+            .map_err(text)?;
+        let b_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if wait {
+            let b_ended = Arc::clone(&b_ended);
+            *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+                // A (n 1) at Begun waits until B (n 2) has ended: a step 0 that waits.
+                if n == 1 && at == At::Begun {
+                    while !b_ended.load(Ordering::SeqCst) {
+                        yield_now::<H>();
+                    }
+                }
+            }));
+        }
+        let b = {
+            let t = Arc::clone(&t);
+            let b_ended = Arc::clone(&b_ended);
+            H::spawn(move || -> Result<Option<u64>, String> {
+                let mut s = t.session().map_err(text)?;
+                let txn = begin_unlocked::<MemEnv, H>(&t, &mut s, 4).map_err(text)?;
+                let answer = txn.commit(CommitMode::On).map_err(text)?;
+                b_ended.store(true, Ordering::SeqCst);
+                Ok(answer)
+            })
+        };
+        let a = {
+            let t = Arc::clone(&t);
+            H::spawn(move || -> Result<Option<u64>, String> {
+                let mut s = t.session().map_err(text)?;
+                let txn = begin_unlocked::<MemEnv, H>(&t, &mut s, 2).map_err(text)?;
+                txn.commit(CommitMode::On).map_err(text)
+            })
+        };
+        let (a, b) = (H::join(a).map_err(text)??, H::join(b).map_err(text)??);
+        *t.hook.lock().unwrap() = None;
+        drop(filler);
+        if a.is_none() || b.is_none() {
+            return Err("a commit got no ts".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn t_commit_room() {
+    run(
+        "t_commit_room, a step 0 that waits, under the harness",
+        PCT,
+        || commit_room::<Shuttle>(true, 1),
+    );
+    run("t_commit_room, at once, under the harness", PCT, || {
+        commit_room::<Shuttle>(false, 1)
+    });
+    done(in_time(
+        "t_commit_room, real threads",
+        || -> Result<(), TxnError> {
+            commit_room::<Std>(true, 60).map_err(said)?;
+            commit_room::<Std>(false, 60).map_err(said)?;
+            Ok(())
+        },
+    ));
+}
+
+/// A, the lower, stops at `Applying(1)` until B sleeps for its visibility (B-1c-A's count of
+/// sleeps) or has ended; A goes on; after B's return a snapshot at once reads B (I-ACK; mutant
+/// ACK-BEFORE-VISIBLE: B is told committed before it is visible). `rounds` rounds on one store.
+fn ack_after_visible<H: Harness + Primitives>(rounds: usize) -> Result<(), String> {
+    let env = Arc::new(MemEnv::new(7));
+    let t = two_trees::<MemEnv, H>(&env, 4, 2).map_err(text)?;
+    for _ in 0..rounds {
+        let mut sa = t.session().map_err(text)?;
+        let sb = t.session().map_err(text)?;
+        let b_slot = sb.slot();
+        let slept = t.waits.slept(b_slot);
+        // B's owner, once B has begun: the session's owner before that is its last one, ended.
+        let b_owner: Arc<std::sync::OnceLock<Arc<Owner<H>>>> = Arc::default();
+        let txn = begin::<MemEnv, H>(&t, &mut sa, 2).map_err(text)?;
+        let a_n = txn.id.n;
+        {
+            let (waits, b_owner) = (Arc::clone(&t.waits), Arc::clone(&b_owner));
+            *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+                if n == a_n && at == At::Applying(1) {
+                    while waits.slept(b_slot) == slept
+                        && b_owner.get().is_none_or(|owner| !owner.has_ended())
+                    {
+                        yield_now::<H>();
+                    }
+                }
+            }));
+        }
+        // A is the lower: B does not append before A has its ts.
+        let a_owner = Arc::clone(txn.session.owner());
+        let b = {
+            let (t, b_owner, a_owner) =
+                (Arc::clone(&t), Arc::clone(&b_owner), Arc::clone(&a_owner));
+            H::spawn(move || -> Result<u64, String> {
+                while a_owner.commit_ts().is_none() {
+                    yield_now::<H>();
+                }
+                let mut sb = sb;
+                let txn = begin_unlocked::<MemEnv, H>(&t, &mut sb, 3).map_err(text)?;
+                let _ = b_owner.set(Arc::clone(txn.session.owner()));
+                let ts_b = txn
+                    .commit(CommitMode::On)
+                    .map_err(text)?
+                    .ok_or("B got no ts")?;
+                // A snapshot at once reads B.
+                let snap = t.timeline().snapshot().map_err(text)?;
+                if snap.ts() < ts_b {
+                    return Err(format!(
+                        "B was told committed at {ts_b} with visible_ts {}",
+                        snap.ts()
+                    ));
+                }
+                let tree = t
+                    .store()
+                    .directory
+                    .tree(1)
+                    .map_err(text)?
+                    .ok_or("no tree")?;
+                let got = LiveTree::new(&t.store().pool, &tree)
+                    .get(&entry_key(b"a", ts_b))
+                    .map_err(text)?;
+                match got {
+                    Rooted::Live(Some(_)) => Ok(ts_b),
+                    Rooted::Live(None) => Err("the snapshot does not read B".into()),
+                    Rooted::Gone => Err("tree 1 is gone".into()),
+                }
+            })
+        };
+        let ts_a = txn
+            .commit(CommitMode::On)
+            .map_err(text)?
+            .ok_or("A got no ts")?;
+        *t.hook.lock().unwrap() = None;
+        let ts_b = H::join(b).map_err(text)??;
+        if ts_a >= ts_b {
+            return Err(format!("A, the lower, got {ts_a} and B {ts_b}"));
+        }
+        if t.waits.slept(b_slot) == slept {
+            return Err("B did not sleep for its visibility".into());
+        }
+    }
+    Ok(())
+}
+
+/// `t_ack_after_visible`: at PCT under the harness, and 1,000 rounds on real threads.
+#[test]
+fn t_ack_after_visible() {
+    run("t_ack_after_visible, under the harness", PCT, || {
+        ack_after_visible::<Shuttle>(1)
+    });
+    done(in_time(
+        "t_ack_after_visible, real threads",
+        || -> Result<(), TxnError> {
+            ack_after_visible::<Std>(1000).map_err(said)?;
+            Ok(())
+        },
+    ));
+}
+
+/// The same arrangement, with B holding a lock of its own: while B sleeps for its visibility, a
+/// NOWAIT acquire of B's key gets 55P03, and one that waits is granted only with `visible_ts`
+/// at or above B's ts (C-T0 §3.3 "When"; mutants RELEASE-BEFORE-VISIBLE, END-BEFORE-MARK).
+fn release_after_visible<E, H>(rounds: usize, env: impl Fn() -> Arc<E>) -> Result<(), String>
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+    H: Harness + Primitives,
+{
+    let env = env();
+    let t = two_trees::<E, H>(&env, 6, 3).map_err(text)?;
+    for _ in 0..rounds {
+        let (mut sa, sb, sc) = (
+            t.session().map_err(text)?,
+            t.session().map_err(text)?,
+            t.session().map_err(text)?,
+        );
+        let b_slot = sb.slot();
+        let slept = t.waits.slept(b_slot);
+        // B's owner, once B has begun: the session's owner before that is its last one, ended.
+        let b_owner: Arc<std::sync::OnceLock<Arc<Owner<H>>>> = Arc::default();
+        // Set once C has looked at B's lock while B slept: until then A stands still, so that
+        // B stays asleep and its lock held for the look.
+        let looked = Arc::new(AtomicBool::new(false));
+        let txn = begin::<E, H>(&t, &mut sa, 2).map_err(text)?;
+        let a_n = txn.id.n;
+        {
+            let looked = Arc::clone(&looked);
+            *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+                if n == a_n && at == At::Applying(1) {
+                    while !looked.load(Ordering::SeqCst) {
+                        yield_now::<H>();
+                    }
+                }
+            }));
+        }
+        // A is the lower: B does not append before A has its ts.
+        let a_owner = Arc::clone(txn.session.owner());
+        let b = {
+            let (t, b_owner, a_owner) =
+                (Arc::clone(&t), Arc::clone(&b_owner), Arc::clone(&a_owner));
+            H::spawn(move || -> Result<u64, String> {
+                while a_owner.commit_ts().is_none() {
+                    yield_now::<H>();
+                }
+                let mut sb = sb;
+                let mut txn = t.begin(&mut sb, limits(), &mem(), &mem()).map_err(text)?;
+                let _ = b_owner.set(Arc::clone(txn.session.owner()));
+                put(
+                    &mut txn,
+                    1,
+                    b"kb",
+                    Change::Write {
+                        value: b"b",
+                        key_changed: false,
+                    },
+                )
+                .map_err(text)?;
+                txn.commit(CommitMode::On)
+                    .map_err(text)?
+                    .ok_or("B got no ts".into())
+            })
+        };
+        let c = {
+            let (t, waits, b_owner, looked) = (
+                Arc::clone(&t),
+                Arc::clone(&t.waits),
+                Arc::clone(&b_owner),
+                Arc::clone(&looked),
+            );
+            let mut sc = sc;
+            H::spawn(move || -> Result<u64, String> {
+                while waits.slept(b_slot) == slept
+                    && b_owner.get().is_none_or(|owner| !owner.has_ended())
+                {
+                    yield_now::<H>();
+                }
+                let mut txn = t.begin(&mut sc, limits(), &mem(), &mem()).map_err(text)?;
+                let want = Want {
+                    tree: 1,
+                    key: b"kb",
+                    mode: RowMode::NoKeyUpdate,
+                    seq: 1,
+                    writes: false,
+                };
+                // B sleeps for its visibility: its lock is held until then.
+                let nowait = txn.locks.acquire(
+                    txn.session,
+                    want,
+                    Otherwise::NoWait,
+                    &mut acquire(None, NEVER),
+                    |_| Ok(()),
+                );
+                looked.store(true, Ordering::SeqCst);
+                if !matches!(nowait, Err(TxnError::LockNotAvailable)) {
+                    return Err(format!(
+                        "B's lock before B is visible: {nowait:?}, visible_ts {}",
+                        t.timeline().visible_ts()
+                    ));
+                }
+                // One that waits is granted only once visible_ts is at or above B's ts.
+                let got = txn.locks.acquire(
+                    txn.session,
+                    want,
+                    Otherwise::Wait,
+                    &mut acquire(None, NEVER),
+                    |_| Ok(()),
+                );
+                let visible = t.timeline().visible_ts();
+                match got {
+                    Ok(Got::Held(_)) => Ok(visible),
+                    other => Err(format!("the waiter: {other:?}")),
+                }
+            })
+        };
+        let ts_a = txn
+            .commit(CommitMode::On)
+            .map_err(text)?
+            .ok_or("A got no ts")?;
+        *t.hook.lock().unwrap() = None;
+        let ts_b = H::join(b).map_err(text)??;
+        let visible = H::join(c).map_err(text)??;
+        if ts_a >= ts_b {
+            return Err(format!("A, the lower, got {ts_a} and B {ts_b}"));
+        }
+        if visible < ts_b {
+            return Err(format!(
+                "the waiter was granted with visible_ts {visible} below B's {ts_b}"
+            ));
+        }
+        if t.waits.slept(b_slot) == slept {
+            return Err("B did not sleep for its visibility".into());
+        }
+    }
+    Ok(())
+}
+
+/// `t_release_after_visible`: at PCT under the harness, and 1,000 rounds on real threads.
+#[test]
+fn t_release_after_visible() {
+    run("t_release_after_visible, under the harness", PCT, || {
+        // C's wait is timed: under the harness it needs the model clock.
+        release_after_visible::<ModelEnv, Shuttle>(1, ModelEnv::new)
+    });
+    done(in_time(
+        "t_release_after_visible, real threads",
+        || -> Result<(), TxnError> {
+            release_after_visible::<MemEnv, Std>(1000, || Arc::new(MemEnv::new(7)))
+                .map_err(said)?;
+            Ok(())
+        },
+    ));
+}
+
+/// A sync that is held inside its call serves every commit written before it: four commits come
+/// to `Applied` and wait for it; let go, and at most two more syncs are made for the four, all
+/// told committed.
+#[test]
+fn t_syncs_are_shared() {
+    done(in_time("t_syncs_are_shared", || -> Result<(), TxnError> {
+        let env = Arc::new(disk::<Note>(base()));
+        let t = Txns::<Disk, Std>::open(&env, &opts(), 8, 4).unwrap();
+        let at_applied = Arc::new(AtomicUsize::new(0));
+        {
+            let at_applied = Arc::clone(&at_applied);
+            *t.hook.lock().unwrap() = Some(Arc::new(move |_, at| {
+                if at == At::Applied {
+                    at_applied.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        // The next `sync_data` is held inside its call until the gate opens.
+        let (go, held) = mpsc::channel();
+        let go = std::sync::Mutex::new(go);
+        env.during(env.next("sync_data", 0), move || {
+            held.recv().unwrap();
+        });
+        let before = env.ops().len();
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let t = Arc::clone(&t);
+                std::thread::spawn(move || -> Result<Option<u64>, String> {
+                    let mut s = t.session().map_err(text)?;
+                    let txn = begin_unlocked(&t, &mut s, 2 + 2 * i).map_err(text)?;
+                    txn.commit(CommitMode::On).map_err(text)
+                })
+            })
+            .collect();
+        // The four come to Applied; none passes its sync while one is held.
+        let begun = Instant::now();
+        while at_applied.load(Ordering::SeqCst) < 4 {
+            if begun.elapsed() > Duration::from_secs(20) {
+                return Err(TxnError::Limits("not all four reached Applied"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The held sync's call is logged once it returns: nothing has synced yet.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !env.ops()[before..]
+                .iter()
+                .any(|op| matches!(op, Did::SyncData(..))),
+            "a sync returned while one was held"
+        );
+        go.lock().unwrap().send(()).unwrap();
+        for thread in threads {
+            let answer = thread.join().unwrap();
+            assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+        }
+        *t.hook.lock().unwrap() = None;
+        let syncs = env.ops()[before..]
+            .iter()
+            .filter(|op| matches!(op, Did::SyncData(..)))
+            .count();
+        println!("t_syncs_are_shared: {syncs} syncs in all for four commits, one of them held");
+        assert!(
+            syncs <= 3,
+            "{syncs} syncs for four commits: the held one and two more"
+        );
+        Ok(())
+    }));
 }

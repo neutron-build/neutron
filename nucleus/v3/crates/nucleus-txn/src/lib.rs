@@ -4,8 +4,11 @@
 //! builds the waits for other transactions, and card B-2b-B the queue of relation and advisory
 //! locks: [`wait`]. Card B-1c-A builds the timeline of a store's commits, [`timeline`]:
 //! timestamps in WAL order, the contiguous visible prefix, `M` for the checkpoints and the
-//! registered snapshots. Card B-1b-A builds the table of row locks, [`row_locks`]. Nothing here
-//! writes to the WAL or to a tree; the tables of relation and advisory locks come with B-2a.
+//! registered snapshots. Card B-1b-A builds the table of row locks, [`row_locks`]. Card B-1c-B
+//! builds the commit path of a small transaction on the store, [`commit`]: the record's room,
+//! the append, the apply, the sync, `done`, the release and the ack, in C-T0 §3.1's order, and
+//! the one rule of what `commit` may answer. The tables of relation and advisory locks come
+//! with B-2a.
 //!
 //! # Invariants this crate owns
 //!
@@ -21,6 +24,11 @@
 //! - **I-LIVE** (§6.3) and **I-FAIL-STOP's part** (S-STORE §9.2): [`wait`].
 //! - **I-HALLOWEEN**, **I-KEY-SIZE**, **I-RECORD-FIT** and **I-WS-SPILL's "or an error"**:
 //!   [`write_set`].
+//! - **C-COMMIT-ORDER** (docs/C-T0-txn-protocol.md §3.1), **I-ACK** (§3.4), **I-DURABLE**
+//!   (S-STORE §12.4's rule of the acks) and **I-RELEASE-O1** (§3.3): [`commit`], with the one
+//!   rule: `commit` answers committed only once the store has acked the record and the commit
+//!   is visible, aborted only if the append was never called, and unknown for every error and
+//!   every panic from the call of the append on, each time with the store stopped.
 //! - **I-LOCK** (§2.2) and **an ended owner is free** (§2.2, §3.3): a look counts only live
 //!   holders, each by one read of its owner's word under the entry's mutex.
 //! - **The wake rule** (§6.3 "The wake generation", §5.5 "Waking", §6.1 "Release"): a live

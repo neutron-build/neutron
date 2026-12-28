@@ -369,6 +369,8 @@ impl<P: Primitives> Tree<P> {
         &'a self,
         waits: &'a Waits<E, P>,
     ) -> Result<crate::wait::Held<'a, E, P, Keys<P>>, TxnError> {
+        #[cfg(test)]
+        PARTITIONS.with(|n| n.set(n.get() + 1));
         waits.hold(&self.keys)
     }
 }
@@ -390,6 +392,18 @@ fn under<E: Env, P: Primitives, T>(
     let done = change(&mut keys, key);
     drop(keys);
     done.map_err(|_| waits.stop())
+}
+
+// For tests (card B-1c-B, I-RELEASE-O1): this thread's two counters of the lock table, how many
+// times it took a partition's mutex and how many keys' holders it visited in a take-out. They
+// are bumped inside the functions that do it, never by a caller, so that a test can read that
+// the end of a transaction touches the table not at all. Plain thread-locals, and not the sync
+// layer's: they add no scheduling point.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many keys' holders a take-out visited.
+    pub(crate) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// For tests (card B-1c-B, F1): where a purge stands in the step that takes a tree out of the
@@ -431,6 +445,8 @@ fn pause(at: Purge) {
 /// alone, since after an end another transaction may have replaced the entry (C-T0 §3.3 "Purge").
 /// `true` if one went.
 fn take_mine<P: Primitives>(keys: &mut Keys<P>, key: &[u8], owner: &Arc<Owner<P>>) -> bool {
+    #[cfg(test)]
+    VISITS.with(|n| n.set(n.get() + 1));
     match keys.get_mut(key) {
         None => false,
         Some(Holders::One(only)) if Arc::ptr_eq(&only.owner, owner) => {
