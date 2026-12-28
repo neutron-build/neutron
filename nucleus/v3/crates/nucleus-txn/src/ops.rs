@@ -1,6 +1,6 @@
 //! The operations of a transaction (card B-1c-C): how one is begun ([`How`]), and what it does
 //! until it commits or rolls back: [`Txn::statement`], [`Txn::get`], [`Txn::scan`],
-//! `write` and `lock`. The commit path is [`crate::commit`]'s; this module owns
+//! [`Txn::write`] and [`Txn::lock`]. The commit path is [`crate::commit`]'s; this module owns
 //! everything before it. Two sessions work on one store through these, at READ COMMITTED and
 //! REPEATABLE READ, and after a power cut what was acked is there and nothing else
 //! (MILESTONE 1: `t_milestone_1`).
@@ -15,7 +15,7 @@
 //! - **K-2: REPEATABLE READ takes its snapshot at the first statement**, READ COMMITTED one for
 //!   each statement, as PostgreSQL does. A [`Statement`] owns its snapshot, and a statement of
 //!   another transaction is refused (K-3).
-//! - **K-5: one function, `Txn::step`, does write and lock for all kinds**, in C-T0 §5.1's
+//! - **K-5: one function, `Txn::step` (in the crate), does write and lock for all kinds**, in C-T0 §5.1's
 //!   order: lock, newest, rule, write set, the holder's data flag.
 //! - **K-7: READ COMMITTED on a row with a version above the statement's snapshot is 0A000**
 //!   until card B-2d builds EvalPlanQual. To overwrite would lose an update, and 40001 would be
@@ -56,7 +56,8 @@
 //! and advisory locks and the GC watermark (B-2a, B-3); a cursor that keeps its leaf (A-4e);
 //! READ ONLY, `SET LOCAL`, clearing a cancel and "COMMIT" answered with "ROLLBACK" (C-5).
 
-mod reads;
+pub(crate) mod reads;
+pub(crate) mod step;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,6 +73,7 @@ use crate::write_set::Limits;
 use crate::{Seq, TxnError};
 
 pub use reads::Scan;
+pub use step::{Done, Locked, Write};
 
 /// The isolation level of a transaction (C-T0 §2.1; K-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

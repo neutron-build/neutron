@@ -16,8 +16,9 @@ use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId, max_record_len};
 use nucleus_store_testkit::disk::{Files, LogEnv};
 use nucleus_txn::TxnError;
-use nucleus_txn::commit::Txns;
-use nucleus_txn::ops::{How, Isolation};
+use nucleus_txn::commit::{Txn, Txns};
+use nucleus_txn::ops::{Done, How, Isolation, Write};
+use nucleus_txn::wait::Session;
 use nucleus_txn::write_set::Limits;
 
 pub type Std = StdPrimitives;
@@ -98,6 +99,16 @@ pub fn how_with(
     }
 }
 
+/// [`how`] on two accounts that the test keeps, to read what they hold.
+pub fn how_on(isolation: Isolation, ws_mem: &Arc<Capped>, lock_mem: &Arc<Capped>) -> How {
+    how_with(
+        isolation,
+        limits(),
+        &(Arc::clone(ws_mem) as Arc<dyn Account>),
+        &(Arc::clone(lock_mem) as Arc<dyn Account>),
+    )
+}
+
 /// [`how`] on two fresh accounts.
 pub fn simple(isolation: Isolation) -> How {
     how(isolation, &mem(), &mem())
@@ -148,9 +159,9 @@ where
     E::File: Send + Sync,
     P: Primitives,
 {
-    let t = Txns::<E, P>::open(env, &opts(), sessions, places).map_err(|e| e.to_string())?;
-    let mut s = t.session().map_err(|e| e.to_string())?;
-    let owner = Arc::clone(s.begin().map_err(|e| e.to_string())?);
+    let t = Txns::<E, P>::open(env, &opts(), sessions, places).map_err(text)?;
+    let mut s = t.session().map_err(text)?;
+    let owner = Arc::clone(s.begin().map_err(text)?);
     let ops = [1, 2]
         .map(|tree_id| Op::CreateTree {
             tree_id,
@@ -165,20 +176,20 @@ where
         },
         body: Body::Commit { commit_ts: 1, ops },
     };
-    let section = t.timeline().section(()).map_err(|e| e.to_string())?;
+    let section = t.timeline().section(()).map_err(text)?;
     let (appended, _ts, section) = wal
-        .append_commit(wal.admit(&rec).map_err(|e| e.to_string())?, section, |s| s.next_ts())
-        .map_err(|e| e.to_string())?;
-    let (ticket, ()) = section.committed(&owner).map_err(|e| e.to_string())?;
+        .append_commit(wal.admit(&rec).map_err(text)?, section, |s| s.next_ts())
+        .map_err(text)?;
+    let (ticket, ()) = section.committed(&owner).map_err(text)?;
     for id in [1, 2] {
         t.store()
             .directory
             .create_tree(&t.store().pool, id, TreeKind::Relation)
-            .map_err(|e| e.to_string())?;
+            .map_err(text)?;
     }
-    wal.commit(appended.end, CommitMode::On).map_err(|e| e.to_string())?;
-    ticket.done(&mut s).map_err(|e| e.to_string())?;
-    s.end().map_err(|e| e.to_string())?;
+    wal.commit(appended.end, CommitMode::On).map_err(text)?;
+    ticket.done(&mut s).map_err(text)?;
+    s.end().map_err(text)?;
     drop(s);
     Ok(t)
 }
@@ -212,6 +223,41 @@ pub fn open_under<P: Primitives>(files: &Files) -> Result<Opened<P>, String> {
     let t = Txns::<Disk, P>::open(&env, &opts(), 4, 2).map_err(|e| e.to_string())?;
     Ok((env, t))
 }
+
+/// A transaction of `session` at the isolation `rr` chooses, begun.
+pub fn begin<'s, E, P>(t: &Arc<Txns<E, P>>, session: &'s mut Session<E, P>, rr: bool) -> Txn<'s, E, P>
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+    P: Primitives,
+{
+    t.begin(session, &simple(isolation(rr))).unwrap()
+}
+
+/// A failure's text.
+pub fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// An autocommit statement of `session`: a transaction at READ COMMITTED that writes `key`
+/// of tree 1 with `write`, and commits.
+pub fn put1<E, P>(t: &Arc<Txns<E, P>>, session: &mut Session<E, P>, key: &[u8], write: Write<'_>)
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+    P: Primitives,
+{
+    let mut x = begin(t, session, false);
+    let st = x.statement().unwrap();
+    assert_eq!(x.write(&st, 1, key, write).unwrap(), Done::Applied);
+    x.commit().unwrap();
+}
+
+/// A plain put of a short value.
+pub const V: Write<'static> = Write::Put {
+    value: b"v",
+    key_changed: false,
+};
 
 /// The error of an answer that had to be one; a failure says what was expected.
 pub fn refused<T>(r: Result<T, TxnError>, what: &str) -> TxnError {

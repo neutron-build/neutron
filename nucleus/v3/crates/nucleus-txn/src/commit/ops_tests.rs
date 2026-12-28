@@ -11,16 +11,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use nucleus_env::MemEnv;
+use nucleus_env::{Env, MemEnv};
 use nucleus_mem::{Account, Capped};
 use nucleus_store::poison::Sqlstate;
+use nucleus_store::sync::Primitives;
 use nucleus_store::wal::writer::CommitMode;
 
 use super::super::{At, CommitError, Txn, Txns};
 use super::{
-    Disk, Note, Std, base, disk, done, how, how_with, in_time, limits, mem, opts, plain, put, text,
+    Disk, Note, Std, Tight, base, disk, done, how, how_with, in_time, limits, mem, opts, plain,
+    put, text, two_trees,
 };
 use crate::TxnError;
+use crate::ops::{How, Isolation, Write};
+use crate::row_locks::Otherwise;
+use crate::wait::Session;
 use crate::write_set::Change;
 
 /// The store is opened again from what the disk holds, as a process after a power cut: the
@@ -295,4 +300,419 @@ fn callers_page() -> Result<(), String> {
     drop(s);
     drop(t);
     reopen(&env).map(|_| ())
+}
+
+/// An account that counts what it is charged, and refuses every charge once told to: the
+/// commit path's `Tight`. Both accounts of a transaction of these tests are one, so that what
+/// is charged is read at any moment.
+type Meter = Arc<Tight>;
+
+fn meter() -> Meter {
+    Arc::new(Tight {
+        used: std::sync::atomic::AtomicUsize::new(0),
+        refuse: AtomicBool::new(false),
+    })
+}
+
+/// A commit of one row through the crate's own helpers: what a test puts into the store.
+fn commit_put<E, P>(
+    t: &Arc<Txns<E, P>>,
+    s: &mut Session<E, P>,
+    tree: u64,
+    key: &[u8],
+) -> Result<(), TxnError>
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+    P: Primitives,
+{
+    let mut txn = t.begin(s, &how(&mem(), &mem()))?;
+    put(
+        &mut txn,
+        tree,
+        key,
+        Change::Write {
+            value: b"v",
+            key_changed: false,
+        },
+    )?;
+    txn.commit_as(CommitMode::On).map_err(said_commit)?;
+    Ok(())
+}
+
+/// How a transaction of `t_step_leaves_nothing` is begun: on its two meters, at the isolation
+/// `rr` chooses.
+fn on(ws: &Meter, lm: &Meter, rr: bool) -> How {
+    let mut how = how_with(
+        limits(),
+        &(Arc::clone(ws) as Arc<dyn Account>),
+        &(Arc::clone(lm) as Arc<dyn Account>),
+    );
+    how.isolation = if rr {
+        Isolation::RepeatableRead
+    } else {
+        Isolation::ReadCommitted
+    };
+    how
+}
+
+/// What must be as before a failed `step`: the lock table's entries and trees, and the write
+/// set's data layers and bytes. (The lock table's directory keeps a tree until the transaction's
+/// purge, so it is not compared.)
+fn table(x: &Txn<'_, MemEnv, Std>) -> (usize, usize, usize) {
+    (x.txns.locks.entries(), x.writes.rows(), x.writes.bytes())
+}
+
+/// Each error of `step` (23505, 40001, 0A000, 27000, 54000, 53200 of either account) leaves
+/// the lock table, the layers and both accounts as they were (I-UNDO-ACQUIRE; mutant
+/// ACQUIRE-LEAK, at an error): the acquire is undone, nothing is charged, and no layer stays.
+/// `step` is called in the crate, so that the transaction is still open to look at. The
+/// failing step is made twice: the lock table and the write set are as before the first, and
+/// the accounts as after it, since the first acquire of a transaction pays for its lists'
+/// buffers, which go with the transaction (card B-1b-A).
+#[test]
+fn t_step_leaves_nothing() {
+    use crate::ops::step::{End, Op};
+    // The failing step twice, and what must be as before.
+    fn twice(
+        x: &mut Txn<'_, MemEnv, Std>,
+        st: &crate::ops::Statement<MemEnv, Std>,
+        key: &[u8],
+        op: Op<'_>,
+        code: &'static str,
+        ws: &Meter,
+        lm: &Meter,
+    ) -> Result<(), TxnError> {
+        let before = table(x);
+        let ws_before = ws.used.load(Ordering::SeqCst);
+        let mut account = None;
+        for _ in 0..2 {
+            let e = x
+                .step(st, 1, key, op, Otherwise::Wait)
+                .err()
+                .unwrap_or_else(|| panic!("the step went on: {op:?}"));
+            assert_eq!(e.sqlstate(), code, "{op:?}");
+            assert_eq!(table(x), before, "after a {code}: {op:?}");
+            assert_eq!(
+                ws.used.load(Ordering::SeqCst),
+                ws_before,
+                "ws_mem after a {code}"
+            );
+            // The lists' buffers were paid by the first acquire; the second changes nothing.
+            if let Some(account) = account {
+                assert_eq!(
+                    lm.used.load(Ordering::SeqCst),
+                    account,
+                    "lock_mem after the second {code}"
+                );
+            }
+            account = Some(lm.used.load(Ordering::SeqCst));
+        }
+        Ok(())
+    }
+    done(in_time(
+        "t_step_leaves_nothing",
+        || -> Result<(), TxnError> {
+            let put = Op::Write(Write::Put {
+                value: b"v",
+                key_changed: false,
+            });
+            let fresh = || -> Result<Arc<Txns<MemEnv, Std>>, TxnError> {
+                let env = Arc::new(MemEnv::new(7));
+                two_trees::<MemEnv, Std>(&env, 4, 2).map_err(|_| TxnError::Limits("the store"))
+            };
+            // (a) 23505: an insert over a live row. Its acquire made a new entry: undone.
+            {
+                let t = fresh()?;
+                let (ws, lm) = (meter(), meter());
+                let mut a = t.session()?;
+                commit_put(&t, &mut a, 1, b"a")?;
+                let mut x = t.begin(&mut a, &on(&ws, &lm, false))?;
+                let st = x.statement()?;
+                twice(
+                    &mut x,
+                    &st,
+                    b"a",
+                    Op::Write(Write::Insert { value: b"1" }),
+                    "23505",
+                    &ws,
+                    &lm,
+                )?;
+                drop(x);
+            }
+            // (b), (c): a put over a version newer than the snapshot, 40001 at RR and 0A000 at RC.
+            // Another session commits the row after the statement's snapshot.
+            for rr in [true, false] {
+                let t = fresh()?;
+                let (ws, lm) = (meter(), meter());
+                let mut a = t.session()?;
+                commit_put(&t, &mut a, 1, b"a")?;
+                let mut x = t.begin(&mut a, &on(&ws, &lm, rr))?;
+                let st = x.statement()?;
+                let mut b = t.session()?;
+                commit_put(&t, &mut b, 1, b"a")?;
+                twice(
+                    &mut x,
+                    &st,
+                    b"a",
+                    put,
+                    if rr { "40001" } else { "0A000" },
+                    &ws,
+                    &lm,
+                )?;
+                drop(x);
+            }
+            // (d) 27000: an outer statement writes what a later one wrote; the key is held already.
+            {
+                let t = fresh()?;
+                let (ws, lm) = (meter(), meter());
+                let mut a = t.session()?;
+                let mut x = t.begin(&mut a, &on(&ws, &lm, false))?;
+                let outer = x.statement()?;
+                let later = x.statement()?;
+                assert_eq!(x.step(&later, 1, b"a", put, Otherwise::Wait)?, End::Applied);
+                twice(&mut x, &outer, b"a", put, "27000", &ws, &lm)?;
+                drop(x);
+            }
+            // (e) 54000: a key of 9,000 bytes, refused by the write set after the acquire.
+            {
+                let t = fresh()?;
+                let (ws, lm) = (meter(), meter());
+                let mut a = t.session()?;
+                let mut x = t.begin(&mut a, &on(&ws, &lm, false))?;
+                let st = x.statement()?;
+                let long = vec![b'k'; 9_000];
+                twice(&mut x, &st, &long, put, "54000", &ws, &lm)?;
+                drop(x);
+            }
+            // (f), (g): 53200 of either account. The write set's charge is refused after the
+            // acquire; the entry's price inside it.
+            for (refuse_ws, refuse_lm) in [(true, false), (false, true)] {
+                let t = fresh()?;
+                let (ws, lm) = (meter(), meter());
+                let mut a = t.session()?;
+                let mut x = t.begin(&mut a, &on(&ws, &lm, false))?;
+                let st = x.statement()?;
+                ws.refuse.store(refuse_ws, Ordering::SeqCst);
+                lm.refuse.store(refuse_lm, Ordering::SeqCst);
+                twice(&mut x, &st, b"a", put, "53200", &ws, &lm)?;
+                drop(x);
+            }
+            Ok(())
+        },
+    ));
+}
+
+/// The early 23505's last test (K-6), on the small function: the newest version live at or
+/// below `visible_ts` yes; live above it no; a tombstone and none no (mutant BUSY-UNSEEN).
+/// And through the store: a live row answers yes; with a lower commit held before its apply
+/// by the hook, a row applied above `visible_ts` answers no; a key that was never written no.
+#[test]
+fn t_busy_rule() {
+    use crate::newest::Newest;
+    use crate::ops::step::live_at;
+    for (newest, visible, want) in [
+        (Newest::None, 0, false),
+        (Newest::None, 7, false),
+        (Newest::Tombstone { ts: 1 }, 7, false),
+        (Newest::Tombstone { ts: 9 }, 7, false),
+        (Newest::Live { ts: 1 }, 7, true),
+        (Newest::Live { ts: 7 }, 7, true),
+        (Newest::Live { ts: 8 }, 7, false),
+        (Newest::Live { ts: 9 }, 7, false),
+    ] {
+        assert_eq!(
+            live_at(newest, visible),
+            want,
+            "{newest:?} at visible_ts {visible}"
+        );
+    }
+    done(in_time("t_busy_rule", || -> Result<(), TxnError> {
+        let env = Arc::new(MemEnv::new(7));
+        let t = two_trees::<MemEnv, Std>(&env, 4, 2).map_err(|_| TxnError::Limits("the store"))?;
+        let mut a = t.session()?;
+        commit_put(&t, &mut a, 1, b"a")?;
+        assert!(t.live_committed(1, b"a")?, "a live row");
+        assert!(
+            !t.live_committed(1, b"never")?,
+            "a key that was never written"
+        );
+        // A commits on its own thread and is held before its apply: the hook says so and
+        // waits for the test. B commits `b` on another thread: applied and done, but
+        // `visible_ts` stays below it while A stands.
+        let (held_to, held_from) = mpsc::channel::<()>();
+        let (told_to, told_from) = mpsc::channel::<()>();
+        let c_n: Arc<std::sync::Mutex<Option<u64>>> = Arc::new(std::sync::Mutex::new(None));
+        // The hook waits on `let_from`; the test lets go with `let_to`.
+        let (let_to, let_from) = mpsc::channel::<()>();
+        let let_from = Arc::new(std::sync::Mutex::new(let_from));
+        {
+            let (c_n, held_to, told_to, let_from) = (
+                Arc::clone(&c_n),
+                Arc::new(std::sync::Mutex::new(held_to)),
+                Arc::new(std::sync::Mutex::new(told_to)),
+                Arc::clone(&let_from),
+            );
+            *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+                let mine = c_n.lock().unwrap().is_some_and(|mine| mine == n);
+                if mine && at == At::Applying(0) {
+                    let _ = held_to.lock().unwrap().send(());
+                    let _ = let_from
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(60));
+                }
+                if !mine && at == At::Told {
+                    let _ = told_to.lock().unwrap().send(());
+                }
+            }));
+        }
+        let commit = |t: Arc<Txns<MemEnv, Std>>,
+                      key: &'static [u8],
+                      n: Arc<std::sync::Mutex<Option<u64>>>| {
+            std::thread::spawn(move || -> Result<(), TxnError> {
+                let mut s = t.session()?;
+                let mut txn = t.begin(&mut s, &how(&mem(), &mem()))?;
+                *n.lock().unwrap() = Some(txn.id.n);
+                put(
+                    &mut txn,
+                    1,
+                    key,
+                    Change::Write {
+                        value: b"v",
+                        key_changed: false,
+                    },
+                )?;
+                txn.commit_as(CommitMode::On)
+                    .map(|_| ())
+                    .map_err(said_commit)
+            })
+        };
+        let a_thread = commit(Arc::clone(&t), b"low", Arc::clone(&c_n));
+        held_from
+            .recv_timeout(Duration::from_secs(20))
+            .map_err(|_| TxnError::Limits("A was not held"))?;
+        let b_thread = commit(Arc::clone(&t), b"b", Arc::new(std::sync::Mutex::new(None)));
+        told_from
+            .recv_timeout(Duration::from_secs(20))
+            .map_err(|_| TxnError::Limits("B did not reach Told"))?;
+        let visible = t.timeline().visible_ts();
+        assert!(
+            t.live_committed(1, b"a")?,
+            "the row at or below visible_ts {visible}"
+        );
+        // A has the ts above `visible_ts`, held; B the one above A's, applied and done.
+        assert_eq!(t.newest(1, b"low")?, Newest::None, "A is not applied");
+        assert_eq!(t.newest(1, b"b")?, Newest::Live { ts: visible + 2 });
+        assert!(
+            !t.live_committed(1, b"b")?,
+            "a row applied above visible_ts"
+        );
+        // Let go: A is applied, and B's commit returns.
+        let_to
+            .send(())
+            .map_err(|_| TxnError::Limits("A was gone"))?;
+        *t.hook.lock().unwrap() = None;
+        a_thread
+            .join()
+            .map_err(|_| TxnError::Limits("A's thread"))??;
+        b_thread
+            .join()
+            .map_err(|_| TxnError::Limits("B's thread"))??;
+        assert!(t.live_committed(1, b"b")?, "the row once visible");
+        Ok(())
+    }));
+}
+
+/// A commit's error as the test's own type.
+fn said_commit(e: CommitError) -> TxnError {
+    match e {
+        CommitError::Aborted(e) | CommitError::Unknown(e) => e,
+    }
+}
+
+/// The same tree through the operations, by each kind of write (card B-1c-C, step 3): an
+/// insert, a put and a delete meet the tree in the newest probe, under the lock, and are
+/// refused there, XX001; an entry delete never reads the store, and is refused by the commit's
+/// look before `admit` (mutant TREE-UNLOOKED). Each ends its transaction, the WAL is at rest,
+/// and the store goes on.
+#[test]
+fn t_refused_before_the_append_by_each_write() {
+    use crate::ops::Done;
+    in_time(
+        "t_refused_before_the_append_by_each_write",
+        || -> Result<(), String> {
+            let env = Arc::new(MemEnv::new(7));
+            let t = two_trees::<MemEnv, Std>(&env, 4, 2).map_err(text)?;
+            let wal = t.store().checkpointer.side();
+            let before = wal.writer().position().map_err(text)?;
+            let mut s = t.session().map_err(text)?;
+            let read = |e: &TxnError| {
+                matches!(
+                    e,
+                    TxnError::Read {
+                        class: Sqlstate::DataCorrupted,
+                        ..
+                    }
+                ) && e.sqlstate() == "XX001"
+            };
+            for write in [
+                Write::Insert { value: b"1" },
+                Write::Put {
+                    value: b"1",
+                    key_changed: false,
+                },
+                Write::Delete { moved: false },
+            ] {
+                let mut x = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
+                let st = x.statement().map_err(text)?;
+                let e = x
+                    .write(&st, 77, b"k", write)
+                    .err()
+                    .unwrap_or_else(|| panic!("{write:?} went into a tree that is not there"));
+                assert!(read(&e), "{write:?}: {e:?}");
+                assert_eq!(x.commit().err().map(|c| c.sqlstate()), Some("25P02"));
+            }
+            let mut x = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
+            let st = x.statement().map_err(text)?;
+            assert_eq!(
+                x.write(&st, 77, b"k", Write::DeleteEntry),
+                Ok(Done::Applied)
+            );
+            let e = x.commit().unwrap_err();
+            assert!(
+                matches!(&e, CommitError::Aborted(e) if read(e)),
+                "an entry delete into tree 77: {e:?}"
+            );
+            assert_eq!(
+                wal.writer().position().map_err(text)?,
+                before,
+                "the WAL moved"
+            );
+            assert_eq!(
+                t.store().pool.poison().class(),
+                None,
+                "the store was marked"
+            );
+            // The store goes on.
+            let mut x = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
+            let st = x.statement().map_err(text)?;
+            assert_eq!(
+                x.write(
+                    &st,
+                    1,
+                    b"a",
+                    Write::Put {
+                        value: b"v",
+                        key_changed: false
+                    }
+                )
+                .map_err(text)?,
+                Done::Applied
+            );
+            x.commit().map_err(text)?;
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("t_refused_before_the_append_by_each_write: {e}"));
 }
