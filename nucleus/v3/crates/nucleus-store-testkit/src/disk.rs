@@ -52,6 +52,21 @@
 //! all but the last, each once. A sector is 512 bytes of the file, not of the
 //! write: a write that begins inside a sector is cut at the file's boundaries.
 //! The old form keeps its own grid, so no state it made changed.
+//!
+//! # Random states where the sets are too many
+//!
+//! Every set of the loose operations is made only while they are 7 or fewer.
+//! Above that [`Crash::choices`] alone was left, which loses one piece or
+//! keeps one: no state with two or more pieces lost beside two or more kept
+//! (verdict S-2a-7). So there [`Crash::subsets`] adds a fixed number of
+//! seeded random states ([`RANDOM`]; card B-1c-F): each loose operation is
+//! kept, lost, or, if a write, kept sector by sector, each sector of the
+//! file's grid that it touches by a draw of its own. The seed is made from
+//! the cut's own number, a constant and the state's number, never from a
+//! clock. The state is the [`Keep::Random`] itself, which a failing test
+//! prints, and it is made again from the seed: so one state can be made again
+//! alone. It is not a [`Keep::These`] mask, which has 64 bits, fewer than
+//! there may be operations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -651,9 +666,23 @@ pub enum Keep {
     /// The `i`-th alone, a write, with its first `s` sectors of the file's
     /// grid only.
     OnlyHead(usize, usize),
+    /// The `nth`-th of the seeded random states of the cut number `cut`
+    /// ([`Crash::subsets`]): each loose operation kept, lost, or, if a write,
+    /// kept sector by sector, as the seed says. Made again from these two
+    /// numbers, so the state is made again alone.
+    Random {
+        /// The cut's own number: how many operations of the log were stepped.
+        cut: usize,
+        /// Which of that cut's random states, from 0.
+        nth: usize,
+    },
     /// Those whose bit is set, the first one's the lowest.
     These(u64),
 }
+
+/// How many seeded random states [`Crash::subsets`] makes where the loose
+/// operations are too many for every set (card B-1c-F: start with 16).
+pub const RANDOM: usize = 16;
 
 /// A log replayed up to a cut.
 #[derive(Debug, Clone, Default)]
@@ -678,7 +707,7 @@ fn parent(path: &str) -> &str {
 const SECTOR: u64 = 512;
 
 /// How much of a loose write a crash state keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kept {
     /// Every byte.
     Whole,
@@ -688,13 +717,54 @@ enum Kept {
     /// The first `s` sectors of the file's grid that the write touches; the
     /// rest of the write is lost.
     Head(usize),
+    /// Each sector of the file's grid that the write touches, where its bit is
+    /// set.
+    Sectors(Vec<bool>),
 }
+
+/// How many sectors of the file's grid the write `off`, `bytes` touches.
+fn sectors(off: u64, bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    ((off + bytes.len() as u64 - 1) / SECTOR - off / SECTOR + 1) as usize
+}
+
+/// Where the `i`-th of those sectors lies in the write: its bytes `from..to`.
+fn part(off: u64, bytes: &[u8], i: usize) -> (usize, usize) {
+    let from = ((off / SECTOR + i as u64) * SECTOR).max(off);
+    let to = ((off / SECTOR + i as u64 + 1) * SECTOR).min(off + bytes.len() as u64);
+    ((from - off) as usize, (to - off) as usize)
+}
+
+/// A generator (splitmix64): each value is a function of the one before, so of
+/// the seed alone. For the random states of [`Crash::subsets`].
+struct Seed(u64);
+
+impl Seed {
+    /// The next value.
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A value below `n`.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// The constant a random state's seed is made from, with the cut's number and
+/// the state's.
+const SEEDED: u64 = 0x6A09_E667_F3BC_C909;
 
 /// How many of `bytes`, written at `off`, lie in the first `s` sectors of the
 /// file's grid that the write touches.
 fn head(off: u64, bytes: &[u8], s: usize) -> usize {
-    let end = (off / SECTOR + s as u64) * SECTOR;
-    bytes.len().min(end.saturating_sub(off) as usize)
+    part(off, bytes, s - 1).1
 }
 
 /// `bytes` written into `file` at `off`, with `kept` of it there. The file
@@ -716,6 +786,14 @@ fn put(file: &mut Vec<u8>, off: u64, bytes: &[u8], kept: Kept) {
         Kept::Whole => there(0, bytes.len(), 1),
         Kept::Odd => there(0, bytes.len(), 2),
         Kept::Head(s) => there(0, head(off as u64, bytes, s), 1),
+        Kept::Sectors(mask) => {
+            for (i, kept) in mask.iter().enumerate() {
+                let (from, to) = part(off as u64, bytes, i);
+                if *kept && from < to {
+                    file[off + from..off + to].copy_from_slice(&bytes[from..to]);
+                }
+            }
+        }
     }
 }
 
@@ -730,7 +808,7 @@ fn heads(l: &Loose) -> Vec<usize> {
         return Vec::new();
     }
     // Sectors of the file's grid that the write touches: more than one, or none is offered.
-    let n = ((off + bytes.len() as u64 - 1) / SECTOR - off / SECTOR + 1) as usize;
+    let n = sectors(*off, bytes);
     let mut out = Vec::new();
     for s in [1, n / 2, n - 1] {
         if n > 1 && !out.contains(&s) {
@@ -864,6 +942,34 @@ impl Crash {
         }
     }
 
+    /// What the `nth`-th seeded random state of the cut number `cut` keeps of
+    /// each loose operation, in order: kept and how much of it.
+    fn drawn(&self, cut: usize, nth: usize) -> Vec<(bool, Kept)> {
+        let mut seed = Seed(
+            SEEDED
+                ^ (cut as u64).wrapping_mul(SEEDED)
+                ^ (nth as u64).wrapping_mul(SEEDED.rotate_left(17)),
+        );
+        self.loose
+            .iter()
+            .map(|l| match l {
+                Loose::Write(_, off, bytes) => match seed.below(3) {
+                    0 => (false, Kept::Whole),
+                    1 => (true, Kept::Whole),
+                    _ => (
+                        true,
+                        Kept::Sectors(
+                            (0..sectors(*off, bytes))
+                                .map(|_| seed.below(2) == 1)
+                                .collect(),
+                        ),
+                    ),
+                },
+                _ => (seed.below(2) == 1, Kept::Whole),
+            })
+            .collect()
+    }
+
     /// How many removals are not synced.
     pub fn removals(&self) -> usize {
         let gone = |l: &&Loose| matches!(l, Loose::Gone(_));
@@ -909,10 +1015,24 @@ impl Crash {
     }
 
     /// Every set of the operations that are not synced, if they are few, and
-    /// then each write torn, by either torn form; else [`Crash::choices`].
+    /// then each write torn, by either torn form; else [`Crash::choices`] and
+    /// [`RANDOM`] seeded random states ([`Crash::subsets_with`] says which).
     pub fn subsets(&self) -> Vec<Keep> {
+        self.subsets_with(RANDOM)
+    }
+
+    /// [`Crash::subsets`], with `random` seeded random states where the loose
+    /// operations are too many for every set. Each loose operation is kept,
+    /// lost, or, if a write, kept sector by sector. A test whose binary takes
+    /// too long asks for fewer here, by its own call.
+    pub fn subsets_with(&self, random: usize) -> Vec<Keep> {
         if self.loose.len() > 7 {
-            return self.choices(true);
+            let mut out = self.choices(true);
+            out.extend((0..random).map(|nth| Keep::Random {
+                cut: self.steps,
+                nth,
+            }));
+            return out;
         }
         let torn = self
             .choices(true)
@@ -926,6 +1046,17 @@ impl Crash {
 
     /// The files a crash leaves that keeps `keep`.
     pub fn files(&self, keep: Keep) -> Files {
+        let random = match keep {
+            Keep::Random { cut, nth } => {
+                assert_eq!(
+                    cut, self.steps,
+                    "a random state is of the cut it names: this one names cut {cut}, the disk is at {}",
+                    self.steps
+                );
+                Some(self.drawn(cut, nth))
+            }
+            _ => None,
+        };
         let mut after = self.clone();
         let loose = std::mem::take(&mut after.loose);
         for (i, l) in loose.iter().enumerate() {
@@ -938,6 +1069,9 @@ impl Crash {
                 Keep::OnlyTorn(j) => (i == j, Kept::Odd),
                 Keep::AllHead(j, s) => (true, if i == j { Kept::Head(s) } else { Kept::Whole }),
                 Keep::OnlyHead(j, s) => (i == j, Kept::Head(s)),
+                Keep::Random { .. } => random
+                    .as_ref()
+                    .map_or((false, Kept::Whole), |d| (d[i].0, d[i].1.clone())),
                 Keep::These(set) => (set >> i & 1 == 1, Kept::Whole),
             };
             if kept {
@@ -1186,5 +1320,204 @@ mod tests {
         assert!(zeros(&got[..4096], 4096));
         assert_eq!(&got[4096..4608], &b[..512]);
         assert!(zeros(&got[4608..], 88));
+    }
+
+    /// Whether two byte strings are the same.
+    fn same(a: &[u8], b: &[u8]) -> bool {
+        a == b
+    }
+
+    /// What a state keeps of one loose operation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Piece {
+        Lost,
+        Part,
+        Whole,
+    }
+
+    /// The loose operations of `t_random_subsets_are_seeded`: nine, a
+    /// `set_len` in the middle and eight writes of two sectors each, 2048
+    /// bytes apart.
+    fn nine() -> Vec<Op<()>> {
+        (0..9)
+            .map(|i| {
+                if i == 4 {
+                    Op::SetLen(1, 9 * 2048)
+                } else {
+                    Op::Write(1, (i * 2048) as u64, block(i * 2, 1024))
+                }
+            })
+            .collect()
+    }
+
+    /// What the state `keep` keeps of each of the nine: whole, in part or
+    /// lost, read from the file.
+    fn shape(crash: &Crash, keep: Keep) -> Vec<Piece> {
+        let mut got = crash.files(keep).remove("wal-1").unwrap();
+        let len = got.len();
+        got.resize(9 * 2048, 0);
+        (0..9)
+            .map(|i| {
+                // The `set_len` is there whole, or lost: the file's length says which.
+                if i == 4 {
+                    return if len == 9 * 2048 {
+                        Piece::Whole
+                    } else {
+                        Piece::Lost
+                    };
+                }
+                let at = i * 2048;
+                let whole = same(&got[at..at + 1024], &block(i * 2, 1024));
+                match (whole, zeros(&got[at..at + 1024], 1024)) {
+                    (true, _) => Piece::Whole,
+                    (_, true) => Piece::Lost,
+                    _ => Piece::Part,
+                }
+            })
+            .collect()
+    }
+
+    /// Above 7 loose operations every set was too many to make, and only the
+    /// choices were left, which lose one piece or keep one. The seeded random
+    /// states fill that: the same at each run, other at each cut, and among
+    /// them a state in which two operations are lost and two others kept, out
+    /// of nine.
+    #[test]
+    fn t_random_subsets_are_seeded() {
+        let ops = nine();
+        let crash = at(&ops);
+        assert_eq!(crash.loose(), 9);
+        // The choices as they were, then the random states, each named by the
+        // cut's own number and by its own.
+        let mut old = vec![Keep::None, Keep::All];
+        old.extend((0..9).map(Keep::AllBut));
+        old.extend((0..4).chain(5..9).map(Keep::AllTorn));
+        old.extend([Keep::Only(8), Keep::OnlyTorn(8)]);
+        old.extend((0..4).chain(5..9).map(|i| Keep::AllHead(i, 1)));
+        old.push(Keep::OnlyHead(8, 1));
+        let cut = 2 + 9;
+        let random: Vec<Keep> = (0..RANDOM).map(|nth| Keep::Random { cut, nth }).collect();
+        let ways = crash.subsets();
+        assert_eq!(&ways[..old.len()], &old[..], "{ways:?}");
+        assert_eq!(&ways[old.len()..], &random[..]);
+        assert_eq!(ways.len(), old.len() + RANDOM);
+
+        // The same twice, and made again alone from what it names.
+        assert_eq!(crash.subsets(), ways);
+        let again = at(&ops);
+        assert_eq!((crash.steps, again.steps), (cut, cut));
+        for keep in &random {
+            let got = crash.files(*keep);
+            assert_eq!(crash.files(*keep), got, "{keep:?}");
+            assert_eq!(again.files(*keep), got, "{keep:?}, made again");
+        }
+        let distinct: BTreeSet<Files> = random.iter().map(|k| crash.files(*k)).collect();
+        assert!(
+            distinct.len() >= RANDOM / 2,
+            "{} of {RANDOM} states differ",
+            distinct.len()
+        );
+
+        // Other at each cut: one call more, which leaves the nine as they are.
+        let mut next = ops.clone();
+        next.push(Op::Quiet("read_at"));
+        let next = at(&next);
+        assert_eq!(next.loose(), 9);
+        let alike = (0..RANDOM)
+            .filter(|&nth| {
+                crash.files(Keep::Random { cut, nth })
+                    == next.files(Keep::Random { cut: cut + 1, nth })
+            })
+            .count();
+        assert_eq!(alike, 0, "random states that the next cut makes the same");
+        assert_eq!(
+            next.subsets()[old.len()],
+            Keep::Random {
+                cut: cut + 1,
+                nth: 0
+            }
+        );
+
+        // Each operation kept, lost, or kept sector by sector: a state with
+        // two lost and two others kept occurs, and one with a write in part.
+        let shapes: Vec<Vec<Piece>> = random.iter().map(|k| shape(&crash, *k)).collect();
+        let count = |s: &[Piece], p: Piece| s.iter().filter(|x| **x == p).count();
+        let mixed: Vec<usize> = (0..RANDOM)
+            .filter(|&nth| {
+                count(&shapes[nth], Piece::Lost) >= 2 && count(&shapes[nth], Piece::Whole) >= 2
+            })
+            .collect();
+        assert!(
+            !mixed.is_empty(),
+            "no state with two lost and two kept: {shapes:?}"
+        );
+        // And one with exactly two lost and exactly two others kept.
+        let exact: Vec<usize> = (0..RANDOM)
+            .filter(|&nth| {
+                count(&shapes[nth], Piece::Lost) == 2 && count(&shapes[nth], Piece::Whole) == 2
+            })
+            .collect();
+        assert!(
+            !exact.is_empty(),
+            "no state with exactly two lost and two kept: {shapes:?}"
+        );
+        let parts: Vec<usize> = (0..RANDOM)
+            .filter(|&nth| count(&shapes[nth], Piece::Part) > 0)
+            .collect();
+        assert!(
+            !parts.is_empty(),
+            "no state keeps a write sector by sector: {shapes:?}"
+        );
+        // A write in part is one sector of it, not any other length.
+        let nth = parts[0];
+        let got = crash
+            .files(Keep::Random { cut, nth })
+            .remove("wal-1")
+            .unwrap();
+        let i = (0..9)
+            .filter(|i| *i != 4)
+            .find(|i| shapes[nth][*i] == Piece::Part)
+            .unwrap();
+        let (off, w) = (i * 2048, block(i * 2, 1024));
+        let one = same(&got[off..off + 512], &w[..512]) && zeros(&got[off + 512..off + 1024], 512);
+        let other =
+            zeros(&got[off..off + 512], 512) && same(&got[off + 512..off + 1024], &w[512..]);
+        assert!(
+            one || other,
+            "write {i} of state {nth}: neither sector whole"
+        );
+
+        // More loose operations than `Keep::These` has bits: no set is made,
+        // the random states are, and each is a state of its own.
+        let many: Vec<Op<()>> = (0..70)
+            .map(|i| Op::Write(1, (i * 512) as u64, block(i, 512)))
+            .collect();
+        let many = at(&many);
+        let ways = many.subsets();
+        assert!(ways.iter().all(|k| !matches!(k, Keep::These(_))));
+        let states: Vec<&Keep> = ways
+            .iter()
+            .filter(|k| matches!(k, Keep::Random { .. }))
+            .collect();
+        assert_eq!(states.len(), RANDOM);
+        let first = Keep::Random {
+            cut: 2 + 70,
+            nth: 0,
+        };
+        let got = many.files(first).remove("wal-1").unwrap();
+        assert_eq!(&got[..512], &block(0, 512)[..], "{first:?}");
+        assert!(zeros(&got[1536..2560], 1024), "{first:?}");
+        // Fewer, by a parameter of the call and not by a global change.
+        assert_eq!(many.subsets_with(3).len(), ways.len() - RANDOM + 3);
+        assert_eq!(many.subsets_with(0).len(), ways.len() - RANDOM);
+        // Few operations: the sets, and no random state.
+        let few = at(&ops[..6]);
+        assert!(
+            few.subsets()
+                .iter()
+                .all(|k| !matches!(k, Keep::Random { .. }))
+        );
+        // 64 sets, and each of the five writes torn by either form.
+        assert_eq!(few.subsets().len(), 64 + 2 * 5);
     }
 }
