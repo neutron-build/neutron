@@ -1,5 +1,6 @@
 //! The operations of a transaction (card B-1c-C): how one is begun ([`How`]), and what it does
-//! until it commits or rolls back: [`Txn::statement`], `get`, `scan`, `write` and `lock`. The commit path is [`crate::commit`]'s; this module owns
+//! until it commits or rolls back: [`Txn::statement`], [`Txn::get`], [`Txn::scan`],
+//! `write` and `lock`. The commit path is [`crate::commit`]'s; this module owns
 //! everything before it. Two sessions work on one store through these, at READ COMMITTED and
 //! REPEATABLE READ, and after a power cut what was acked is there and nothing else
 //! (MILESTONE 1: `t_milestone_1`).
@@ -55,6 +56,8 @@
 //! and advisory locks and the GC watermark (B-2a, B-3); a cursor that keeps its leaf (A-4e);
 //! READ ONLY, `SET LOCAL`, clearing a cancel and "COMMIT" answered with "ROLLBACK" (C-5).
 
+mod reads;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +70,8 @@ use crate::commit::{Phase, Txn};
 use crate::timeline::Snapshot;
 use crate::write_set::Limits;
 use crate::{Seq, TxnError};
+
+pub use reads::Scan;
 
 /// The isolation level of a transaction (C-T0 §2.1; K-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
