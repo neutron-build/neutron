@@ -511,7 +511,11 @@ fn a_transaction_dropped_is_an_abort() {
                 put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
                 assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
                 assert!(wal.writer().position().unwrap() > before);
-                assert_eq!((ws.used(), lm.used()), (0, 0), "a charge outlived the commit");
+                assert_eq!(
+                    (ws.used(), lm.used()),
+                    (0, 0),
+                    "a charge outlived the commit"
+                );
                 assert_eq!(t.locks.entries(), 0);
             }
             Ok(())
