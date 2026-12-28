@@ -431,7 +431,9 @@ fn t_no_data_no_record() {
 
 /// A transaction that does not commit leaves nothing (C-T0 §7.1): dropped, rolled back, and
 /// dropped by a panic. Nothing is left in the lock table, the accounts are at 0, the WAL has
-/// not moved, and a panic in phase `Open` marks nothing.
+/// not moved, and a panic in phase `Open` marks nothing. One that commits leaves the accounts
+/// at 0 too: the ops' charge goes back with the transaction's end (C-13; mutants
+/// ABORT-KEEPS-LOCKS, OPS-KEPT).
 #[test]
 fn a_transaction_dropped_is_an_abort() {
     in_time(
@@ -496,6 +498,22 @@ fn a_transaction_dropped_is_an_abort() {
             }));
             assert!(panic.is_err());
             clean(&ws, &lm);
+            // A transaction that commits gives the ops' charge back too, with its end (C-13;
+            // mutant OPS-KEPT: the charge outlives the commit).
+            {
+                let mut s = t.session()?;
+                let mut txn = t.begin(
+                    &mut s,
+                    limits(),
+                    &(Arc::clone(&ws) as Arc<dyn Account>),
+                    &(Arc::clone(&lm) as Arc<dyn Account>),
+                )?;
+                put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
+                assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+                assert!(wal.writer().position().unwrap() > before);
+                assert_eq!((ws.used(), lm.used()), (0, 0), "a charge outlived the commit");
+                assert_eq!(t.locks.entries(), 0);
+            }
             Ok(())
         },
     )
@@ -844,7 +862,6 @@ fn t_a_panic_at_every_step() {
                 *t.hook.lock().unwrap() = None;
                 assert!(answer.is_err(), "{place:?}: the hook did not panic");
                 let (ended, marked) = seen.lock().unwrap().unwrap();
-                drop(filler);
                 let position = wal.writer().position().unwrap();
                 let class = t.store().pool.poison().class();
                 let appended = place >= At::Stamped(2);
@@ -900,6 +917,8 @@ fn t_a_panic_at_every_step() {
                     );
                     drop(taker);
                 }
+                // Only now is the filler's room given back: B had to do with what A left.
+                drop(filler);
                 // The waiter: the poison's error from the append to `Ended`; granted by A's end
                 // before the append, and by the release at `Ended` and `Purged`.
                 let (to, joined) = mpsc::channel();
@@ -1705,7 +1724,9 @@ fn t_power_cut_at_every_call_every_run() {
 /// `Sent` the store has stopped: no call that acts begins after the mark (the disk notes each
 /// beginning with whether the store had stopped then). With `every_call`, each call of each
 /// arrangement fails in a run of its own; else a fixed part: each read, which is where an apply
-/// or a checkpoint fails from a page it cannot read, and every fourth of the other calls.
+/// or a checkpoint fails from a page it cannot read; each write to and sync of the WAL's
+/// segment, which is where a commit is told though its record may not be there; and every
+/// fourth of the other calls.
 fn failing(name: &'static str, every_call: bool) {
     within(name, Duration::from_secs(1500), move || {
         let arrangements = [
@@ -1744,11 +1765,23 @@ fn failing(name: &'static str, every_call: bool) {
                     .filter(|o| !matches!(o, Did::Note(_)))
                     .collect();
                 assert_eq!(calls.len(), run.calls);
+                let wal: BTreeSet<usize> = run
+                    .ops
+                    .iter()
+                    .filter_map(|o| match o {
+                        Did::Create(name, id) if name.starts_with("wal-") => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
                 let chosen: Vec<usize> = calls
                     .iter()
                     .enumerate()
                     .filter(|(n, op)| {
-                        every_call || matches!(op, Did::Quiet("read_at")) || n % 4 == 2
+                        let on_wal = matches!(op, Did::Write(id, ..) | Did::SyncData(id, ..) if wal.contains(id));
+                        every_call
+                            || matches!(op, Did::Quiet("read_at"))
+                            || on_wal
+                            || n % 4 == 2
                     })
                     .map(|(n, _)| n)
                     .collect();
@@ -1820,7 +1853,8 @@ fn failing(name: &'static str, every_call: bool) {
     });
 }
 
-/// A fixed part of the failing calls ([`failing`]): each read, and every fourth other call.
+/// A fixed part of the failing calls ([`failing`]): each read, each write and sync of the
+/// WAL's segment, and every fourth other call.
 #[test]
 fn t_power_cut_after_a_failed_call() {
     failing("t_power_cut_after_a_failed_call", false);
@@ -2166,11 +2200,15 @@ fn commit_room<H: Harness + Primitives>(wait: bool, rounds: usize) -> Result<(),
             })
             .map_err(text)?;
         let b_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A's number, which A's thread writes once it has begun: the transaction that measured
+        // the record took the first.
+        let a_n = Arc::new(std::sync::atomic::AtomicU64::new(0));
         if wait {
-            let b_ended = Arc::clone(&b_ended);
+            let (b_ended, a_n) = (Arc::clone(&b_ended), Arc::clone(&a_n));
             *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
-                // A (n 1) at Begun waits until B (n 2) has ended: a step 0 that waits.
-                if n == 1 && at == At::Begun {
+                // A at Begun, before it asks for room, waits until B has ended: a step 0
+                // that waits for a transaction.
+                if n == a_n.load(Ordering::SeqCst) && at == At::Begun {
                     while !b_ended.load(Ordering::SeqCst) {
                         yield_now::<H>();
                     }
@@ -2189,10 +2227,11 @@ fn commit_room<H: Harness + Primitives>(wait: bool, rounds: usize) -> Result<(),
             })
         };
         let a = {
-            let t = Arc::clone(&t);
+            let (t, a_n) = (Arc::clone(&t), Arc::clone(&a_n));
             H::spawn(move || -> Result<Option<u64>, String> {
                 let mut s = t.session().map_err(text)?;
                 let txn = begin_unlocked::<MemEnv, H>(&t, &mut s, 2).map_err(text)?;
+                a_n.store(txn.id.n, Ordering::SeqCst);
                 txn.commit(CommitMode::On).map_err(text)
             })
         };
