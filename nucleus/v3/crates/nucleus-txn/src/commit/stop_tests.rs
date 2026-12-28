@@ -24,6 +24,7 @@ use nucleus_store::buf::{Pool, PoolConfig};
 use nucleus_store::entry::{Tag, decode_key, encode_value, entry_key};
 use nucleus_store::key::WalKey;
 use nucleus_store::meta::{CHECKSUM_CRC32C, FORMAT_VERSION, Identity};
+use nucleus_store::page::v_inline;
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::{Primitives, yield_now};
 use nucleus_store::wal::append::{Appended, Resume};
@@ -494,7 +495,14 @@ fn t_entry_unique_on_the_apply() {
                     "{what}: {} entries at k@{c}: {kept:?}",
                     mine.len()
                 );
-                assert_eq!(mine[0], &(Tag::Live as u8, written.clone()), "{what}");
+                // The tag the apply gives the value: 0 inline, 4 in a chain (S-STORE §7.3), as
+                // `entries` reads a chain now with its own tag (card B-1c-B-F2).
+                let tag = if written.len() > v_inline(4096) {
+                    Tag::Chain
+                } else {
+                    Tag::Live
+                };
+                assert_eq!(mine[0], &(tag as u8, written.clone()), "{what}");
             } else {
                 assert_eq!(
                     answer,

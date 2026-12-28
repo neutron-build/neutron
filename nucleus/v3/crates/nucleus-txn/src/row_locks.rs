@@ -40,10 +40,11 @@
 //!   answered; after the purge the account is where it was, but for the lists' buffers, which go
 //!   with the [`TxnLocks`].
 //! - **The directory's count** (L-3; the card's rule 4): a tree's `Arc` enters a transaction's
-//!   list only under its shard's mutex, and a purge counts the list's holders under that mutex
-//!   with none of its own beside: the clone it counts by is dropped before the mutex is let go
-//!   (card B-1c-B, F1). So a purge that finds two holders there, the directory's and its own
-//!   clone, is the last, and takes the tree out; whoever looks last sees the true count.
+//!   list only under its shard's mutex, and a purge counts the list's holders under that mutex.
+//!   It drops its own clone of the tree before it lets the shard go (card B-1c-B, F1): a purge
+//!   that lets go first and drops its clone after is counted by the next one as a holder. So a
+//!   purge that finds two holders there, the directory's and its own clone, is the last, and
+//!   takes the tree out; whoever looks last sees the true count.
 //! - **A live owner's locks stay** (L-12): a purge before the end, and a [`TxnLocks`] dropped
 //!   with its entries while its owner lives, stop the store, since without them its writes
 //!   would have no lock.
