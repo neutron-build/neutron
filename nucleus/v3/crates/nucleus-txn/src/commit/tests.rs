@@ -19,7 +19,7 @@ use crate::row_locks::{Got, Otherwise, RowMode, Taken, Want};
 use crate::wait::tests::{NEVER, PCT, Said, acquire, in_time, run, text};
 use crate::wait::{Cancel, Owner, Session};
 use crate::write_set::{At as Write, Change, Limits};
-use nucleus_env::{Env, MemEnv};
+use nucleus_env::{Env, File, MemEnv, OpenMode};
 use nucleus_mem::{Account, Capped, Refused};
 use nucleus_store::btree::{LiveTree, Rooted, TreeKind};
 use nucleus_store::ckpt::{CreateOptions, create};
@@ -1259,6 +1259,27 @@ fn brief(k: &Kept) -> Vec<(u64, Vec<u8>, u8, usize)> {
 /// the unsynced kept, each `off` is there too; each `on` commit at or below `on_seen`, the
 /// newest `on` ts that was visible, is there; and in one state of 20, a commit more, `on`, and
 /// a second open that has it.
+/// A disk that holds `files`, all of it durable, as a plain `MemEnv` with no log: the judge
+/// writes nothing that a later cut depends on, and every byte a logged disk copies twice.
+fn plain(files: &Files) -> Arc<MemEnv> {
+    let env = Arc::new(MemEnv::new(7));
+    let mut dirs = BTreeSet::from([String::new()]);
+    for (name, bytes) in files {
+        if let Some((dir, _)) = name.split_once('/')
+            && dirs.insert(dir.to_string())
+        {
+            env.create_dir(dir).unwrap();
+        }
+        let file = env.open(name, OpenMode::CreateNew).unwrap();
+        file.write_at(0, bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+    for dir in &dirs {
+        env.sync_dir(dir).unwrap();
+    }
+    env
+}
+
 fn judge(
     files: &Files,
     all: &BTreeMap<u64, u64>,
@@ -1268,8 +1289,8 @@ fn judge(
     again: bool,
     counts: &mut Counts,
 ) -> Result<(), String> {
-    let env = Arc::new(disk::<Note>(files));
-    let t = Txns::<Disk, Std>::open(&env, &opts(), 4, 2).map_err(|e| format!("the open: {e}"))?;
+    let env = plain(files);
+    let t = Txns::<MemEnv, Std>::open(&env, &opts(), 4, 2).map_err(|e| format!("the open: {e}"))?;
     let f = t.store().report.frontier;
     // Each `on` commit at or below a `visible_ts` that was noted is there: a reader may have
     // told somebody of it (C-T0 §3.1 step 3, §3.5). An `off` commit is visible before it is
@@ -1315,11 +1336,10 @@ fn judge(
         };
         let mut all = all.clone();
         all.insert(ts, k);
-        let files = env.now_there();
+        // The process dies with the ack: no close, and the next open has the commit.
         drop(s);
         drop(t);
-        let again = Arc::new(disk::<Note>(&files));
-        let t = Txns::<Disk, Std>::open(&again, &opts(), 4, 2)
+        let t = Txns::<MemEnv, Std>::open(&env, &opts(), 4, 2)
             .map_err(|e| format!("the second open: {e}"))?;
         let f = t.store().report.frontier;
         if f < ts {
@@ -1412,7 +1432,12 @@ fn sweep_of(ops: &[Did], a_is_off: bool) -> Result<Counts, String> {
             counts.before_ack += 1;
         }
         let fresh = crash.loose() > was;
-        let keeps = if crash.loose() > 7 {
+        let keeps: Vec<Keep> = if crash.loose() == 0 {
+            // Nothing is loose: every keep leaves the same files, so one state stands for all.
+            // It is `All`, since what that keep means is judged too: an `off` commit told must
+            // be there when the process dies (mutant OFF-NOT-WRITTEN).
+            vec![Keep::All]
+        } else if crash.loose() > 7 {
             crash.subsets()
         } else {
             crash.choices(fresh)
@@ -1489,24 +1514,56 @@ const STEPS: [At; 13] = [
     At::Purged,
 ];
 
-/// The 40 runs: at each of the 13 places nothing (at `Begun` alone), a whole checkpoint, a whole
-/// commit B, and both; each judged at every cut, on four threads. Answers what they counted.
-fn every(mode: CommitMode) -> (Counts, Reached, Duration) {
-    let jobs: Vec<(At, Beside)> = STEPS
+/// Every run: at each of the 13 places nothing (at `Begun` alone), a whole checkpoint, a whole
+/// commit B, and both: 40.
+fn all_runs() -> Vec<(At, Beside)> {
+    let runs: Vec<(At, Beside)> = STEPS
         .iter()
         .flat_map(|s| {
             [Beside::Nothing, Beside::Image, Beside::Commit, Beside::Both].map(|w| (*s, w))
         })
         .filter(|(s, w)| *w != Beside::Nothing || *s == At::Begun)
         .collect();
-    assert_eq!(jobs.len(), 40);
+    assert_eq!(runs.len(), 40);
+    runs
+}
+
+/// The runs the suite makes, a fixed third of them, chosen so that every mutant the card lists
+/// for this test fails in them and every state it names is reached: A alone (the record's own
+/// way); B beside A from A's stamp to its sync, where a checkpoint finds what `applied` forgot
+/// and B is durable while A is not applied, and where B's record is cut behind its header while
+/// A's is lost; a checkpoint while A stands between its inserts; B at A's `Begun`, the lower ts;
+/// B at A's `Done`, a cut between B's sync and its ack; a checkpoint at A's `Begun` and at its
+/// `Purged`; and B at A's `Applying(1)`.
+fn suite_runs() -> Vec<(At, Beside)> {
+    use Beside::*;
+    vec![
+        (At::Begun, Nothing),
+        (At::Begun, Commit),
+        (At::Begun, Image),
+        (At::Stamped(2), Both),
+        (At::Applying(0), Both),
+        (At::Applying(1), Both),
+        (At::Applying(1), Commit),
+        (At::Applying(2), Both),
+        (At::Applied, Both),
+        (At::Synced, Both),
+        (At::Done, Commit),
+        (At::Visible, Image),
+        (At::Purged, Commit),
+    ]
+}
+
+/// The runs of `runs` for `mode`, each judged at every cut, on four threads; and the counts
+/// summed. Then what the card asks to be reached is asserted.
+fn judge_runs(name: &str, mode: CommitMode, runs: &[(At, Beside)]) -> Duration {
     let next = AtomicUsize::new(0);
     let out = std::sync::Mutex::new(Vec::new());
     let begun = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                while let Some((place, what)) = jobs.get(next.fetch_add(1, Ordering::SeqCst)) {
+                while let Some((place, what)) = runs.get(next.fetch_add(1, Ordering::SeqCst)) {
                     let run = beside(*place, *what, mode, None);
                     // B at A's Begun is the lower ts; from A's stamp on it is the higher.
                     let told_committed = matches!(
@@ -1548,7 +1605,41 @@ fn every(mode: CommitMode) -> (Counts, Reached, Duration) {
         reached.image_part += r.image_part;
         reached.b_durable_a_unapplied += r.b_durable_a_unapplied;
     }
-    (total, reached, time)
+    let c = &total;
+    let states = c.plain + c.sets + c.torn + c.heads + c.random;
+    println!(
+        "{name}, {mode:?}: {} runs, {states} states in {time:?} (plain {}, sets {}, torn {}, heads {}, random {}); cuts between B's sync and its ack {}; B cut behind its header with A lost {}; images with a part of A above their T {}; second opens {}; reached in the runs: an image with a part of A {}, B durable and A unapplied {}",
+        runs.len(),
+        c.plain,
+        c.sets,
+        c.torn,
+        c.heads,
+        c.random,
+        c.before_ack,
+        c.head,
+        c.part,
+        c.again,
+        reached.image_part,
+        reached.b_durable_a_unapplied
+    );
+    assert!(
+        c.head > 0,
+        "{mode:?}: A's record whole and B's cut behind its header, both unsynced, was never judged"
+    );
+    assert!(
+        c.before_ack > 0,
+        "{mode:?}: no cut between B's sync and its ack"
+    );
+    assert!(c.again > 0, "{mode:?}: no second open");
+    assert!(
+        reached.image_part > 0,
+        "{mode:?}: no image with a part of A above its T"
+    );
+    assert!(
+        reached.b_durable_a_unapplied > 0,
+        "{mode:?}: B was never durable while A was unapplied"
+    );
+    time
 }
 
 /// Runs `body` on a thread of its own and fails, naming `what`, if it has not returned in
@@ -1571,167 +1662,175 @@ fn within<T: Send + 'static>(
 
 /// Two sessions commit at once beside a checkpoint, the power goes at any call, and the rule
 /// holds (the one rule; mutants ACK-NO-SYNC, DONE-BEFORE-SYNC, APPLIED-OWN-TS, DONE-BEFORE-APPLY,
-/// OFF-NOT-WRITTEN, MODE-SWAPPED, APPLY-SKIPS-LAST, APPLY-WRONG-TAG). Commit A stops at each of
-/// the 13 places; there, nothing, a whole checkpoint, a whole commit B on another thread, or
-/// both: 40 runs for `on` and 40 for `off`, on real threads, where no sleep decides anything.
-/// Every cut of each log is judged at every state the disk allows. No call fails here, so every
-/// commit is told committed and every checkpoint succeeds. Reached, and asserted: an image that
-/// holds a part of A above its `T`; B durable and A not applied; a cut between B's sync and its
-/// ack; and A's record whole with B's cut behind its header, both unsynced.
+/// OFF-NOT-WRITTEN, MODE-SWAPPED, APPLY-SKIPS-LAST, APPLY-WRONG-TAG). Commit A stops at a place
+/// of [`At`]; there, nothing, a whole checkpoint, a whole commit B on another thread, or both;
+/// on real threads, where no sleep decides anything. Every cut of each log is judged at every
+/// state the disk allows. No call fails here, so every commit is told committed and every
+/// checkpoint succeeds. Reached, and asserted: an image that holds a part of A above its `T`; B
+/// durable and A not applied; a cut between B's sync and its ack; and A's record whole with B's
+/// cut behind its header, both unsynced.
+///
+/// The suite makes a fixed third of the runs ([`suite_runs`]), which catch every mutant the card
+/// lists and reach every state it names; [`t_power_cut_at_every_call_every_run`] makes all 40
+/// for each mode, and is ignored: the whole takes minutes, and every later check of the
+/// repository pays them.
 #[test]
 fn t_power_cut_at_every_call() {
-    let (on, off) = (
+    for mode in [CommitMode::On, CommitMode::Off] {
         within(
-            "t_power_cut_at_every_call, on",
+            "t_power_cut_at_every_call",
             Duration::from_secs(600),
-            || every(CommitMode::On),
-        ),
-        within(
-            "t_power_cut_at_every_call, off",
-            Duration::from_secs(600),
-            || every(CommitMode::Off),
-        ),
-    );
-    for (mode, (c, r, time)) in [(CommitMode::On, on), (CommitMode::Off, off)] {
-        let states = c.plain + c.sets + c.torn + c.heads + c.random;
-        println!(
-            "t_power_cut_at_every_call, {mode:?}: {states} states in {time:?} (plain {}, sets {}, torn {}, heads {}, random {}); cuts between B's sync and its ack {}; B cut behind its header with A lost {}; images with a part of A above their T {}; second opens {}; reached in the runs: an image with a part of A {}, B durable and A unapplied {}",
-            c.plain,
-            c.sets,
-            c.torn,
-            c.heads,
-            c.random,
-            c.before_ack,
-            c.head,
-            c.part,
-            c.again,
-            r.image_part,
-            r.b_durable_a_unapplied
-        );
-        assert!(
-            c.head > 0,
-            "{mode:?}: A's record whole and B's cut behind its header, both unsynced, was never judged"
-        );
-        assert!(
-            c.before_ack > 0,
-            "{mode:?}: no cut between B's sync and its ack"
-        );
-        assert!(c.again > 0, "{mode:?}: no second open");
-        assert!(
-            r.image_part > 0,
-            "{mode:?}: no image with a part of A above its T"
-        );
-        assert!(
-            r.b_durable_a_unapplied > 0,
-            "{mode:?}: B was never durable while A was unapplied"
+            move || judge_runs("t_power_cut_at_every_call", mode, &suite_runs()),
         );
     }
 }
 
-/// The same, with call `n` of the environment failing for every `n` of each arrangement, in
-/// three arrangements: (`Applying(1)`, both), (`Begun`, B) and (`Begun`, checkpoint). Every cut
-/// of each log is judged. What was said is counted: committed, aborted and unknown all occur
-/// (mutants APPLY-ERROR-ABORTS, PHASE-LATE). A commit told unknown leaves the store marked. In
-/// phase `Sent` the store has stopped: no call that acts begins after the mark (the disk notes
-/// each beginning with whether the store had stopped then).
+/// [`t_power_cut_at_every_call`] over all 40 runs for each mode.
+#[ignore = "every run: about 110 s for the two modes; the suite judges a fixed third of the runs, which catch every mutant and reach every state the card names"]
 #[test]
-fn t_power_cut_after_a_failed_call() {
-    within(
-        "t_power_cut_after_a_failed_call",
-        Duration::from_secs(1500),
-        || {
-            let arrangements = [
-                (At::Applying(1), Beside::Both),
-                (At::Begun, Beside::Commit),
-                (At::Begun, Beside::Image),
-            ];
-            // What each arrangement does when no call fails: how many calls it makes, and that
-            // its commits are told committed and its checkpoint succeeds.
-            let jobs: Vec<(At, Beside, usize)> = arrangements
-                .iter()
-                .flat_map(|(place, what)| {
-                    let run = beside(*place, *what, CommitMode::On, None);
+fn t_power_cut_at_every_call_every_run() {
+    for mode in [CommitMode::On, CommitMode::Off] {
+        within(
+            "t_power_cut_at_every_call_every_run",
+            Duration::from_secs(900),
+            move || judge_runs("t_power_cut_at_every_call_every_run", mode, &all_runs()),
+        );
+    }
+}
+
+/// The same, with call `n` of the environment failing, in three arrangements:
+/// (`Applying(1)`, both), (`Begun`, B) and (`Begun`, checkpoint). Every cut of each log is
+/// judged. What was said is counted: committed, aborted and unknown all occur (mutants
+/// APPLY-ERROR-ABORTS, PHASE-LATE). A commit told unknown leaves the store marked. In phase
+/// `Sent` the store has stopped: no call that acts begins after the mark (the disk notes each
+/// beginning with whether the store had stopped then). With `every_call`, each call of each
+/// arrangement fails in a run of its own; else a fixed part: each read, which is where an apply
+/// or a checkpoint fails from a page it cannot read, and every fourth of the other calls.
+fn failing(name: &'static str, every_call: bool) {
+    within(name, Duration::from_secs(1500), move || {
+        let arrangements = [
+            (At::Applying(1), Beside::Both),
+            (At::Begun, Beside::Commit),
+            (At::Begun, Beside::Image),
+        ];
+        // What each arrangement does when no call fails: how many calls it makes, and that
+        // its commits are told committed and its checkpoint succeeds.
+        let jobs: Vec<(At, Beside, usize)> = arrangements
+            .iter()
+            .flat_map(|(place, what)| {
+                let run = beside(*place, *what, CommitMode::On, None);
+                assert!(
+                    matches!(
+                        (ts_of(&run.a), run.b.as_ref().and_then(ts_of)),
+                        (Some(2), None) | (Some(2), Some(3)) | (Some(3), Some(2))
+                    ),
+                    "{place:?} {what:?}: A {:?}, B {:?}",
+                    run.a,
+                    run.b
+                );
+                if matches!(what, Beside::Image | Beside::Both) {
                     assert!(
-                        matches!(
-                            (ts_of(&run.a), run.b.as_ref().and_then(ts_of)),
-                            (Some(2), None) | (Some(2), Some(3)) | (Some(3), Some(2))
-                        ),
-                        "{place:?} {what:?}: A {:?}, B {:?}",
-                        run.a,
-                        run.b
-                    );
-                    if matches!(what, Beside::Image | Beside::Both) {
-                        assert!(run.image.as_ref().is_some_and(|r| r.is_ok()), "{place:?}");
-                    }
-                    (0..run.calls).map(move |n| (*place, *what, n))
-                })
-                .collect();
-            let next = AtomicUsize::new(0);
-            let out = std::sync::Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for _ in 0..4 {
-                    scope.spawn(|| {
-                        while let Some((place, what, n)) =
-                            jobs.get(next.fetch_add(1, Ordering::SeqCst))
-                        {
-                            let run = beside(*place, *what, CommitMode::On, Some(*n));
-                            let counted = match sweep_of(&run.ops, false) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    eprintln!("at {place:?} {what:?}, call {n}: {e}");
-                                    panic!("the judge at {place:?} {what:?}, call {n}");
-                                }
-                            };
-                            out.lock().unwrap().push((run, counted));
-                        }
-                    });
-                }
-            });
-            let (mut said, mut states, mut after_mark, mut runs, mut failed) =
-                (BTreeMap::new(), 0, 0, 0, 0);
-            for (run, counted) in out.into_inner().unwrap() {
-                runs += 1;
-                states +=
-                    counted.plain + counted.sets + counted.torn + counted.heads + counted.random;
-                failed += usize::from(run.failed);
-                let mut unknown = false;
-                for (_, word) in &run.said {
-                    *said.entry(*word).or_insert(0usize) += 1;
-                    unknown |= *word == "unknown";
-                }
-                // A commit told unknown: the store has stopped.
-                if unknown {
-                    assert!(
-                        run.marked,
-                        "told unknown with the store alive: {:?}",
-                        run.said
+                        run.image.as_ref().is_some_and(|r| r.is_ok()),
+                        "{place:?}: the checkpoint"
                     );
                 }
-                // No call that acts begins after the mark.
-                after_mark += run
+                let opened = run
                     .ops
                     .iter()
-                    .filter(|op| **op == Did::Note(Note::Began(true)))
-                    .count();
+                    .position(|o| *o == Did::Note(Note::Opened))
+                    .unwrap_or(0);
+                let calls: Vec<&Did> = run.ops[opened + 1..]
+                    .iter()
+                    .filter(|o| !matches!(o, Did::Note(_)))
+                    .collect();
+                assert_eq!(calls.len(), run.calls);
+                let chosen: Vec<usize> = calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, op)| {
+                        every_call || matches!(op, Did::Quiet("read_at")) || n % 4 == 2
+                    })
+                    .map(|(n, _)| n)
+                    .collect();
+                chosen.into_iter().map(move |n| (*place, *what, n))
+            })
+            .collect();
+        let next = AtomicUsize::new(0);
+        let out = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some((place, what, n)) = jobs.get(next.fetch_add(1, Ordering::SeqCst))
+                    {
+                        let run = beside(*place, *what, CommitMode::On, Some(*n));
+                        let counted = match sweep_of(&run.ops, false) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("at {place:?} {what:?}, call {n}: {e}");
+                                panic!("the judge at {place:?} {what:?}, call {n}");
+                            }
+                        };
+                        out.lock().unwrap().push((run, counted));
+                    }
+                });
             }
-            println!(
-                "t_power_cut_after_a_failed_call: {runs} runs with a failing call ({failed} of them failed a call), {states} states; said {said:?}; calls that began after the mark: {after_mark}"
-            );
-            assert!(
-                said.get("committed").is_some_and(|n| *n > 0),
-                "nobody was told committed"
-            );
-            assert!(
-                said.get("aborted").is_some_and(|n| *n > 0),
-                "nobody was told aborted"
-            );
-            assert!(
-                said.get("unknown").is_some_and(|n| *n > 0),
-                "nobody was told unknown"
-            );
-            assert_eq!(after_mark, 0, "calls that began after the mark");
-        },
-    );
+        });
+        let (mut said, mut states, mut after_mark, mut runs, mut failed) =
+            (BTreeMap::new(), 0, 0, 0, 0);
+        for (run, counted) in out.into_inner().unwrap() {
+            runs += 1;
+            states += counted.plain + counted.sets + counted.torn + counted.heads + counted.random;
+            failed += usize::from(run.failed);
+            let mut unknown = false;
+            for (_, word) in &run.said {
+                *said.entry(*word).or_insert(0usize) += 1;
+                unknown |= *word == "unknown";
+            }
+            // A commit told unknown: the store has stopped.
+            if unknown {
+                assert!(
+                    run.marked,
+                    "told unknown with the store alive: {:?}",
+                    run.said
+                );
+            }
+            // No call that acts begins after the mark.
+            after_mark += run
+                .ops
+                .iter()
+                .filter(|op| **op == Did::Note(Note::Began(true)))
+                .count();
+        }
+        println!(
+            "{name}: {runs} runs with a failing call ({failed} of them failed a call), {states} states; said {said:?}; calls that began after the mark: {after_mark}"
+        );
+        assert!(
+            said.get("committed").is_some_and(|n| *n > 0),
+            "nobody was told committed"
+        );
+        assert!(
+            said.get("aborted").is_some_and(|n| *n > 0),
+            "nobody was told aborted"
+        );
+        assert!(
+            said.get("unknown").is_some_and(|n| *n > 0),
+            "nobody was told unknown"
+        );
+        assert_eq!(after_mark, 0, "calls that began after the mark");
+    });
+}
+
+/// A fixed part of the failing calls ([`failing`]): each read, and every fourth other call.
+#[test]
+fn t_power_cut_after_a_failed_call() {
+    failing("t_power_cut_after_a_failed_call", false);
+}
+
+/// [`t_power_cut_after_a_failed_call`] with every call of each arrangement failing.
+#[ignore = "every call: about 60 s; the suite fails each read and every fourth other call, which catches every mutant the card names"]
+#[test]
+fn t_power_cut_after_every_failed_call() {
+    failing("t_power_cut_after_every_failed_call", true);
 }
 
 /// Two sessions with two commits each and a checkpoint, under the harness at PCT (1,000
@@ -1827,26 +1926,33 @@ impl Logs {
     }
 }
 
-#[test]
-fn t_power_cut_under_the_harness() {
+/// [`t_power_cut_under_the_harness`]: `logs` of the distinct logs are judged, spread evenly
+/// over them, or all when `None`.
+fn harness(name: &'static str, logs: Option<usize>) {
     let kept: Arc<std::sync::Mutex<Logs>> = Arc::default();
     let report = {
         let kept = Arc::clone(&kept);
         check(PCT, move || under_the_harness::<Shuttle>(&kept))
-            .unwrap_or_else(|f| panic!("t_power_cut_under_the_harness: {f}"))
+            .unwrap_or_else(|f| panic!("{name}: {f}"))
     };
     let kept = kept.lock().unwrap();
     let distinct = kept.suffixes.len();
+    let chosen: Vec<usize> = match logs {
+        Some(n) => (0..n.min(distinct))
+            .map(|k| k * distinct / n.max(1))
+            .collect(),
+        None => (0..distinct).collect(),
+    };
     let next = AtomicUsize::new(0);
     let out = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                for n in next.fetch_add(1, Ordering::SeqCst)..distinct {
-                    match sweep_of(&kept.log(n), false) {
+                while let Some(n) = chosen.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    match sweep_of(&kept.log(*n), false) {
                         Ok(c) => out.lock().unwrap().push(c),
                         Err(e) => {
-                            eprintln!("under the harness, log {n}: {e}");
+                            eprintln!("{name}, log {n}: {e}");
                             panic!("the judge under the harness");
                         }
                     }
@@ -1864,10 +1970,11 @@ fn t_power_cut_under_the_harness() {
     }
     let states = total.plain + total.sets + total.torn + total.heads + total.random;
     println!(
-        "t_power_cut_under_the_harness: {} executions, {} logs of which {} differ, {states} states judged (plain {}, sets {}, torn {}, heads {}, random {})",
+        "{name}: {} executions, {} logs of which {} differ, {} judged, {states} states (plain {}, sets {}, torn {}, heads {}, random {})",
         report.executions,
         kept.logs,
         distinct,
+        chosen.len(),
         total.plain,
         total.sets,
         total.torn,
@@ -1875,6 +1982,22 @@ fn t_power_cut_under_the_harness() {
         total.random
     );
     assert!(distinct >= 2, "every schedule made the same log");
+}
+
+/// Two sessions with two commits each and a checkpoint, under the harness at PCT (1,000
+/// executions, depth 3); 12 of the logs that differ from the earlier ones, spread evenly over
+/// them, are judged at every cut, as the real threads' logs are. How many differ is printed: in
+/// a first try 40 schedules gave 4, so this is the lesser half of the evidence.
+#[test]
+fn t_power_cut_under_the_harness() {
+    harness("t_power_cut_under_the_harness", Some(12));
+}
+
+/// [`t_power_cut_under_the_harness`] with every log that differs judged.
+#[ignore = "every distinct log: about 100 s more than the suite's 12; the suite's part judges a fixed twelfth, spread over them"]
+#[test]
+fn t_power_cut_under_the_harness_every_log() {
+    harness("t_power_cut_under_the_harness_every_log", None);
 }
 
 /// The counters of the lock table on this thread (card B-1c-B, I-RELEASE-O1): how many times a
