@@ -225,7 +225,11 @@ pub fn open_under<P: Primitives>(files: &Files) -> Result<Opened<P>, String> {
 }
 
 /// A transaction of `session` at the isolation `rr` chooses, begun.
-pub fn begin<'s, E, P>(t: &Arc<Txns<E, P>>, session: &'s mut Session<E, P>, rr: bool) -> Txn<'s, E, P>
+pub fn begin<'s, E, P>(
+    t: &Arc<Txns<E, P>>,
+    session: &'s mut Session<E, P>,
+    rr: bool,
+) -> Txn<'s, E, P>
 where
     E: Env + Send + Sync + 'static,
     E::File: Send + Sync,

@@ -263,10 +263,12 @@ where
         otherwise: Otherwise,
     ) -> Result<Locked, TxnError> {
         let r = self.step(st, tree, key, Op::Lock(mode), otherwise);
-        self.ending(r).map(|end| if end == End::Skipped {
-            Locked::Skipped
-        } else {
-            Locked::Held
+        self.ending(r).map(|end| {
+            if end == End::Skipped {
+                Locked::Skipped
+            } else {
+                Locked::Held
+            }
         })
     }
 
@@ -303,12 +305,12 @@ where
                 let change = Change::Write { value, key_changed };
                 (RowMode::of(&change), Some(change), true)
             }
-            Op::Write(Write::Delete { moved }) => (RowMode::Update, Some(Change::Delete { moved }), true),
-            Op::Write(Write::DeleteEntry) => (
-                RowMode::Update,
-                Some(Change::Delete { moved: false }),
-                true,
-            ),
+            Op::Write(Write::Delete { moved }) => {
+                (RowMode::Update, Some(Change::Delete { moved }), true)
+            }
+            Op::Write(Write::DeleteEntry) => {
+                (RowMode::Update, Some(Change::Delete { moved: false }), true)
+            }
             Op::Lock(mode) => {
                 let change = match mode {
                     // The shared modes live in the lock table alone (C-T0 §2.2): no layer.
@@ -377,7 +379,8 @@ where
             return Ok(End::Revisited);
         }
         if let Some(change) = change {
-            self.writes.change(tree, key, At::command(st.seq()), change)?;
+            self.writes
+                .change(tree, key, At::command(st.seq()), change)?;
         }
         if matches!(op, Op::Write(_)) {
             // The holder's data flag, set before the SSI writer-side check, which card B-2c
@@ -449,11 +452,12 @@ where
             Newest::None => false,
             Newest::Live { ts } | Newest::Tombstone { ts } => ts > s,
         };
-        let newer = newer && if key_share {
-            self.txns.key_changed_since(tree, key, s)?
-        } else {
-            true
-        };
+        let newer = newer
+            && if key_share {
+                self.txns.key_changed_since(tree, key, s)?
+            } else {
+                true
+            };
         match (newer, self.how.isolation) {
             (false, _) => Ok(true),
             (true, crate::ops::Isolation::ReadCommitted) => Err(TxnError::NotYet(

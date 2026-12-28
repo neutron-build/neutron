@@ -827,20 +827,20 @@ fn how_rr() -> How {
     }
 }
 
-/// The suite's part: 2,000 rounds.
+/// The suite's part: 200 rounds, of which one in eight holds a lower commit. A mutant that
+/// lets the ack go before the commit is visible fails at the first held round; the card's
+/// 10,000 rounds are the ignored whole. Each round is a commit, which syncs the WAL.
 #[test]
 fn t_rr_put_after_own_delete() {
-    let held = in_time("t_rr_put_after_own_delete", || {
-        own_delete(2_000, 0x5EED_0001)
-    })
-    .unwrap_or_else(|e| panic!("t_rr_put_after_own_delete: {e:?}"));
-    println!("t_rr_put_after_own_delete: 2,000 rounds, {held} with a lower commit held");
+    let held = in_time("t_rr_put_after_own_delete", || own_delete(200, 0x5EED_0001))
+        .unwrap_or_else(|e| panic!("t_rr_put_after_own_delete: {e:?}"));
+    println!("t_rr_put_after_own_delete: 200 rounds, {held} with a lower commit held");
     assert!(held > 0, "no round held a lower commit");
 }
 
 /// The whole: the card's 10,000 rounds.
 #[test]
-#[ignore = "the whole of t_rr_put_after_own_delete: 10,000 rounds; the suite's part runs 2,000"]
+#[ignore = "the whole of t_rr_put_after_own_delete: 10,000 rounds; the suite's part runs 200"]
 fn t_rr_put_after_own_delete_full() {
     let held = in_time("t_rr_put_after_own_delete_full", || {
         own_delete(10_000, 0x5EED_0002)

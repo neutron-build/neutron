@@ -450,9 +450,21 @@ fn judge(h: &[Tx], count: &mut Count) -> Result<Vec<State>, String> {
     Ok(all)
 }
 
-/// One seed: the two sessions' work and its log.
-fn run(seed: u64, txns: u64) -> (Vec<Tx>, Vec<Op<Note>>) {
+/// A moment in each call that acts on the disk, as on a real one (`LogEnv::pausing`): with it,
+/// the other session has time to take a snapshot while a commit's record is written and not
+/// yet synced. A commit made visible before its sync (mutant DONE-BEFORE-SYNC) is then seen by
+/// a snapshot before the sync, and the cut before the sync loses what was seen.
+fn slow() {
+    std::thread::sleep(Duration::from_micros(300));
+}
+
+/// One seed: the two sessions' work and its log. With `slow_disk`, each call that acts on the
+/// disk takes a moment.
+fn run(seed: u64, txns: u64, slow_disk: bool) -> (Vec<Tx>, Vec<Op<Note>>) {
     let (env, t) = kit::open(kit::base()).unwrap();
+    if slow_disk {
+        env.pausing(slow);
+    }
     env.note(Note::Opened);
     let out = Mutex::new(Vec::new());
     scope(|s| {
@@ -492,7 +504,7 @@ fn history(name: &str, runs: u64) {
                 for seed in (100 + w..100 + runs).step_by(WORKERS) {
                     let r = std::panic::catch_unwind(|| {
                         let mut m = Count::new();
-                        let r = judge(&run(seed, TXNS).0, &mut m);
+                        let r = judge(&run(seed, TXNS, false).0, &mut m);
                         (m, r.err())
                     });
                     let (m, e) =
@@ -536,7 +548,7 @@ fn t_history_full() {
 /// The smallest seed's log has an `Opened` note and commits: what the sweep needs.
 #[test]
 fn a_seed_makes_a_log() {
-    let (h, ops) = run(1, 2);
+    let (h, ops) = run(1, 2, false);
     assert!(h.len() >= 4);
     assert!(ops.contains(&Op::Note(Note::Opened)));
     assert!(
@@ -788,7 +800,7 @@ fn milestone(name: &str, seeds: u64, first: u64, every: usize, whole: bool) {
     let mut states = 0;
     for seed in first..first + seeds {
         let began = Instant::now();
-        let (h, ops) = run(seed, TXNS);
+        let (h, ops) = run(seed, TXNS, true);
         let ran = began.elapsed();
         let all = judge(&h, &mut count).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let (n, k) =
@@ -815,4 +827,16 @@ fn milestone(name: &str, seeds: u64, first: u64, every: usize, whole: bool) {
     );
     reached(&count, states).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(kinds.again > 0, "{name}: no state went on to a second open");
+    // Every kind of state the run makes is judged at least once: the disk's plain states, its
+    // torn writes, the heads of its writes, and the seeded random ones where the loose
+    // operations are many. Every set of the loose operations is the whole's alone.
+    assert!(
+        kinds.plain > 0 && kinds.torn > 0 && kinds.heads > 0 && kinds.random > 0,
+        "{name}: kinds judged: {kinds:?}"
+    );
+    if whole {
+        assert!(kinds.sets > 0, "{name}: no set judged: {kinds:?}");
+    } else {
+        assert_eq!(kinds.sets, 0, "{name}: the part judges no set: {kinds:?}");
+    }
 }

@@ -46,6 +46,16 @@
 //!   (§5.1, §11.2): [`ops`]'s `step`, each checked after the key's lock; with **I-HALLOWEEN**'s
 //!   own reads and the scans of §4, and K-1's one place where an error ends a transaction.
 //!
+//! # MILESTONE 1 (card B-1c-C)
+//!
+//! Two sessions work on one store through [`ops`] and [`commit`], at READ COMMITTED and
+//! REPEATABLE READ; the power goes at any moment; after the next open, what was acked is there
+//! and nothing else. `tests/milestone.rs` stands for it: `t_history` runs two hundred seeds of
+//! random transactions and judges each read, each scan, each write and each refusal against a
+//! plain map built from the acked history; `t_milestone_1` does the same with the power cut at
+//! every call of the disk, and judges every crash state after the reopening through a session.
+//! What the card leaves out, and who builds it, is said in [`ops`]'s header.
+//!
 //! # Order of the mutexes (§2.6 "Short internal mutexes")
 //!
 //! The SSI mutex (a later card), then the sequencer of [`timeline`], then the WAL's two

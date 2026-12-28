@@ -69,7 +69,6 @@ impl Scan {
             Bound::Excluded(k) => upper(k),
         }
     }
-
 }
 
 impl<E, P> Txns<E, P>
@@ -104,7 +103,12 @@ where
     }
 
     /// What an entry holds, read whole: a chain's value (S-STORE §6.7), or the inline body.
-    fn whole(&self, tree: &Tree<P>, value: &[u8], view: &ValueView<'_>) -> Result<Vec<u8>, TxnError> {
+    fn whole(
+        &self,
+        tree: &Tree<P>,
+        value: &[u8],
+        view: &ValueView<'_>,
+    ) -> Result<Vec<u8>, TxnError> {
         if view.holds_chain() {
             LiveTree::new(&self.store().pool, tree)
                 .read_chain(value)
@@ -119,12 +123,7 @@ where
     /// there is no version; a tombstone is absent; a value is read whole. A provisional entry
     /// at `S < u64::MAX` is never landed on by the seek, since it sorts first in its group, and
     /// one met here is XX001 (card B-1c-E, E-3).
-    fn version_at(
-        &self,
-        tree: TreeId,
-        key: &[u8],
-        s: u64,
-    ) -> Result<Option<Vec<u8>>, TxnError> {
+    fn version_at(&self, tree: TreeId, key: &[u8], s: u64) -> Result<Option<Vec<u8>>, TxnError> {
         let found = self.handle(tree)?;
         let Some((entry, value)) = self.next_entry(&found, &seek(key, s))? else {
             return Ok(None);
