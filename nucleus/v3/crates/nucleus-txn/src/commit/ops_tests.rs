@@ -716,3 +716,136 @@ fn t_refused_before_the_append_by_each_write() {
     )
     .unwrap_or_else(|e| panic!("t_refused_before_the_append_by_each_write: {e}"));
 }
+
+/// C-T0 §3.4 "No 40001 against your own delete" (mutant ACK-BEFORE-VISIBLE). `rounds` rounds:
+/// a session deletes a key and commits, then begins a REPEATABLE READ transaction and puts the
+/// key: never 40001, since the ack waits for `visible_ts ≥ c` and the snapshot is at or above
+/// the tombstone. At random, one round in eight, a lower commit of another session is held
+/// before its apply by the hook and let go by a third thread: the delete's commit waits for
+/// its visibility behind it, and without that wait its own tombstone would be above the next
+/// snapshot. How many rounds had a commit held is told: some must.
+fn own_delete(rounds: usize, seed: u64) -> Result<usize, TxnError> {
+    use crate::ops::step::Op;
+    let env = Arc::new(MemEnv::new(7));
+    let t = two_trees::<MemEnv, Std>(&env, 8, 4).map_err(|_| TxnError::Limits("the store"))?;
+    let (mut rng, mut held) = (seed | 1, 0usize);
+    let mut a = t.session()?;
+    for _ in 0..rounds {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let lower = if rng % 8 == 0 {
+            // C commits on its own thread; the hook holds it at `Applying(0)` until the test.
+            let (held_to, held_from) = mpsc::channel::<()>();
+            let (let_to, let_from) = mpsc::channel::<()>();
+            let c_n: Arc<std::sync::Mutex<Option<u64>>> = Arc::new(std::sync::Mutex::new(None));
+            {
+                let (c_n, held_to, let_from) = (
+                    Arc::clone(&c_n),
+                    Arc::new(std::sync::Mutex::new(held_to)),
+                    Arc::new(std::sync::Mutex::new(let_from)),
+                );
+                *t.hook.lock().unwrap() = Some(Arc::new(move |n, at| {
+                    if c_n.lock().unwrap().is_some_and(|mine| mine == n) && at == At::Applying(0) {
+                        let _ = held_to.lock().unwrap().send(());
+                        let _ = let_from
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(60));
+                    }
+                }));
+            }
+            let t2 = Arc::clone(&t);
+            let c = std::thread::spawn(move || -> Result<(), TxnError> {
+                let mut s = t2.session()?;
+                let mut txn = t2.begin(&mut s, &how(&mem(), &mem()))?;
+                *c_n.lock().unwrap() = Some(txn.id.n);
+                put(
+                    &mut txn,
+                    2,
+                    b"other",
+                    Change::Write {
+                        value: b"o",
+                        key_changed: false,
+                    },
+                )?;
+                txn.commit_as(CommitMode::On)
+                    .map(|_| ())
+                    .map_err(said_commit)
+            });
+            held_from
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|_| TxnError::Limits("the lower commit was not held"))?;
+            // The third thread lets it go.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2));
+                let _ = let_to.send(());
+            });
+            Some(c)
+        } else {
+            None
+        };
+        // A deletes `k` and commits; behind the lower commit, it waits for its visibility.
+        let mut x = t.begin(&mut a, &how(&mem(), &mem()))?;
+        let st = x.statement()?;
+        x.step(
+            &st,
+            1,
+            b"k",
+            Op::Write(Write::Delete { moved: false }),
+            Otherwise::Wait,
+        )?;
+        x.commit_as(CommitMode::On).map_err(said_commit)?;
+        // A begins REPEATABLE READ and puts `k`: never 40001.
+        let mut y = t.begin(&mut a, &how_rr())?;
+        let st = y.statement()?;
+        y.step(
+            &st,
+            1,
+            b"k",
+            Op::Write(Write::Put {
+                value: b"v",
+                key_changed: false,
+            }),
+            Otherwise::Wait,
+        )?;
+        y.rollback();
+        if let Some(c) = lower {
+            *t.hook.lock().unwrap() = None;
+            c.join().map_err(|_| TxnError::Limits("C's thread"))??;
+            held += 1;
+        }
+    }
+    Ok(held)
+}
+
+/// [`how`] at REPEATABLE READ.
+fn how_rr() -> How {
+    How {
+        isolation: Isolation::RepeatableRead,
+        ..how(&mem(), &mem())
+    }
+}
+
+/// The suite's part: 2,000 rounds.
+#[test]
+fn t_rr_put_after_own_delete() {
+    let held = in_time("t_rr_put_after_own_delete", || {
+        own_delete(2_000, 0x5EED_0001)
+    })
+    .unwrap_or_else(|e| panic!("t_rr_put_after_own_delete: {e:?}"));
+    println!("t_rr_put_after_own_delete: 2,000 rounds, {held} with a lower commit held");
+    assert!(held > 0, "no round held a lower commit");
+}
+
+/// The whole: the card's 10,000 rounds.
+#[test]
+#[ignore = "the whole of t_rr_put_after_own_delete: 10,000 rounds; the suite's part runs 2,000"]
+fn t_rr_put_after_own_delete_full() {
+    let held = in_time("t_rr_put_after_own_delete_full", || {
+        own_delete(10_000, 0x5EED_0002)
+    })
+    .unwrap_or_else(|e| panic!("t_rr_put_after_own_delete_full: {e:?}"));
+    println!("t_rr_put_after_own_delete_full: 10,000 rounds, {held} with a lower commit held");
+    assert!(held > 0, "no round held a lower commit");
+}

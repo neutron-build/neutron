@@ -12,13 +12,14 @@ mod kit;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nucleus_env::MemEnv;
 use nucleus_mem::Account;
 use nucleus_store::poison::{ENGINE_INVARIANT, Sqlstate};
-use nucleus_store::sync::StdPrimitives as Std;
+use nucleus_store::sync::{Primitives, StdPrimitives as Std};
 use nucleus_store::wal::writer::CommitMode;
+use nucleus_store_testkit::{Bounds, Explore, Harness, Shuttle, census, check};
 use nucleus_txn::TxnError;
 use nucleus_txn::commit::{CommitError, Txns};
 use nucleus_txn::ops::{Done, Isolation, Locked, Scan, Write};
@@ -486,4 +487,155 @@ fn t_unknown_is_said() {
         code(t.begin(&mut a, &kit::simple(Isolation::ReadCommitted))),
         "58030"
     );
+}
+
+/// How many PCT executions the suite's part of each test runs; the card's 1,000 is the ignored
+/// test beside it.
+const PCT_SUITE: usize = 200;
+
+/// The PCT bounds of the two tests: seed, depth 3, as many executions as given.
+fn pct_bounds(executions: usize) -> Bounds {
+    Bounds {
+        explore: Explore::Pct {
+            seed: 0xB1CC_0001,
+            depth: 3,
+            executions,
+        },
+        max_steps: 1_000_000,
+    }
+}
+
+/// W1 holds the key; W2, whose snapshot may be older than W1's commit, waits for it. Two RR
+/// transactions write one key at once, on two threads: one gets its error, or the second's
+/// snapshot has the first's commit. For a put, that error is 40001 and never a lost update
+/// (I-WW; `t_rr_check_after_wait`); for an insert, 23505 and never two live rows (I-UNIQUE;
+/// `t_unique_after_wait`). Mutant CHECK-BEFORE-LOCK: the check runs before the acquire, so
+/// the waiter writes over the row it never saw.
+fn after_wait<H: Harness + Primitives>(insert: bool) -> Result<(), String> {
+    let (_env, t) = kit::open_under::<H>(kit::base())?;
+    let mut a = t.session().map_err(|e| e.sqlstate())?;
+    if !insert {
+        kit::put1(&t, &mut a, b"a", V);
+    }
+    let write =
+        move |t: Arc<Txns<kit::Disk, H>>, v: &'static [u8]| -> Result<Option<u64>, &'static str> {
+            let mut s = t.session().map_err(|e| e.sqlstate())?;
+            let mut x = t
+                .begin(&mut s, &kit::simple(Isolation::RepeatableRead))
+                .map_err(|e| e.sqlstate())?;
+            let st = x.statement().map_err(|e| e.sqlstate())?;
+            let op = if insert {
+                Write::Insert { value: v }
+            } else {
+                Write::Put {
+                    value: v,
+                    key_changed: false,
+                }
+            };
+            let _ = x.write(&st, 1, b"a", op).map_err(|e| e.sqlstate())?;
+            // The answer carries the statement's snapshot, so that two commits can be ordered by it.
+            let s = st.snapshot();
+            x.commit()
+                .map(|c| c.map(|c| c * 1000 + s))
+                .map_err(|e| e.sqlstate())
+        };
+    let (t1, t2) = (Arc::clone(&t), Arc::clone(&t));
+    let (h1, h2) = (
+        H::spawn(move || write(t1, b"1")),
+        H::spawn(move || write(t2, b"2")),
+    );
+    let got = [H::join(h1)?, H::join(h2)?];
+    let ok: Vec<_> = got.iter().filter_map(|r| r.ok().flatten()).collect();
+    let want = if insert { "23505" } else { "40001" };
+    let fine = match ok.len() {
+        1 => got.contains(&Err(want)),
+        // Both committed: the later one's snapshot has the earlier one's commit.
+        2 if !insert => {
+            let (x, y) = (ok[0].min(ok[1]), ok[0].max(ok[1]));
+            y % 1000 >= x / 1000
+        }
+        _ => false,
+    };
+    if fine {
+        Ok(())
+    } else {
+        Err(format!("{got:?}"))
+    }
+}
+
+/// One PCT test: `executions` executions of [`after_wait`] under the harness.
+fn pct(name: &str, insert: bool, executions: usize) {
+    // The base files are made once, outside the model checker.
+    let _ = kit::base();
+    let at = Instant::now();
+    let r = check(pct_bounds(executions), move || {
+        after_wait::<Shuttle>(insert)
+    });
+    let said = match &r {
+        Ok(r) => format!("{r:?}"),
+        Err(e) => format!("{e:?}").chars().take(900).collect(),
+    };
+    println!(
+        "{name}: {executions} executions, {:?}, {said}",
+        at.elapsed()
+    );
+    assert!(r.is_ok(), "{name}: {said}");
+}
+
+/// The share of 1,000 executions that fail: the census of [`after_wait`], which a mutant is
+/// run under.
+fn share(name: &str, insert: bool) {
+    let _ = kit::base();
+    let at = Instant::now();
+    let r = census(pct_bounds(1000), move || after_wait::<Shuttle>(insert));
+    match r {
+        Ok(c) => println!(
+            "{name}: {} of {} executions fail, {c:?}, {:?}",
+            c.failing,
+            c.executions,
+            at.elapsed()
+        ),
+        Err(f) => println!("{name}: the census ended early: {f}"),
+    }
+}
+
+/// I-WW, checked after the lock (C-T0 §5.1; mutant CHECK-BEFORE-LOCK).
+#[test]
+fn t_rr_check_after_wait() {
+    pct("t_rr_check_after_wait", false, PCT_SUITE);
+}
+
+/// I-UNIQUE, checked after the lock (C-T0 §5.3; mutant CHECK-BEFORE-LOCK).
+#[test]
+fn t_unique_after_wait() {
+    pct("t_unique_after_wait", true, PCT_SUITE);
+}
+
+/// [`t_rr_check_after_wait`] with the card's 1,000 executions.
+#[test]
+#[ignore = "the whole of t_rr_check_after_wait: 1,000 executions; the suite's part runs 200"]
+fn t_rr_check_after_wait_full() {
+    pct("t_rr_check_after_wait_full", false, 1000);
+}
+
+/// [`t_unique_after_wait`] with the card's 1,000 executions.
+#[test]
+#[ignore = "the whole of t_unique_after_wait: 1,000 executions; the suite's part runs 200"]
+fn t_unique_after_wait_full() {
+    pct("t_unique_after_wait_full", true, 1000);
+}
+
+/// What share of 1,000 executions of [`t_rr_check_after_wait`] fails: green, 0; under a mutant,
+/// its share.
+#[test]
+#[ignore = "a census: what a mutant's share of 1,000 is; nothing to judge in a correct build"]
+fn t_rr_check_after_wait_census() {
+    share("t_rr_check_after_wait_census", false);
+}
+
+/// What share of 1,000 executions of [`t_unique_after_wait`] fails.
+#[test]
+#[ignore = "a census: what a mutant's share of 1,000 is; nothing to judge in a correct build"]
+fn t_unique_after_wait_census() {
+    share("t_unique_after_wait_census", true);
 }
