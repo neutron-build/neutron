@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::{At, CommitError, Txn, Txns};
 use crate::TxnError;
+use crate::ops::{How, Isolation};
 use crate::row_locks::{Got, Otherwise, RowMode, Taken, Want};
 use crate::wait::tests::{NEVER, PCT, Said, acquire, in_time, run, text};
 use crate::wait::{Cancel, Owner, Session};
@@ -63,6 +64,29 @@ pub(crate) fn limits() -> Limits {
 /// More `ws_mem` and `lock_mem` than any test here needs, unless a test wants a cap.
 pub(crate) fn mem() -> Arc<dyn Account> {
     Capped::new(1 << 24, None)
+}
+
+/// How the tests of the commit path begin a transaction (card B-1c-C): READ COMMITTED, `On`,
+/// these tests' limits and the two accounts. The tests go on as they did; only the call changed.
+pub(crate) fn how(ws_mem: &Arc<dyn Account>, lock_mem: &Arc<dyn Account>) -> How {
+    how_with(limits(), ws_mem, lock_mem)
+}
+
+/// [`how`] with other limits.
+pub(crate) fn how_with(
+    limits: Limits,
+    ws_mem: &Arc<dyn Account>,
+    lock_mem: &Arc<dyn Account>,
+) -> How {
+    How {
+        isolation: Isolation::ReadCommitted,
+        mode: CommitMode::On,
+        lock_timeout: None,
+        deadlock_timeout: Duration::ZERO,
+        limits,
+        ws_mem: Arc::clone(ws_mem),
+        lock_mem: Arc::clone(lock_mem),
+    }
 }
 
 type Std = StdPrimitives;
@@ -290,7 +314,7 @@ where
     E::File: Send + Sync,
     P: Primitives,
 {
-    let mut txn = t.begin(session, limits(), &mem(), &mem())?;
+    let mut txn = t.begin(session, &how(&mem(), &mem()))?;
     write_rows(&mut txn, k)?;
     Ok(txn)
 }
@@ -443,7 +467,7 @@ fn t_no_data_no_record() {
         // A holds a lock and writes nothing.
         let mut a = t.session()?;
         let owner = Arc::clone(a.owner());
-        let mut txn = t.begin(&mut a, limits(), &mem(), &mem())?;
+        let mut txn = t.begin(&mut a, &how(&mem(), &mem()))?;
         let taken = lock(&mut txn, 1, b"k", RowMode::Update)?;
         drop(taken);
         assert_eq!(txn.writes.rows(), 0);
@@ -453,7 +477,7 @@ fn t_no_data_no_record() {
             let (t, to) = (Arc::clone(&t), to.clone());
             std::thread::spawn(move || {
                 let mut b = t.session().unwrap();
-                let mut txn = t.begin(&mut b, limits(), &mem(), &mem()).unwrap();
+                let mut txn = t.begin(&mut b, &how(&mem(), &mem())).unwrap();
                 let want = Want {
                     tree: 1,
                     key: b"k",
@@ -475,15 +499,15 @@ fn t_no_data_no_record() {
         from.recv_timeout(Duration::from_secs(20)).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         // A commits: nothing was written, and it is committed.
-        assert_eq!(txn.commit(CommitMode::On), Ok(None));
+        assert_eq!(txn.commit_as(CommitMode::On), Ok(None));
         assert!(owner.has_ended());
         assert!(owner.commit_ts().is_none());
         assert_eq!(wal.writer().position().unwrap(), before);
         assert!(waiter.join().unwrap(), "B was not granted A's lock");
         // Nothing at all.
         let mut c = t.session()?;
-        let txn = t.begin(&mut c, limits(), &mem(), &mem())?;
-        assert_eq!(txn.commit(CommitMode::Off), Ok(None));
+        let txn = t.begin(&mut c, &how(&mem(), &mem()))?;
+        assert_eq!(txn.commit_as(CommitMode::Off), Ok(None));
         assert!(c.owner().has_ended());
         assert!(c.owner().commit_ts().is_none());
         assert_eq!(wal.writer().position().unwrap(), before);
@@ -521,9 +545,11 @@ fn a_transaction_dropped_is_an_abort() {
                 let mut s = t.session()?;
                 let mut txn = t.begin(
                     &mut s,
-                    limits(),
-                    &(Arc::clone(&ws) as Arc<dyn Account>),
-                    &(Arc::clone(&lm) as Arc<dyn Account>),
+                    &how_with(
+                        limits(),
+                        &(Arc::clone(&ws) as Arc<dyn Account>),
+                        &(Arc::clone(&lm) as Arc<dyn Account>),
+                    ),
                 )?;
                 put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
                 assert!(ws.used() > 0 && lm.used() > 0);
@@ -536,9 +562,11 @@ fn a_transaction_dropped_is_an_abort() {
                 let mut s = t.session()?;
                 let mut txn = t.begin(
                     &mut s,
-                    limits(),
-                    &(Arc::clone(&ws) as Arc<dyn Account>),
-                    &(Arc::clone(&lm) as Arc<dyn Account>),
+                    &how_with(
+                        limits(),
+                        &(Arc::clone(&ws) as Arc<dyn Account>),
+                        &(Arc::clone(&lm) as Arc<dyn Account>),
+                    ),
                 )?;
                 put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
                 txn.rollback();
@@ -552,9 +580,11 @@ fn a_transaction_dropped_is_an_abort() {
                 let mut s = t2.session()?;
                 let mut txn = t2.begin(
                     &mut s,
-                    limits(),
-                    &(ws2 as Arc<dyn Account>),
-                    &(lm2 as Arc<dyn Account>),
+                    &how_with(
+                        limits(),
+                        &(ws2 as Arc<dyn Account>),
+                        &(lm2 as Arc<dyn Account>),
+                    ),
                 )?;
                 put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
                 panic!("the test's own, in phase Open");
@@ -569,12 +599,14 @@ fn a_transaction_dropped_is_an_abort() {
                 let mut s = t.session()?;
                 let mut txn = t.begin(
                     &mut s,
-                    limits(),
-                    &(Arc::clone(&ws) as Arc<dyn Account>),
-                    &(Arc::clone(&lm) as Arc<dyn Account>),
+                    &how_with(
+                        limits(),
+                        &(Arc::clone(&ws) as Arc<dyn Account>),
+                        &(Arc::clone(&lm) as Arc<dyn Account>),
+                    ),
                 )?;
                 put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
-                assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+                assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(2)));
                 assert!(wal.writer().position().unwrap() > before);
                 assert_eq!(
                     (ws.used(), lm.used()),
@@ -621,7 +653,7 @@ fn t_every_refusal_is_an_abort() {
                 let canceller = s.canceller();
                 let txn = begin(&t, &mut s, 2)?;
                 canceller.cancel(Cancel::Request)?;
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 assert_eq!(
                     answer,
                     Err(CommitError::Aborted(TxnError::Canceled(Cancel::Request)))
@@ -632,7 +664,7 @@ fn t_every_refusal_is_an_abort() {
                 untouched(&t, before, visible);
                 let mut next = t.session()?;
                 let txn = begin(&t, &mut next, 3)?;
-                assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+                assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(2)));
             }
             // A record too long: limits that allow more than a segment's longest record.
             {
@@ -651,7 +683,7 @@ fn t_every_refusal_is_an_abort() {
                     bytes: 6 << 20,
                     record: 6 << 20,
                 };
-                let mut txn = t.begin(&mut s, roomy, &mem(), &mem())?;
+                let mut txn = t.begin(&mut s, &how_with(roomy, &mem(), &mem()))?;
                 let big = vec![7u8; 2_500_000];
                 put(
                     &mut txn,
@@ -663,7 +695,7 @@ fn t_every_refusal_is_an_abort() {
                     },
                 )?;
                 assert!(txn.writes.record_len() > max_record_len(u64::from(SEG)));
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 assert!(
                     matches!(
                         answer,
@@ -676,7 +708,7 @@ fn t_every_refusal_is_an_abort() {
                 untouched(&t, before, visible);
                 let mut next = t.session()?;
                 let txn = begin(&t, &mut next, 3)?;
-                assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+                assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(2)));
             }
             // A refused charge for the ops.
             {
@@ -692,7 +724,7 @@ fn t_every_refusal_is_an_abort() {
                     refuse: std::sync::atomic::AtomicBool::new(false),
                 });
                 let ws: Arc<dyn Account> = tight.clone();
-                let mut txn = t.begin(&mut s, limits(), &ws, &mem())?;
+                let mut txn = t.begin(&mut s, &how_with(limits(), &ws, &mem()))?;
                 write_rows(&mut txn, 2)?;
                 // The write set's own charge stands, and it is this account's: at least what the
                 // set counts, which leaves the key log's spare room out.
@@ -700,7 +732,7 @@ fn t_every_refusal_is_an_abort() {
                 assert!(tight.used.load(Ordering::SeqCst) >= txn.writes.bytes());
                 // The account refuses from now on: the ops' Vec's charge, and nothing before it.
                 tight.refuse.store(true, Ordering::SeqCst);
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 assert_eq!(
                     answer,
                     Err(CommitError::Aborted(TxnError::OutOfMemory(Refused {
@@ -712,7 +744,7 @@ fn t_every_refusal_is_an_abort() {
                 untouched(&t, before, visible);
                 let mut next = t.session()?;
                 let txn = begin(&t, &mut next, 3)?;
-                assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+                assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(2)));
             }
             // A stopped store: aborted, with no data too (C-3); and the next commit as well. The
             // sessions are made before the stop, since the stop refuses a new session.
@@ -728,18 +760,18 @@ fn t_every_refusal_is_an_abort() {
                 // has begun is aborted by its commit.
                 let (with, nothing, mut again) = (
                     begin(&t, &mut s, 2)?,
-                    t.begin(&mut none, limits(), &mem(), &mem())?,
-                    t.begin(&mut next, limits(), &mem(), &mem())?,
+                    t.begin(&mut none, &how(&mem(), &mem()))?,
+                    t.begin(&mut next, &how(&mem(), &mem()))?,
                 );
                 // A key of its own: `with` holds the keys of commit 2.
                 put(&mut again, 1, b"again", change(&rows(2)[0].2))?;
                 t.store().pool.poison().mark(Sqlstate::IoError);
                 t.store().pool.broadcast();
                 let stopped = Err(CommitError::Aborted(TxnError::Stopped(Sqlstate::IoError)));
-                assert_eq!(with.commit(CommitMode::On), stopped);
+                assert_eq!(with.commit_as(CommitMode::On), stopped);
                 assert_eq!(stopped.as_ref().err().unwrap().sqlstate(), "58030");
-                assert_eq!(nothing.commit(CommitMode::Off), stopped);
-                assert_eq!(again.commit(CommitMode::On), stopped);
+                assert_eq!(nothing.commit_as(CommitMode::Off), stopped);
+                assert_eq!(again.commit_as(CommitMode::On), stopped);
                 assert_eq!(t.store().pool.poison().class(), Some(Sqlstate::IoError));
                 untouched(&t, before, visible);
             }
@@ -759,7 +791,7 @@ fn t_every_refusal_is_an_abort() {
                         }
                     }));
                 }
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 *t.hook.lock().unwrap() = None;
                 assert_eq!(answer, Ok(Some(2)), "a cancel set at {place:?}");
                 // The flag stands: the commit never looked at it again.
@@ -799,7 +831,7 @@ fn t_stopped_before_the_append() {
                         }
                     }));
                 }
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 *t.hook.lock().unwrap() = None;
                 assert_eq!(t.store().pool.poison().class(), Some(Sqlstate::IoError));
                 assert_eq!(
@@ -860,8 +892,8 @@ fn t_a_panic_at_every_step() {
                 // refuses a session and a begin.
                 let (mut b, mut c, mut d) = (t.session()?, t.session()?, t.session()?);
                 let (next, mut taker) = (
-                    t.begin(&mut c, limits(), &mem(), &mem())?,
-                    t.begin(&mut d, limits(), &mem(), &mem())?,
+                    t.begin(&mut c, &how(&mem(), &mem()))?,
+                    t.begin(&mut d, &how(&mem(), &mem()))?,
                 );
                 // The filler: the buffer has room for one more record the size of A's, and no more.
                 let w_buf = u64::from(SEG) / 4 + 57;
@@ -885,7 +917,7 @@ fn t_a_panic_at_every_step() {
                     let (t, to) = (Arc::clone(&t), to.clone());
                     std::thread::spawn(move || {
                         let mut w = t.session().unwrap();
-                        let mut txn = t.begin(&mut w, limits(), &mem(), &mem()).unwrap();
+                        let mut txn = t.begin(&mut w, &how(&mem(), &mem())).unwrap();
                         let want = Want {
                             tree: 1,
                             key: &[b'b', 2],
@@ -926,7 +958,7 @@ fn t_a_panic_at_every_step() {
                     }));
                 }
                 let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    txn.commit(CommitMode::On)
+                    txn.commit_as(CommitMode::On)
                 }));
                 *t.hook.lock().unwrap() = None;
                 assert!(answer.is_err(), "{place:?}: the hook did not panic");
@@ -953,7 +985,7 @@ fn t_a_panic_at_every_step() {
                         assert_eq!(class, None, "{place:?}");
                         // Another gets the room A held: B's commit, the size of A's, goes through.
                         let b_txn = begin(&t, &mut b, 4)?;
-                        assert_eq!(b_txn.commit(CommitMode::On), Ok(Some(2)), "{place:?}");
+                        assert_eq!(b_txn.commit_as(CommitMode::On), Ok(Some(2)), "{place:?}");
                     }
                     // Another gets A's locks: a free lock is granted with no look at the mark.
                     let taken = lock(&mut taker, 1, b"a", RowMode::NoKeyUpdate)?;
@@ -979,7 +1011,7 @@ fn t_a_panic_at_every_step() {
                     // The next commit is refused: the store has stopped.
                     assert!(
                         matches!(
-                            next.commit(CommitMode::On),
+                            next.commit_as(CommitMode::On),
                             Err(CommitError::Aborted(TxnError::Stopped(ENGINE_INVARIANT)))
                         ),
                         "{place:?}: a commit in the stopped store"
@@ -1030,7 +1062,7 @@ where
     E::File: Send + Sync,
     P: Primitives,
 {
-    let mut txn = t.begin(session, limits(), &mem(), &mem())?;
+    let mut txn = t.begin(session, &how(&mem(), &mem()))?;
     for (tree, key, value) in rows(k) {
         txn.writes
             .change(tree, &key, Write::command(1), change(&value))?;
@@ -1198,7 +1230,7 @@ fn beside(place: At, what: Beside, mode: CommitMode, fail: Option<usize>) -> Run
                     *other = Some(std::thread::spawn(move || {
                         let answer = match t.session() {
                             Ok(mut s) => match begin_unlocked(&t, &mut s, rows_of(B)) {
-                                Ok(txn) => txn.commit(CommitMode::On),
+                                Ok(txn) => txn.commit_as(CommitMode::On),
                                 Err(e) => Err(CommitError::Aborted(e)),
                             },
                             Err(e) => Err(CommitError::Aborted(e)),
@@ -1242,7 +1274,7 @@ fn beside(place: At, what: Beside, mode: CommitMode, fail: Option<usize>) -> Run
     }
     let mut s = t.session().unwrap();
     let txn = begin(&t, &mut s, rows_of(A)).unwrap();
-    let answer = txn.commit(mode);
+    let answer = txn.commit_as(mode);
     tell(&env, A, mode, &answer);
     let other = other.lock().unwrap().take().map(|h| h.join().unwrap());
     *t.hook.lock().unwrap() = None;
@@ -1418,7 +1450,7 @@ fn judge(
         let k = 10 + (counts.again % 40) as u64;
         let mut s = t.session().map_err(|e| format!("a session: {e}"))?;
         let txn = begin(&t, &mut s, k).map_err(|e| format!("the begin: {e}"))?;
-        let ts = match txn.commit(CommitMode::On) {
+        let ts = match txn.commit_as(CommitMode::On) {
             Ok(Some(ts)) => ts,
             other => return Err(format!("the commit more: {other:?}")),
         };
@@ -1966,14 +1998,14 @@ fn under_the_harness<H: Harness>(logs: &Arc<std::sync::Mutex<Logs>>) -> Said {
         H::spawn(move || -> Result<(), String> {
             let mut s = t.session().map_err(text)?;
             for _ in 0..2 {
-                let mut txn = t.begin(&mut s, limits(), &mem(), &mem()).map_err(text)?;
+                let mut txn = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
                 for (tree, key, value) in rows(rows_of(txn.id.n)) {
                     txn.writes
                         .change(tree, &key, Write::command(1), change(&value))
                         .map_err(text)?;
                 }
                 let n = txn.id.n;
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 tell(&env, n, CommitMode::On, &answer);
                 answer.map_err(text)?.ok_or("no ts")?;
             }
@@ -2134,7 +2166,7 @@ fn t_release_o1_counter() {
             let t = two_trees::<MemEnv, Std>(&env, 4, 2).unwrap();
             for locks in [1usize, 1000] {
                 let mut s = t.session()?;
-                let mut txn = t.begin(&mut s, limits(), &mem(), &mem())?;
+                let mut txn = t.begin(&mut s, &how(&mem(), &mem()))?;
                 for i in 0..locks {
                     let key = format!("k{i}");
                     put(
@@ -2157,7 +2189,7 @@ fn t_release_o1_counter() {
                         }
                     }));
                 }
-                let answer = txn.commit(CommitMode::On);
+                let answer = txn.commit_as(CommitMode::On);
                 *t.hook.lock().unwrap() = None;
                 assert_eq!(answer, Ok(Some(1 + a_n)), "{locks} locks");
                 let seen = seen.lock().unwrap();
@@ -2202,7 +2234,7 @@ fn t_the_section_forgets() {
             let mut s = t.session()?;
             for k in 2..1002u64 {
                 let txn = begin(&t, &mut s, k)?;
-                txn.commit(CommitMode::On).unwrap();
+                txn.commit_as(CommitMode::On).unwrap();
                 assert_eq!(
                     wal.writer().snapshot().unwrap().above,
                     0,
@@ -2219,7 +2251,7 @@ fn t_the_section_forgets() {
                     let mut s = t.session()?;
                     for k in first..first + 200 {
                         let txn = begin_unlocked(&t, &mut s, k)?;
-                        txn.commit(CommitMode::On).unwrap();
+                        txn.commit_as(CommitMode::On).unwrap();
                         let above = t
                             .store()
                             .checkpointer
@@ -2299,7 +2331,7 @@ fn commit_room<H: Harness + Primitives>(wait: bool, rounds: usize) -> Result<(),
             H::spawn(move || -> Result<Option<u64>, String> {
                 let mut s = t.session().map_err(text)?;
                 let txn = begin_unlocked::<MemEnv, H>(&t, &mut s, 4).map_err(text)?;
-                let answer = txn.commit(CommitMode::On).map_err(text)?;
+                let answer = txn.commit_as(CommitMode::On).map_err(text)?;
                 b_ended.store(true, Ordering::SeqCst);
                 Ok(answer)
             })
@@ -2310,7 +2342,7 @@ fn commit_room<H: Harness + Primitives>(wait: bool, rounds: usize) -> Result<(),
                 let mut s = t.session().map_err(text)?;
                 let txn = begin_unlocked::<MemEnv, H>(&t, &mut s, 2).map_err(text)?;
                 a_n.store(txn.id.n, Ordering::SeqCst);
-                txn.commit(CommitMode::On).map_err(text)
+                txn.commit_as(CommitMode::On).map_err(text)
             })
         };
         let (a, b) = (H::join(a).map_err(text)??, H::join(b).map_err(text)??);
@@ -2383,7 +2415,7 @@ fn ack_after_visible<H: Harness + Primitives>(rounds: usize) -> Result<(), Strin
                 let txn = begin_unlocked::<MemEnv, H>(&t, &mut sb, 3).map_err(text)?;
                 let _ = b_owner.set(Arc::clone(txn.session.owner()));
                 let ts_b = txn
-                    .commit(CommitMode::On)
+                    .commit_as(CommitMode::On)
                     .map_err(text)?
                     .ok_or("B got no ts")?;
                 // A snapshot at once reads B.
@@ -2411,7 +2443,7 @@ fn ack_after_visible<H: Harness + Primitives>(rounds: usize) -> Result<(), Strin
             })
         };
         let ts_a = txn
-            .commit(CommitMode::On)
+            .commit_as(CommitMode::On)
             .map_err(text)?
             .ok_or("A got no ts")?;
         *t.hook.lock().unwrap() = None;
@@ -2487,7 +2519,7 @@ where
                     yield_now::<H>();
                 }
                 let mut sb = sb;
-                let mut txn = t.begin(&mut sb, limits(), &mem(), &mem()).map_err(text)?;
+                let mut txn = t.begin(&mut sb, &how(&mem(), &mem())).map_err(text)?;
                 let _ = b_owner.set(Arc::clone(txn.session.owner()));
                 put(
                     &mut txn,
@@ -2499,7 +2531,7 @@ where
                     },
                 )
                 .map_err(text)?;
-                txn.commit(CommitMode::On)
+                txn.commit_as(CommitMode::On)
                     .map_err(text)?
                     .ok_or("B got no ts".into())
             })
@@ -2518,7 +2550,7 @@ where
                 {
                     yield_now::<H>();
                 }
-                let mut txn = t.begin(&mut sc, limits(), &mem(), &mem()).map_err(text)?;
+                let mut txn = t.begin(&mut sc, &how(&mem(), &mem())).map_err(text)?;
                 let want = Want {
                     tree: 1,
                     key: b"kb",
@@ -2557,7 +2589,7 @@ where
             })
         };
         let ts_a = txn
-            .commit(CommitMode::On)
+            .commit_as(CommitMode::On)
             .map_err(text)?
             .ok_or("A got no ts")?;
         *t.hook.lock().unwrap() = None;
@@ -2625,7 +2657,7 @@ fn t_syncs_are_shared() {
                 std::thread::spawn(move || -> Result<Option<u64>, String> {
                     let mut s = t.session().map_err(text)?;
                     let txn = begin_unlocked(&t, &mut s, 2 + 2 * i).map_err(text)?;
-                    txn.commit(CommitMode::On).map_err(text)
+                    txn.commit_as(CommitMode::On).map_err(text)
                 })
             })
             .collect();
@@ -2674,3 +2706,6 @@ mod newest_tests;
 mod poison_tests;
 #[path = "stop_tests.rs"]
 mod stop_tests;
+
+#[path = "ops_tests.rs"]
+mod ops_tests;

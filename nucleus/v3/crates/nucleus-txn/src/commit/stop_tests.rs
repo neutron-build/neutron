@@ -40,7 +40,7 @@ use super::poison_tests::{
     Acked, OwnerOnce, gated_under_harness, tick_model, tick_real, wal_under_harness,
 };
 use super::{
-    Disk, Note, Std, base, begin_unlocked, entries, in_time, limits, mem, opts, put, said, text,
+    Disk, Note, Std, base, begin_unlocked, entries, how, in_time, mem, opts, put, said, text,
     two_trees, within,
 };
 use crate::TxnError;
@@ -290,7 +290,7 @@ fn wakeup_race_commit_path<H: Harness + Primitives>(tick: &impl Fn()) -> Result<
         H::spawn(
             move || -> Result<Result<Option<u64>, CommitError>, String> {
                 let txn = begin_unlocked(&t, &mut ss, 2).map_err(text)?;
-                Ok(txn.commit(CommitMode::On))
+                Ok(txn.commit_as(CommitMode::On))
             },
         )
     };
@@ -305,7 +305,7 @@ fn wakeup_race_commit_path<H: Harness + Primitives>(tick: &impl Fn()) -> Result<
                 }
                 let txn = begin_unlocked(&t, &mut sa, 4).map_err(text)?;
                 let _ = a_owner.set(Arc::clone(txn.session.owner()));
-                Ok(txn.commit(CommitMode::On))
+                Ok(txn.commit_as(CommitMode::On))
             },
         )
     };
@@ -318,7 +318,7 @@ fn wakeup_race_commit_path<H: Harness + Primitives>(tick: &impl Fn()) -> Result<
                     yield_now::<H>();
                 }
                 let txn = begin_unlocked(&t, &mut sb, 6).map_err(text)?;
-                Ok(txn.commit(CommitMode::Off))
+                Ok(txn.commit_as(CommitMode::Off))
             },
         )
     };
@@ -472,7 +472,7 @@ fn t_entry_unique_on_the_apply() {
                 .map_err(tell)?;
             assert!(!matches!(inserted, Rooted::Gone), "{what}");
             let mut s = t.session()?;
-            let mut txn = t.begin(&mut s, limits(), &mem(), &mem())?;
+            let mut txn = t.begin(&mut s, &how(&mem(), &mem()))?;
             put(
                 &mut txn,
                 1,
@@ -482,7 +482,7 @@ fn t_entry_unique_on_the_apply() {
                     key_changed: false,
                 },
             )?;
-            let answer = txn.commit(CommitMode::On);
+            let answer = txn.commit_as(CommitMode::On);
             let mark = t.store().pool.poison().class();
             if succeeds {
                 assert_eq!(answer, Ok(Some(c)), "{what}: the mark {mark:?}");

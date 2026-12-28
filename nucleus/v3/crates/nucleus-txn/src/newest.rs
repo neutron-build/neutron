@@ -75,12 +75,12 @@ impl Newest {
 }
 
 /// A tree that is not there: an XX001 of whoever reads it (S-STORE §6.8, §9.1).
-fn not_there(tree: TreeId) -> StoreError {
+pub(crate) fn not_there(tree: TreeId) -> StoreError {
     StoreError::Corrupt(format!("tree {tree} is not there (S-STORE §6.8)"))
 }
 
 /// A provisional entry at the head of a group in a build that writes none (card B-1c-E, E-3).
-fn provisional(tree: TreeId, key: &[u8]) -> StoreError {
+pub(crate) fn provisional(tree: TreeId, key: &[u8]) -> StoreError {
     StoreError::Corrupt(format!(
         "tree {tree}: a provisional entry is at the head of the group of the key {key:02x?}, \
          and no card of this build writes one (S-STORE §7.3, §8.2)"
@@ -134,8 +134,9 @@ where
 
     /// The first entry of `tree` at or after `from`, with its value: one descent (S-STORE
     /// §6.6). `None` at the end of the tree. The store's own call looks at the mark first, and
-    /// a tree that is `dropping` or absent answers `Gone`, as it does to a write.
-    fn seek(&self, tree: TreeId, from: &[u8]) -> Result<Option<EntryPair>, StoreError> {
+    /// a tree that is `dropping` or absent answers `Gone`, as it does to a write. Card B-1c-C's
+    /// reads ([`crate::ops`]) go through it too.
+    pub(crate) fn seek(&self, tree: TreeId, from: &[u8]) -> Result<Option<EntryPair>, StoreError> {
         let found = self
             .store()
             .directory
@@ -154,7 +155,7 @@ where
     /// client read's failure marks nothing (§9.2 "Client reads never poison", and an engine
     /// invariant violation was marked by the store as it was raised), and the read tells the
     /// error's own class. The probe makes no mark.
-    fn read_failed(&self, e: StoreError) -> TxnError {
+    pub(crate) fn read_failed(&self, e: StoreError) -> TxnError {
         match self.store().pool.poison().class() {
             Some(class) => TxnError::Stopped(class),
             None => TxnError::Read {
