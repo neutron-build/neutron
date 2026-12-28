@@ -148,7 +148,7 @@ fn session(
                         let mut scan =
                             Scan::new(k.0, from.as_ref().map(|k| &**k), to.as_ref().map(|k| &**k));
                         let mut rows = Vec::new();
-                        let ev = loop {
+                        loop {
                             let mut given = 0;
                             match x.scan(&st, &mut scan, |k, v| {
                                 rows.push((k.to_vec(), v.to_vec()));
@@ -165,8 +165,7 @@ fn session(
                                 Ok(false) => break Ev::Scan(k.0, from, to, rows),
                                 Err(e) => break refused(&k, &e, false),
                             }
-                        };
-                        ev
+                        }
                     }
                     4 | 5 => match x.write(&st, k.0, &k.1, Write::Insert { value: &v }) {
                         Ok(Done::Applied) => Ev::Inserted(k, v),
@@ -539,7 +538,7 @@ fn t_history_full() {
 fn a_seed_makes_a_log() {
     let (h, ops) = run(1, 2);
     assert!(h.len() >= 4);
-    assert!(ops.iter().any(|o| *o == Op::Note(Note::Opened)));
+    assert!(ops.contains(&Op::Note(Note::Opened)));
     assert!(
         ops.iter()
             .any(|o| matches!(o, Op::Note(Note::Committed(_))))
@@ -547,4 +546,273 @@ fn a_seed_makes_a_log() {
     let mut count = Count::new();
     let all = judge(&h, &mut count).unwrap();
     assert!(all.len() >= 2);
+}
+/// How many seeds the milestone's parts run.
+const SUITE_SEEDS: u64 = 4;
+const FULL_SEEDS: u64 = 8;
+
+use nucleus_store_testkit::disk::{Crash, Keep};
+use nucleus_txn::ops::Isolation;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// What the store holds, read through a session: one REPEATABLE READ transaction, one scan of
+/// each tree.
+fn read_all(t: &Arc<Txns<Disk, Std>>) -> Result<State, String> {
+    let mut s = t.session().map_err(|e| e.to_string())?;
+    let mut x = t
+        .begin(&mut s, &kit::simple(Isolation::RepeatableRead))
+        .map_err(|e| e.to_string())?;
+    let st = x.statement().map_err(|e| e.to_string())?;
+    let mut out = State::new();
+    for tr in [1, 2] {
+        let mut scan = Scan::new(tr, Bound::Unbounded, Bound::Unbounded);
+        x.scan(&st, &mut scan, |k, v| {
+            out.insert((tr, k.to_vec()), v.to_vec());
+            ControlFlow::Continue(())
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// What one judged state was.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Kinds {
+    plain: usize,
+    sets: usize,
+    torn: usize,
+    heads: usize,
+    random: usize,
+    /// The states where one commit more was made and the second open had it.
+    again: usize,
+}
+
+/// The crash states of a cut: `choices`', with the seeded random ones where the loose
+/// operations are too many for every set; with `whole`, every set (`subsets`), as the ignored
+/// wholes judge them (card B-1c-E, B-1c-B-F3).
+fn keeps(crash: &Crash, fresh: bool, whole: bool) -> Vec<Keep> {
+    if whole {
+        return crash.subsets();
+    }
+    if crash.loose() > 7 {
+        return crash.subsets_with(4);
+    }
+    crash.choices(fresh)
+}
+
+/// One crash state: the store opens; its frontier is at least every ts that was told or seen;
+/// read through a session it is exactly the state at its frontier; and in one state of 20 one
+/// commit more is made, and a second open has it.
+fn judge_state(
+    files: &nucleus_store_testkit::disk::Files,
+    all: &[State],
+    told: u64,
+    n: usize,
+) -> Result<bool, String> {
+    let (env, t) = kit::open(files)?;
+    let f = t.store().report.frontier;
+    if f < told {
+        return Err(format!("{told} was told, {f} is there"));
+    }
+    let want = all
+        .get(f as usize)
+        .ok_or_else(|| format!("{f}: a commit nobody made"))?;
+    let got = read_all(&t)?;
+    if got != *want {
+        return Err(format!(
+            "not the state at {f}: {} rows, not {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    let mut again = false;
+    if n.is_multiple_of(20) {
+        let mut s = t.session().map_err(|e| e.to_string())?;
+        let mut x = t
+            .begin(&mut s, &kit::simple(Isolation::ReadCommitted))
+            .map_err(|e| e.to_string())?;
+        let st = x.statement().map_err(|e| e.to_string())?;
+        let _ = x
+            .write(&st, 1, b"z", Write::Insert { value: b"again" })
+            .map_err(|e| e.to_string())?;
+        x.commit().map_err(|e| e.to_string())?;
+        drop(s);
+        drop(t);
+        let (_env, t) = kit::open(&env.now_there())?;
+        let mut want = want.clone();
+        want.insert((1, b"z".to_vec()), b"again".to_vec());
+        let got = read_all(&t)?;
+        if got != want {
+            return Err("the second open does not have the commit more".into());
+        }
+        again = true;
+    }
+    Ok(again)
+}
+
+/// The power goes at every call of the disk after the open, at every state the disk allows
+/// there. The log is walked once in each thread, and no list of `Crash` is kept: each thread
+/// steps its own. `every` thins the states the suite judges; `workers` walk in parallel.
+fn sweep(
+    ops: &[Op<Note>],
+    all: &[State],
+    every: usize,
+    whole: bool,
+    workers: usize,
+) -> Result<(usize, Kinds), String> {
+    let from = ops
+        .iter()
+        .position(|o| *o == Op::Note(Note::Opened))
+        .ok_or("the log has no Opened")?;
+    let next = AtomicUsize::new(0);
+    let total = AtomicUsize::new(0);
+    let kinds = Mutex::new(Kinds::default());
+    let bad: Mutex<Option<String>> = Mutex::new(None);
+    scope(|sc| {
+        for w in 0..workers {
+            let (next, total, kinds, bad) = (&next, &total, &kinds, &bad);
+            sc.spawn(move || {
+                let mut crash = Crash::default();
+                let mut told = 1;
+                for (i, op) in ops.iter().enumerate() {
+                    let was = crash.loose();
+                    crash.step(op);
+                    if let Op::Note(Note::Committed(ts) | Note::Seen(ts)) = op {
+                        told = told.max(*ts);
+                    }
+                    if i < from || !(op.acts() || matches!(op, Op::Note(_))) {
+                        continue;
+                    }
+                    for keep in keeps(&crash, crash.loose() > was, whole) {
+                        let n = next.fetch_add(1, Ordering::Relaxed);
+                        if n % workers != w || !(n / workers).is_multiple_of(every) {
+                            continue;
+                        }
+                        if bad.lock().unwrap().is_some() {
+                            return;
+                        }
+                        let kind = match keep {
+                            Keep::None | Keep::All | Keep::AllBut(_) | Keep::Only(_) => "plain",
+                            Keep::AllTorn(_) | Keep::OnlyTorn(_) => "torn",
+                            Keep::AllHead(..) | Keep::OnlyHead(..) => "heads",
+                            Keep::Random { .. } => "random",
+                            Keep::These(_) => "sets",
+                        };
+                        total.fetch_add(1, Ordering::Relaxed);
+                        match judge_state(&crash.files(keep), all, told, n) {
+                            Ok(again) => {
+                                let mut k = kinds.lock().unwrap();
+                                match kind {
+                                    "plain" => k.plain += 1,
+                                    "torn" => k.torn += 1,
+                                    "heads" => k.heads += 1,
+                                    "random" => k.random += 1,
+                                    _ => k.sets += 1,
+                                }
+                                k.again += usize::from(again);
+                            }
+                            Err(e) => {
+                                *bad.lock().unwrap() = Some(format!("op {i} {keep:?}: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    match bad {
+        Some(e) => Err(e),
+        None => Ok((total.into_inner(), kinds.into_inner().unwrap())),
+    }
+}
+
+/// What a run must reach (the card): commits that wrote, each kind of operation, and 23505,
+/// 40001 and 0A000 at least once.
+fn reached(count: &Count, states: usize) -> Result<(), String> {
+    let get = |what: &str| count.get(what).copied().unwrap_or(0);
+    let least = [
+        ("commits that wrote", 20),
+        ("get", 1),
+        ("scan", 1),
+        ("insert", 1),
+        ("put", 1),
+        ("delete", 1),
+        ("lock", 1),
+        ("23505", 1),
+        ("40001", 1),
+        ("0A000", 1),
+    ];
+    let mut missing = Vec::new();
+    for (what, n) in least {
+        if get(what) < n {
+            missing.push(format!("{what}: {} < {n}", get(what)));
+        }
+    }
+    if states == 0 {
+        missing.push("no state judged".into());
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not reached: {}", missing.join("; ")))
+    }
+}
+
+/// MILESTONE 1, the suite's part: four fixed seeds, every second state of each cut as the
+/// disk's `choices` give them, with four seeded random states where the loose operations are
+/// many (about 30 s on a loaded machine; the whole is the ignored test beside it).
+#[test]
+fn t_milestone_1() {
+    let (seeds, first, every) = (
+        var("B1CC_SEEDS", SUITE_SEEDS),
+        var("B1CC_FIRST", 1),
+        usize::try_from(var("B1CC_EVERY", 2)).unwrap_or(2),
+    );
+    milestone("t_milestone_1", seeds, first, every, false);
+}
+
+/// MILESTONE 1 whole: the card's 8 seeds, and every set of the loose operations at every cut
+/// with something loose.
+#[test]
+#[ignore = "the whole of t_milestone_1: 8 seeds and every set of the loose operations; the suite's part judges fixed seeds with the disk's choices"]
+fn t_milestone_1_full() {
+    milestone("t_milestone_1_full", FULL_SEEDS, 1, 1, true);
+}
+
+fn milestone(name: &str, seeds: u64, first: u64, every: usize, whole: bool) {
+    let at = Instant::now();
+    let mut count = Count::new();
+    let mut kinds = Kinds::default();
+    let mut states = 0;
+    for seed in first..first + seeds {
+        let began = Instant::now();
+        let (h, ops) = run(seed, TXNS);
+        let ran = began.elapsed();
+        let all = judge(&h, &mut count).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let (n, k) =
+            sweep(&ops, &all, every, whole, WORKERS).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        println!(
+            "{name}: seed {seed}: {} commits, {} ops, run {ran:?}, {n} states {:?}, {:?} in all",
+            all.len() - 2,
+            ops.len(),
+            k,
+            began.elapsed()
+        );
+        states += n;
+        kinds.plain += k.plain;
+        kinds.sets += k.sets;
+        kinds.torn += k.torn;
+        kinds.heads += k.heads;
+        kinds.random += k.random;
+        kinds.again += k.again;
+    }
+    println!(
+        "{name}: {states} states {:?}, {count:?}, {:?}",
+        kinds,
+        at.elapsed()
+    );
+    reached(&count, states).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(kinds.again > 0, "{name}: no state went on to a second open");
 }
