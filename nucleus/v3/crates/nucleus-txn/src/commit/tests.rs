@@ -2598,3 +2598,5 @@ fn t_syncs_are_shared() {
 /// `commit`'s private fields, declared here so that `commit.rs` is not touched.
 #[path = "newest_tests.rs"]
 mod newest_tests;
+#[path = "poison_tests.rs"]
+mod poison_tests;
