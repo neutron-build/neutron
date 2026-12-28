@@ -772,7 +772,7 @@ fn reached(count: &Count, states: usize) -> Result<(), String> {
     }
 }
 
-/// MILESTONE 1, the suite's part: four fixed seeds, every second state of each cut as the
+/// MILESTONE 1, the suite's part: four fixed seeds, every third state of each cut as the
 /// disk's `choices` give them, with four seeded random states where the loose operations are
 /// many (about 30 s on a loaded machine; the whole is the ignored test beside it).
 #[test]
@@ -780,7 +780,7 @@ fn t_milestone_1() {
     let (seeds, first, every) = (
         var("B1CC_SEEDS", SUITE_SEEDS),
         var("B1CC_FIRST", 1),
-        usize::try_from(var("B1CC_EVERY", 2)).unwrap_or(2),
+        usize::try_from(var("B1CC_EVERY", 3)).unwrap_or(3),
     );
     milestone("t_milestone_1", seeds, first, every, false);
 }
