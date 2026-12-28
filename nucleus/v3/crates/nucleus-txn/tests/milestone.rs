@@ -103,21 +103,44 @@ fn session(
             stmts: Vec::new(),
             end: None,
         };
-        'txn: for i in 0..1 + r.below(4) {
+        // A REPEATABLE READ transaction has more statements, so that its one snapshot grows old
+        // while it writes: 40001.
+        'txn: for i in 0..if rr { 2 + r.below(4) } else { 1 + r.below(4) } {
             tx.low.push(visible(t));
             let st = x.statement().unwrap();
             env.note(Note::Seen(st.snapshot()));
             tx.stmts.push((st.snapshot(), Vec::new()));
+            // One statement in three waits a moment after its snapshot, so that the other
+            // session's commit falls between what it saw and what it writes: 40001 and 0A000.
+            let mut meets = r.below(3) == 0;
+            if meets {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // One READ COMMITTED transaction in four waits longer after its first snapshot and
+            // then puts the hot key first: 0A000, which needs a snapshot older than another
+            // session's commit on the key it writes.
+            if !rr && i == 0 && r.below(4) == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+                meets = true;
+            } else {
+                meets &= !rr || i > 0;
+            }
             for j in 0..1 + r.below(4) {
                 if r.below(3) == 0 {
                     std::thread::sleep(Duration::from_micros(r.below(300)));
                 }
-                let k: Key = (1 + r.below(2), KEYS[r.below(5) as usize].to_vec());
+                // Two operations in three fall on one hot key, where the two sessions meet.
+                let k: Key = if (meets && j == 0) || r.below(3) != 0 {
+                    (1, b"a".to_vec())
+                } else {
+                    (1 + r.below(2), KEYS[r.below(5) as usize].to_vec())
+                };
                 let mut v = format!("{id}.{n}.{i}.{j}").into_bytes();
                 if r.below(6) == 0 {
                     v.resize(700, b'x');
                 }
-                let what = r.below(9);
+                // The operation that meets the other session is a put of the hot key.
+                let what = if meets && j == 0 { 6 } else { r.below(9) };
                 let kc = r.below(3) == 0;
                 let m = [
                     RowMode::KeyShare,
