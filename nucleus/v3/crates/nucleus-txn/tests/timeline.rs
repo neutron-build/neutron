@@ -1,18 +1,19 @@
 //! Card B-1c-A: the timeline by its public names, on real stores. The sequencer's section
 //! around the WAL's `append_commit` (C-T0 §3.1 step 1), the order of a failure's mark and
 //! broadcast, timestamps in WAL order, and the frontier `M` that a checkpoint takes. Card
-//! B-1c-D: a section that is lost after its append stops the store.
+//! B-1c-D: a section that is lost after its append stops the store. Card B-1c-E: the checkpoint's
+//! pair, `wal_ckpt_end` and `ts_ckpt_hi`, names one point of the stream.
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nucleus_env::{Env, MemEnv, OpenMode};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{Pool, PoolConfig};
-use nucleus_store::ckpt::{CreateOptions, create};
+use nucleus_store::ckpt::{CommitSide, CreateOptions, create};
 use nucleus_store::key::WalKey;
 use nucleus_store::meta::{CHECKSUM_CRC32C, FORMAT_VERSION, Identity};
 use nucleus_store::poison::ENGINE_INVARIANT;
@@ -23,7 +24,7 @@ use nucleus_store::wal::segment::{WalDir, create_wal};
 use nucleus_store::wal::store::{Room, StoreWal, WalOptions};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId};
-use nucleus_store_testkit::{Bounds, Explore, FLOOR_EXECUTIONS, Harness, Shuttle, check};
+use nucleus_store_testkit::{Bounds, Explore, FLOOR_EXECUTIONS, Harness, Shuttle, census, check};
 use nucleus_txn::TxnError;
 use nucleus_txn::timeline::{Marks, Ticket, Timeline};
 use nucleus_txn::wait::{Owner, Session, Waits};
@@ -656,4 +657,147 @@ fn the_frontier_of_a_real_store() {
         );
         let _ = again.close().unwrap();
     });
+}
+
+/// Card B-1c-E: S-STORE §13 step 0 item 2, I-WAL-TS-ORDER (mutant CKPT-PAIR-SPLIT-READ).
+/// `committers` threads commit `times` times each through `Section` and `append_commit`, noting
+/// each record's ts and end; beside them a thread cuts `times` times, `CommitSide::applied`,
+/// then `cut` with its answer, noting `ckpt_end` and `ts_hi`. Once all have ended, each cut
+/// names one point of the stream: `ts_hi` is the number of records that end at or below
+/// `ckpt_end`, and no record at or below `ts_hi` ends above it (S-STORE §13: "`ts_ckpt_hi` is
+/// then the commit_ts of the last `Commit` or `CommitMarker` that ends at or below its
+/// `wal_ckpt_end`"). The race is between the commit's entry to the I-WAL-TS-ORDER section and
+/// the flip's: the hooks of a checkpoint's step 0 are `test-hooks`, which this crate may not
+/// use (card B-1c-E, E-4), so the store's own two calls are what race here.
+fn one_point<H: Harness + Primitives>(committers: usize, times: usize) -> Result<(), String> {
+    let txns = Arc::new(Txns::<H>::new()?);
+    let notes: Arc<std::sync::Mutex<Vec<(u64, u64)>>> = Arc::default();
+    let cuts: Arc<std::sync::Mutex<Vec<(u64, u64)>>> = Arc::default();
+    let mut threads = Vec::new();
+    for i in 0..committers {
+        let (txns, notes) = (Arc::clone(&txns), Arc::clone(&notes));
+        threads.push(H::spawn(move || -> Result<(), String> {
+            let mut session = txns.session()?;
+            for j in 0..times {
+                let (ticket, done) = step_one(
+                    &txns.small.wal,
+                    &txns.timeline,
+                    &mut session,
+                    txns.boot,
+                    (i * 100 + j) as u64 + 1,
+                    b"x",
+                )?;
+                notes.lock().unwrap().push((ticket.ts(), done.end));
+                ticket.done(&mut session).map_err(said)?;
+            }
+            Ok(())
+        }));
+    }
+    {
+        let (txns, cuts) = (Arc::clone(&txns), Arc::clone(&cuts));
+        threads.push(H::spawn(move || -> Result<(), String> {
+            for _ in 0..times {
+                let t = CommitSide::applied(&txns.small.wal).map_err(said)?;
+                let cut = txns.small.wal.cut(t).map_err(said)?;
+                cuts.lock().unwrap().push((cut.ckpt_end, cut.ts_hi));
+            }
+            Ok(())
+        }));
+    }
+    for thread in threads {
+        H::join(thread).map_err(said)??;
+    }
+    let notes = notes.lock().unwrap().clone();
+    let cuts = cuts.lock().unwrap().clone();
+    if notes.len() != committers * times || cuts.len() != times {
+        return Err(format!("{} notes and {} cuts", notes.len(), cuts.len()));
+    }
+    for (ckpt_end, ts_hi) in cuts {
+        let below = notes.iter().filter(|(_, end)| *end <= ckpt_end).count() as u64;
+        if ts_hi != below {
+            return Err(format!(
+                "the cut names two points: ckpt_end {ckpt_end}, ts_hi {ts_hi}, and {below} \
+                 records end at or below it (ts, end): {notes:?}"
+            ));
+        }
+        if let Some((ts, end)) = notes
+            .iter()
+            .find(|(ts, end)| *ts <= ts_hi && *end > ckpt_end)
+        {
+            return Err(format!(
+                "the cut names two points: ckpt_end {ckpt_end}, ts_hi {ts_hi}, and the record \
+                 {ts} ends at {end}, above it: {notes:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The PCT bounds of `t_ckpt_pair_one_point`: depth 3, 1,000 executions, a fixed seed.
+const PAIR: Bounds = Bounds {
+    explore: Explore::Pct {
+        seed: 0xB1CE_0004,
+        depth: 3,
+        executions: FLOOR_EXECUTIONS,
+    },
+    max_steps: 100_000,
+};
+
+/// The search that must end: every schedule, once (S-STORE §15).
+const EVERY: Bounds = Bounds {
+    explore: Explore::Exhaustive {
+        max_executions: 100_000_000,
+    },
+    max_steps: 10_000,
+};
+
+/// S-STORE §13 step 0 item 2, I-WAL-TS-ORDER, through this crate's own sequencer (card B-1c-E;
+/// mutant CKPT-PAIR-SPLIT-READ: `flip` reads `ts_hi`, lets `order` go and takes it again, so a
+/// commit's reservation falls between the two reads). Under the harness at PCT, depth 3, 1,000
+/// executions: first one committing thread and one that cuts, four times each; then two
+/// committing threads, sampled, twice each.
+#[test]
+fn t_ckpt_pair_one_point() {
+    let report = check(PAIR, || one_point::<Shuttle>(1, 4))
+        .unwrap_or_else(|f| panic!("t_ckpt_pair_one_point, one committing thread: {f}"));
+    println!(
+        "t_ckpt_pair_one_point, one committing thread: {} executions",
+        report.executions
+    );
+    let report = check(PAIR, || one_point::<Shuttle>(2, 2))
+        .unwrap_or_else(|f| panic!("t_ckpt_pair_one_point, two committing threads: {f}"));
+    println!(
+        "t_ckpt_pair_one_point, two committing threads: {} executions",
+        report.executions
+    );
+}
+
+/// `t_ckpt_pair_one_point`'s first form over every schedule (S-STORE §15): one commit and one
+/// cut, two threads, each schedule once. It passes only if the search ends.
+#[test]
+#[ignore = "every schedule"]
+fn t_ckpt_pair_one_point_every_schedule() {
+    let begun = Instant::now();
+    let report = check(EVERY, || one_point::<Shuttle>(1, 1))
+        .unwrap_or_else(|f| panic!("t_ckpt_pair_one_point, every schedule: {f}"));
+    println!(
+        "t_ckpt_pair_one_point, every schedule: {} executions in {:?}",
+        report.executions,
+        begun.elapsed()
+    );
+}
+
+/// The share of 1,000 of `t_ckpt_pair_one_point`'s two forms (S-STORE §15: "how many of the
+/// executions fail"), printed: 0 of 1,000 on a correct build.
+#[test]
+#[ignore = "the census of the mutants' runs"]
+fn t_ckpt_pair_one_point_census() {
+    for (name, committers, times) in [
+        ("one committing thread", 1, 4),
+        ("two committing threads", 2, 2),
+    ] {
+        let said = census(PAIR, move || one_point::<Shuttle>(committers, times))
+            .unwrap_or_else(|f| panic!("{f}"));
+        println!("t_ckpt_pair_one_point, {name}: {said:?}");
+    }
 }

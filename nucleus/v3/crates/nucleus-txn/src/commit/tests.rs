@@ -2595,8 +2595,12 @@ fn t_syncs_are_shared() {
 }
 
 /// Card B-1c-E's tests, in files of their own: children of this module, for its fixtures and
-/// `commit`'s private fields, declared here so that `commit.rs` is not touched.
+/// `commit`'s private fields, declared here so that `commit.rs` is not touched. The newest
+/// probe; the damaged leaf and the commit path that meets it; the wake-up race and the unique
+/// entry.
 #[path = "newest_tests.rs"]
 mod newest_tests;
 #[path = "poison_tests.rs"]
 mod poison_tests;
+#[path = "stop_tests.rs"]
+mod stop_tests;
