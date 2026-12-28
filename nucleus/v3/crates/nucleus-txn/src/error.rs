@@ -72,6 +72,16 @@ pub enum TxnError {
     /// The class of the failure that poisoned the store (S-STORE §9.2).
     #[error("the store has stopped after an error of class {}", .0.code())]
     Stopped(Sqlstate),
+    /// A read failed and the store goes on (card B-1c-E, E-2; S-STORE §9.2 "Client reads never
+    /// poison"): the read's own error, with its class, which XX001 usually is. [`Self::Stopped`]
+    /// would be a lie: nothing was marked, and the next call into the store is served.
+    #[error("the read failed ({}): {detail}", .class.code())]
+    Read {
+        /// The SQLSTATE class of what failed.
+        class: Sqlstate,
+        /// What failed, as the store said it.
+        detail: String,
+    },
 }
 
 impl TxnError {
@@ -91,6 +101,7 @@ impl TxnError {
             TxnError::LockTimeout | TxnError::LockNotAvailable => "55P03",
             TxnError::Canceled(why) => why.sqlstate(),
             TxnError::Stopped(class) => class.code(),
+            TxnError::Read { class, .. } => class.code(),
         }
     }
 }

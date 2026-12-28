@@ -7,8 +7,9 @@
 //! registered snapshots. Card B-1b-A builds the table of row locks, [`row_locks`]. Card B-1c-B
 //! builds the commit path of a small transaction on the store, [`commit`]: the record's room,
 //! the append, the apply, the sync, `done`, the release and the ack, in C-T0 §3.1's order, and
-//! the one rule of what `commit` may answer. The tables of relation and advisory locks come
-//! with B-2a.
+//! the one rule of what `commit` may answer. Card B-1c-E builds the newest probe, [`newest`]:
+//! the newest committed version of one key, in one seek, and what a read's error is told as
+//! when the store goes on. The tables of relation and advisory locks come with B-2a.
 //!
 //! # Invariants this crate owns
 //!
@@ -36,6 +37,8 @@
 //!   release; what released nothing bumps nothing.
 //! - **First seqs and undo-acquire** (§5.5 step 3, §5.1): the entries of [`row_locks`] and its
 //!   `rollback_to`, `undo` and `set_data`.
+//! - **I-NEWEST** (docs/S-STORE.md §8.2) and **I-FAIL-STOP's client reads** (§9.2 "Client reads
+//!   never poison"): [`newest`].
 //!
 //! # Order of the mutexes (§2.6 "Short internal mutexes")
 //!
@@ -51,6 +54,7 @@
 
 pub mod commit;
 pub mod error;
+pub mod newest;
 pub mod row_locks;
 pub mod timeline;
 pub mod wait;

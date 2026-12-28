@@ -37,7 +37,7 @@ use nucleus_store_testkit::{Harness, Shuttle, check};
 /// largest size and its hop.
 const SEG: u32 = 8 << 20;
 
-fn opts() -> OpenOptions {
+pub(crate) fn opts() -> OpenOptions {
     OpenOptions {
         frames: 128,
         callers: 4,
@@ -48,7 +48,7 @@ fn opts() -> OpenOptions {
 }
 
 /// What a small transaction of these tests may hold.
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         page_size: 4096,
         rows: 1000,
@@ -58,7 +58,7 @@ fn limits() -> Limits {
 }
 
 /// More `ws_mem` and `lock_mem` than any test here needs, unless a test wants a cap.
-fn mem() -> Arc<dyn Account> {
+pub(crate) fn mem() -> Arc<dyn Account> {
     Capped::new(1 << 24, None)
 }
 
@@ -67,7 +67,11 @@ type Std = StdPrimitives;
 /// A store with two relation trees, 1 and 2: made by a commit at the first ts and put into
 /// the image by a checkpoint. What every test begins from. The transaction of that commit is
 /// `n` 1000, which no test's transaction reaches.
-fn two_trees<E, P>(env: &Arc<E>, sessions: u32, places: u32) -> Result<Arc<Txns<E, P>>, String>
+pub(crate) fn two_trees<E, P>(
+    env: &Arc<E>,
+    sessions: u32,
+    places: u32,
+) -> Result<Arc<Txns<E, P>>, String>
 where
     E: Env + Send + Sync + 'static,
     E::File: Send + Sync,
@@ -138,7 +142,7 @@ fn rows(k: u64) -> Vec<(u64, Vec<u8>, Option<Vec<u8>>)> {
 }
 
 /// The change of one row of [`rows`].
-fn change(value: &Option<Vec<u8>>) -> Change<'_> {
+pub(crate) fn change(value: &Option<Vec<u8>>) -> Change<'_> {
     match value {
         Some(value) => Change::Write {
             value,
@@ -150,7 +154,7 @@ fn change(value: &Option<Vec<u8>>) -> Change<'_> {
 
 /// The transaction takes `mode` on `key` of `tree`, as an operation that writes it would, so
 /// that `set_data` may follow. NOWAIT: the test fails if it is not held.
-fn lock<E, P>(
+pub(crate) fn lock<E, P>(
     txn: &mut Txn<'_, E, P>,
     tree: u64,
     key: &[u8],
@@ -181,7 +185,7 @@ where
 }
 
 /// Puts one row into the transaction: its key's lock, its data flag and its write set's layer.
-fn put<E, P>(
+pub(crate) fn put<E, P>(
     txn: &mut Txn<'_, E, P>,
     tree: u64,
     key: &[u8],
@@ -511,7 +515,11 @@ fn a_transaction_dropped_is_an_abort() {
                 put(&mut txn, 1, b"k", change(&rows(2)[0].2))?;
                 assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
                 assert!(wal.writer().position().unwrap() > before);
-                assert_eq!((ws.used(), lm.used()), (0, 0), "a charge outlived the commit");
+                assert_eq!(
+                    (ws.used(), lm.used()),
+                    (0, 0),
+                    "a charge outlived the commit"
+                );
                 assert_eq!(t.locks.entries(), 0);
             }
             Ok(())
@@ -2585,3 +2593,8 @@ fn t_syncs_are_shared() {
         Ok(())
     }));
 }
+
+/// Card B-1c-E's tests, in files of their own: children of this module, for its fixtures and
+/// `commit`'s private fields, declared here so that `commit.rs` is not touched.
+#[path = "newest_tests.rs"]
+mod newest_tests;
