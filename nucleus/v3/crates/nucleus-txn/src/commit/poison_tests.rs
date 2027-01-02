@@ -41,7 +41,7 @@ use nucleus_store_testkit::{Harness, Shuttle, census, check};
 
 use super::super::{At, CommitError, Txn, Txns};
 use super::{
-    Disk, Note, Std, base, begin, begin_unlocked, entries, in_time, limits, mem, opts, plain, put,
+    Disk, Note, Std, base, begin, begin_unlocked, entries, how, in_time, mem, opts, plain, put,
     said, text, within,
 };
 use crate::TxnError;
@@ -68,7 +68,7 @@ fn closed() -> Files {
     let t = Txns::<Disk, Std>::open(&env, &opts(), 4, 2).unwrap();
     let mut s = t.session().unwrap();
     let txn = begin(&t, &mut s, 2).unwrap();
-    assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+    assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(2)));
     drop(s);
     t.store().checkpointer.checkpoint().unwrap();
     drop(t);
@@ -213,11 +213,11 @@ where
         let (t, a_n) = (Arc::clone(t), Arc::clone(&a_n));
         H::spawn(move || -> Result<Stamped, String> {
             let mut s = t.session().map_err(text)?;
-            let mut txn = t.begin(&mut s, limits(), &mem(), &mem()).map_err(text)?;
+            let mut txn = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
             a_n.store(txn.id.n, Ordering::SeqCst);
             one(&mut txn, 1, b"a", &[3; 30]).map_err(text)?;
             let owner = Arc::clone(txn.session.owner());
-            let answer = txn.commit(a_mode);
+            let answer = txn.commit_as(a_mode);
             Ok((answer, owner.commit_ts()))
         })
     };
@@ -230,11 +230,11 @@ where
         let (t, b_owner) = (Arc::clone(t), Arc::clone(&b_owner));
         let mut sb = sb;
         H::spawn(move || -> Result<Stamped, String> {
-            let mut txn = t.begin(&mut sb, limits(), &mem(), &mem()).map_err(text)?;
+            let mut txn = t.begin(&mut sb, &how(&mem(), &mem())).map_err(text)?;
             let _ = b_owner.set(Arc::clone(txn.session.owner()));
             one(&mut txn, 2, b"d", b"B's own key, in tree 2").map_err(text)?;
             let owner = Arc::clone(txn.session.owner());
-            let answer = txn.commit(CommitMode::On);
+            let answer = txn.commit_as(CommitMode::On);
             Ok((answer, owner.commit_ts()))
         })
     };
@@ -247,7 +247,7 @@ where
         let t = Arc::clone(t);
         H::spawn(move || -> Result<Result<(), TxnError>, String> {
             let mut s = t.session().map_err(text)?;
-            let mut txn = t.begin(&mut s, limits(), &mem(), &mem()).map_err(text)?;
+            let mut txn = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
             let want = Want {
                 tree: 1,
                 key: b"a",
@@ -281,10 +281,10 @@ where
         H::spawn(
             move || -> Result<Result<Option<u64>, CommitError>, String> {
                 let mut s = t.session().map_err(text)?;
-                let mut txn = t.begin(&mut s, limits(), &mem(), &mem()).map_err(text)?;
+                let mut txn = t.begin(&mut s, &how(&mem(), &mem())).map_err(text)?;
                 d_n.store(txn.id.n, Ordering::SeqCst);
                 one(&mut txn, 2, b"e", b"D's own key, in tree 2").map_err(text)?;
-                Ok(txn.commit(CommitMode::On))
+                Ok(txn.commit_as(CommitMode::On))
             },
         )
     };
@@ -339,7 +339,7 @@ where
     if t.session().map(|_| ()) != Err(stopped(Sqlstate::DataCorrupted)) {
         return Err(format!("a session: {:?}", t.session().map(|_| ())));
     }
-    let begun = t.begin(later, limits(), &mem(), &mem()).map(|_| ());
+    let begun = t.begin(later, &how(&mem(), &mem())).map(|_| ());
     if begun != Err(stopped(Sqlstate::DataCorrupted)) {
         return Err(format!("a begin: {begun:?}"));
     }
@@ -588,7 +588,7 @@ where
                 let mut s = t.session().map_err(text)?;
                 let txn = begin_unlocked(&t, &mut s, k).map_err(text)?;
                 let _ = owner.set(Arc::clone(txn.session.owner()));
-                Ok(txn.commit(CommitMode::On))
+                Ok(txn.commit_as(CommitMode::On))
             },
         )
     };
@@ -610,7 +610,7 @@ where
                     yield_now::<H>();
                 }
                 let txn = begin_unlocked(&t, &mut sc, 6).map_err(text)?;
-                Ok(txn.commit(CommitMode::Off))
+                Ok(txn.commit_as(CommitMode::Off))
             },
         )
     };
@@ -639,8 +639,7 @@ where
         }
     }
     // A later begin, a read and a checkpoint are refused.
-    if t.begin(&mut later, limits(), &mem(), &mem()).map(|_| ()) != Err(stopped(Sqlstate::IoError))
-    {
+    if t.begin(&mut later, &how(&mem(), &mem())).map(|_| ()) != Err(stopped(Sqlstate::IoError)) {
         return Err("a begin in the stopped store".into());
     }
     if t.newest(2, b"c") != Err(stopped(Sqlstate::IoError)) {
@@ -719,7 +718,7 @@ where
                     yield_now::<H>();
                 }
                 let txn = begin_unlocked(&t, &mut sc, 6).map_err(text)?;
-                Ok(txn.commit(CommitMode::Off))
+                Ok(txn.commit_as(CommitMode::Off))
             },
         )
     };
@@ -748,8 +747,7 @@ where
     if c != Err(CommitError::Unknown(stopped(Sqlstate::IoError))) {
         return Err(format!("C: {c:?}"));
     }
-    if t.begin(&mut later, limits(), &mem(), &mem()).map(|_| ()) != Err(stopped(Sqlstate::IoError))
-    {
+    if t.begin(&mut later, &how(&mem(), &mem())).map(|_| ()) != Err(stopped(Sqlstate::IoError)) {
         return Err("a begin in the stopped store".into());
     }
     if t.newest(2, b"c") != Err(stopped(Sqlstate::IoError)) {
@@ -801,7 +799,7 @@ fn t_client_read_xx001_no_poison() {
             read("the second read")?;
             // An unrelated commit and a checkpoint both succeed.
             let mut s = t.session()?;
-            let mut txn = t.begin(&mut s, limits(), &mem(), &mem())?;
+            let mut txn = t.begin(&mut s, &how(&mem(), &mem()))?;
             put(
                 &mut txn,
                 2,
@@ -811,14 +809,14 @@ fn t_client_read_xx001_no_poison() {
                     key_changed: false,
                 },
             )?;
-            assert_eq!(txn.commit(CommitMode::On), Ok(Some(3)));
+            assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(3)));
             t.store()
                 .checkpointer
                 .checkpoint()
                 .map_err(|e| said(e.to_string()))?;
             assert_eq!(t.store().pool.poison().class(), None);
             // Then a commit into the damaged leaf.
-            let mut txn = t.begin(&mut s, limits(), &mem(), &mem())?;
+            let mut txn = t.begin(&mut s, &how(&mem(), &mem()))?;
             put(
                 &mut txn,
                 1,
@@ -829,7 +827,7 @@ fn t_client_read_xx001_no_poison() {
                 },
             )?;
             assert_eq!(
-                txn.commit(CommitMode::On),
+                txn.commit_as(CommitMode::On),
                 Err(CommitError::Unknown(TxnError::Stopped(
                     Sqlstate::DataCorrupted
                 )))

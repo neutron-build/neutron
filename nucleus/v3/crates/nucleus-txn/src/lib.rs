@@ -9,7 +9,10 @@
 //! the append, the apply, the sync, `done`, the release and the ack, in C-T0 §3.1's order, and
 //! the one rule of what `commit` may answer. Card B-1c-E builds the newest probe, [`newest`]:
 //! the newest committed version of one key, in one seek, and what a read's error is told as
-//! when the store goes on. The tables of relation and advisory locks come with B-2a.
+//! when the store goes on. Card B-1c-C builds the operations of a transaction, [`ops`]:
+//! `begin` with its isolation, `statement`, `get`, `scan`, `write` and `lock`, and the rule
+//! that an error of any of them ends the transaction. The tables of relation and advisory locks
+//! come with B-2a.
 //!
 //! # Invariants this crate owns
 //!
@@ -39,6 +42,19 @@
 //!   `rollback_to`, `undo` and `set_data`.
 //! - **I-NEWEST** (docs/S-STORE.md §8.2) and **I-FAIL-STOP's client reads** (§9.2 "Client reads
 //!   never poison"): [`newest`].
+//! - **I-WW**, **I-UNIQUE** (docs/C-T0-txn-protocol.md §5.1, §5.3) and **I-UNDO-ACQUIRE**
+//!   (§5.1, §11.2): [`ops`]'s `step`, each checked after the key's lock; with **I-HALLOWEEN**'s
+//!   own reads and the scans of §4, and K-1's one place where an error ends a transaction.
+//!
+//! # MILESTONE 1 (card B-1c-C)
+//!
+//! Two sessions work on one store through [`ops`] and [`commit`], at READ COMMITTED and
+//! REPEATABLE READ; the power goes at any moment; after the next open, what was acked is there
+//! and nothing else. `tests/milestone.rs` stands for it: `t_history` runs two hundred seeds of
+//! random transactions and judges each read, each scan, each write and each refusal against a
+//! plain map built from the acked history; `t_milestone_1` does the same with the power cut at
+//! every call of the disk, and judges every crash state after the reopening through a session.
+//! What the card leaves out, and who builds it, is said in [`ops`]'s header.
 //!
 //! # Order of the mutexes (§2.6 "Short internal mutexes")
 //!
@@ -55,6 +71,7 @@
 pub mod commit;
 pub mod error;
 pub mod newest;
+pub mod ops;
 pub mod row_locks;
 pub mod timeline;
 pub mod wait;

@@ -82,6 +82,31 @@ pub enum TxnError {
         /// What failed, as the store said it.
         detail: String,
     },
+    /// 23505: a key-existence operation found the row live, in the store or among the
+    /// transaction's own writes (C-T0 §5.1, §5.3; I-UNIQUE). The SQL layer adds the constraint's
+    /// name. The lock-only holder it was waiting for need not be waited for at all (K-6).
+    #[error("duplicate key value violates unique constraint")]
+    Duplicate,
+    /// 40001: a row operation of a REPEATABLE READ transaction met, under the key's lock, a
+    /// version newer than its snapshot (C-T0 §5.1; I-WW). Until card B-2d builds EPQ, READ
+    /// COMMITTED answers [`Self::NotYet`] here instead (K-7).
+    #[error("could not serialize access due to concurrent update")]
+    Serialize,
+    /// 27000: an outer statement writes a row that a command of the same statement, with a
+    /// later seq, wrote already (C-T0 §5.4's own-row rules; K-3).
+    #[error(
+        "tuple to be updated was already modified by an operation triggered by the current \
+         command"
+    )]
+    ModifiedByTrigger,
+    /// 25P02: the transaction is aborted. An error of any operation ended it (K-1: without
+    /// savepoints nothing can be saved), and this is what every later operation says until
+    /// `ROLLBACK`.
+    #[error("current transaction is aborted, commands ignored until end of transaction block")]
+    Failed,
+    /// 0A000: what no card has built yet; the text names it.
+    #[error("not supported yet: {0}")]
+    NotYet(&'static str),
 }
 
 impl TxnError {
@@ -102,6 +127,11 @@ impl TxnError {
             TxnError::Canceled(why) => why.sqlstate(),
             TxnError::Stopped(class) => class.code(),
             TxnError::Read { class, .. } => class.code(),
+            TxnError::Duplicate => "23505",
+            TxnError::Serialize => "40001",
+            TxnError::ModifiedByTrigger => "27000",
+            TxnError::Failed => "25P02",
+            TxnError::NotYet(_) => "0A000",
         }
     }
 }

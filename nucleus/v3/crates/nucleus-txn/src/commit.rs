@@ -43,7 +43,7 @@
 //!
 //! | Step | Held | An error | A panic | The client |
 //! |---|---|---|---|---|
-//! | before `admit`: a cancel, 54000, 53200 | nothing | the transaction ends | the same | aborted |
+//! | before `admit`: a cancel, 54000, 53200; XX001 for a tree of the record that is not there | nothing | the transaction ends | the same | aborted |
 //! | `admit` | nothing | the store has stopped already | (it marks) | aborted: nothing was appended |
 //! | room, before the append (`section` refuses) | the room, given back | the transaction ends | the same | aborted |
 //! | the append | the room, then the append's; the sequencer's section and `outer` | the store has marked; the section goes between its mark and its broadcast | the same | unknown |
@@ -56,6 +56,15 @@
 //! it: the locks would be free while the next writer reads the version before this commit, and
 //! its write would be lost. So the phase marks from the append to the release, through a panic
 //! as through an error.
+//!
+//! **What the apply must refuse is refused before `admit`** (card B-1c-B-F1; verdict
+//! B-1c-B). The apply cannot fail logically, and a failure of it stops the store; once its
+//! record is durable, the next open replays it onto the same refusal and does not open again.
+//! So nothing a client can ask for may reach it: [`Txns::begin`] refuses a page size that is
+//! not the store's, since the write set bounds a key by it (I-KEY-SIZE), and before `admit`
+//! each tree of the record is looked up: one that is not there is aborted, XX001, with nothing
+//! appended. Mutants LIMITS-OF-THE-CALLER and TREE-UNLOOKED fail
+//! `t_refused_before_the_append`, whose second form makes the record durable.
 //!
 //! # The seven rules where this goes wrong
 //!
@@ -80,16 +89,18 @@
 //!
 //! # For the next cards
 //!
-//! B-1c-C runs the deferred checks of step 0 before `commit`; B-2c takes the SSI mutex between
-//! the room and the section and hands it over as `outer`; B-1d uses the same frame with a
-//! `CommitMarker`. Nothing here may take that place.
+//! B-2d runs the deferred checks of step 0 before `commit`, and fills the place a comment
+//! names in `run` (K-11); B-2c takes the SSI mutex between the room and the section and hands
+//! it over as `outer`; B-1d uses the same frame with a `CommitMarker`. Nothing here may take
+//! that place. Card B-1c-C's [`Txn`](crate::ops) has the operations that fill the write set
+//! and take the locks; this module keeps the commit path and the one rule.
 
 use std::sync::Arc;
 
 use nucleus_env::Env;
-use nucleus_mem::{Account, Refused, Reservation};
+use nucleus_mem::{Refused, Reservation};
 use nucleus_store::StoreError;
-use nucleus_store::btree::{LiveTree, Rooted};
+use nucleus_store::btree::{LiveTree, Rooted, TreeState};
 use nucleus_store::entry::{Tag, encode_value, entry_key};
 use nucleus_store::recover::open::{OpenOptions, Store, open as open_store};
 use nucleus_store::sync::{AtomicU64, Primitives};
@@ -98,10 +109,12 @@ use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, Record, TxnId, max_record_len};
 
 use crate::TxnError;
+use crate::ops::How;
 use crate::row_locks::{RowLocks, TxnLocks};
-use crate::timeline::{Marks, Timeline};
+use crate::timeline::{Marks, Snapshot, Timeline};
 use crate::wait::{Session, Waits};
-use crate::write_set::{Limits, WriteSet};
+use crate::write_set::WriteSet;
+use crate::{Commands, TreeId};
 
 #[cfg(test)]
 mod tests;
@@ -182,13 +195,19 @@ where
     P: Primitives,
 {
     store: Store<E, P>,
-    waits: Arc<Waits<E, P>>,
+    /// The waits, for the operations of [`crate::ops`]: the mark and the stop.
+    pub(crate) waits: Arc<Waits<E, P>>,
     timeline: Arc<Timeline<E, P>>,
     locks: Arc<RowLocks<E, P>>,
     /// The last `n` given to a transaction of this boot; the next is one more (C-T0 §2.5).
     last_n: AtomicU64<P>,
     /// `max_record_len` of the store's segments: the longest `Commit` record (card B-1c-B, C-1).
     longest: u64,
+    /// The store's page size, which bounds an entry key (S-STORE §3.2, I-KEY-SIZE). The write
+    /// set of a transaction bounds its keys by the page size it is given, so [`Txns::begin`]
+    /// refuses any other (card B-1c-B-F1): a larger one would let a key through that the apply
+    /// refuses, and the apply's refusal stops the store.
+    page_size: usize,
     /// For tests: the hook at the places of [`At`].
     #[cfg(test)]
     pub(crate) hook: std::sync::Mutex<Option<Hook>>,
@@ -224,6 +243,9 @@ where
             Timeline::new(Arc::clone(&waits), marks, store.report.gc_w).map_err(OpenError::Txn)?;
         let locks = RowLocks::new(Arc::clone(&waits));
         let longest = max_record_len(u64::from(store.report.meta.identity.wal_seg_size));
+        // One of S-STORE's page sizes, each of which a `usize` holds on every target.
+        let page_size = usize::try_from(store.report.meta.identity.page_size)
+            .map_err(|_| OpenError::Txn(TxnError::Limits("the store's page size")))?;
         Ok(Arc::new(Txns {
             store,
             waits,
@@ -231,6 +253,7 @@ where
             locks,
             last_n: AtomicU64::new(0),
             longest,
+            page_size,
             #[cfg(test)]
             hook: std::sync::Mutex::new(None),
         }))
@@ -255,24 +278,38 @@ where
         &self.timeline
     }
 
-    /// Begin the session's next transaction, with the write set bounded by `limits`, charged to
-    /// `ws_mem`, and its locks charged to `lock_mem`. Its number `n` is one more than the last
-    /// given in this boot (C-T0 §2.5). Dropped without a commit, it aborts.
+    /// Begin the session's next transaction, as `how` says (card B-1c-C, K-10): its isolation,
+    /// the mode `commit` will use, the waits of its locks, the bounds of its write set and the
+    /// two accounts they are charged to. Its number `n` is one more than the last given in this
+    /// boot (C-T0 §2.5). Dropped without a commit, it aborts.
     ///
     /// # Errors
     ///
-    /// The poison's error; [`TxnError::Limits`] for limits that contradict each other;
-    /// [`TxnError::Begun`] (25001) while the session has a transaction. Each with nothing begun
-    /// and nothing charged.
+    /// [`TxnError::NotYet`] (0A000) for SERIALIZABLE, which card B-2c builds, and for
+    /// `CommitMode::Off`, which card A-7c-D builds. [`TxnError::Limits`] (22023) for a page
+    /// size that is not the store's (card B-1c-B-F1) and for limits that contradict each
+    /// other. The poison's error; [`TxnError::Begun`] (25001) while the session has a
+    /// transaction. Each with nothing begun and nothing charged: the session is as it was.
     pub fn begin<'s>(
         self: &Arc<Self>,
         session: &'s mut Session<E, P>,
-        limits: Limits,
-        ws_mem: &Arc<dyn Account>,
-        lock_mem: &Arc<dyn Account>,
+        how: &How,
     ) -> Result<Txn<'s, E, P>, TxnError> {
+        // What no card has built is refused before anything has happened (K-10).
+        if how.isolation == crate::ops::Isolation::Serializable {
+            return Err(TxnError::NotYet("SERIALIZABLE"));
+        }
+        if how.mode == CommitMode::Off {
+            return Err(TxnError::NotYet("synchronous_commit = off"));
+        }
+        // The write set bounds a key by the page size it is given (I-KEY-SIZE), and the apply
+        // and the replay refuse, by the store's own, what passes a larger one: the store would
+        // stop, and once the record is durable never open again (card B-1c-B-F1).
+        if how.limits.page_size != self.page_size {
+            return Err(TxnError::Limits("the page size is not the store's"));
+        }
         self.waits.check()?;
-        let writes = WriteSet::new(limits, ws_mem)?;
+        let writes = WriteSet::new(how.limits, &how.ws_mem)?;
         let owner = Arc::clone(session.begin()?);
         let last = self.last_n.fetch_add(1);
         let n = last.checked_add(1).ok_or(TxnError::Limits(
@@ -286,9 +323,12 @@ where
                 n,
             },
             writes,
-            locks: TxnLocks::new(&self.locks, &owner, lock_mem),
-            memory: Reservation::new(ws_mem),
+            locks: TxnLocks::new(&self.locks, &owner, &how.lock_mem),
+            memory: Reservation::new(&how.ws_mem),
             phase: Phase::Open,
+            how: how.clone(),
+            seqs: Commands::default(),
+            snapshot: None,
         })
     }
 
@@ -372,6 +412,30 @@ where
         Ok(())
     }
 
+    /// The tree `tree` is there and `live`, as the apply will need it (card B-1c-B-F1): what
+    /// the apply must refuse is refused before `admit`, since the apply's refusal stops the
+    /// store and, once the record is durable, keeps the next open from succeeding. A tree that
+    /// is not there, or is `dropping`, is a read's XX001 and the store goes on: nothing was
+    /// written (S-STORE §9.1, §9.2 "Client reads never poison").
+    fn tree_there(&self, tree: TreeId) -> Result<(), TxnError> {
+        let found = self
+            .store
+            .directory
+            .tree(tree)
+            .map_err(|e| self.read_failed(e))?;
+        let live = found.is_some_and(|found| {
+            found
+                .name()
+                .is_some_and(|name| name.state == TreeState::Live)
+        });
+        if live {
+            return Ok(());
+        }
+        Err(self.read_failed(StoreError::Corrupt(format!(
+            "a commit writes into tree {tree}, which is not there (S-STORE §9.1)"
+        ))))
+    }
+
     /// For tests: the hook at `at` of the transaction `n`, if one is set. It runs with nothing
     /// of the store held but what the place's own step holds.
     #[cfg(test)]
@@ -397,11 +461,15 @@ where
 /// How far a transaction is (card B-1c-B, C-9). `Open`: the append was not called, so an end
 /// is an abort. `Sent`: the append was called, so nobody can say whether the record is in the
 /// WAL, and a thread that leaves stops the store. `Over`: the transaction has ended as its
-/// commit decided, and the drop does nothing.
+/// commit decided, and the drop does nothing. `Failed` (card B-1c-C, K-1): an error of one of
+/// its operations ended it; its write set is empty, its session has no transaction and its
+/// locks are purged, as a dropped `Open` transaction's are, and `commit` says aborted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     /// The append was never called.
     Open,
+    /// An operation failed, and the transaction ended there.
+    Failed,
     /// The append was called, or is being called.
     Sent,
     /// Over.
@@ -409,16 +477,17 @@ enum Phase {
 }
 
 /// One transaction: its write set, its locks and its phase. Only its session's thread uses it.
-/// Dropped, it aborts; dropped in `Phase::Sent`, it stops the store.
+/// Dropped, it aborts; dropped in `Phase::Sent`, it stops the store. The operations are
+/// [`crate::ops`]'s.
 pub struct Txn<'s, E, P>
 where
     E: Env + Send + Sync + 'static,
     E::File: Send + Sync,
     P: Primitives,
 {
-    txns: Arc<Txns<E, P>>,
-    session: &'s mut Session<E, P>,
-    id: TxnId,
+    pub(crate) txns: Arc<Txns<E, P>>,
+    pub(crate) session: &'s mut Session<E, P>,
+    pub(crate) id: TxnId,
     /// The write set, for B-1c-C's operations and the tests.
     pub(crate) writes: WriteSet,
     /// The locks, for B-1c-C's operations and the tests.
@@ -426,7 +495,14 @@ where
     /// The ops' `Vec` of the record, charged before it is made and until the transaction ends
     /// (C-13).
     memory: Reservation,
-    phase: Phase,
+    pub(crate) phase: Phase,
+    /// How it was begun: its isolation, its commit's mode, the waits of its locks.
+    pub(crate) how: How,
+    /// The counter of its commands: one number for each statement (C-T0 §1).
+    pub(crate) seqs: Commands,
+    /// REPEATABLE READ's snapshot, taken at the first statement and kept until the transaction
+    /// ends (K-2). `None` at READ COMMITTED, and after an error.
+    pub(crate) snapshot: Option<Arc<Snapshot<E, P>>>,
 }
 
 impl<E, P> Txn<'_, E, P>
@@ -435,9 +511,9 @@ where
     E::File: Send + Sync,
     P: Primitives,
 {
-    /// Commit the transaction with `mode` (C-T0 §3.1; the one rule). `Ok(Some(ts))`: committed
-    /// at `ts`, and every snapshot taken after it sees it (I-ACK). `Ok(None)`: committed, with
-    /// no data layer, so no ts and no record (C-T0 §3.1 step 0).
+    /// Commit the transaction in the mode it was begun with (C-T0 §3.1; the one rule; K-10).
+    /// `Ok(Some(ts))`: committed at `ts`, and every snapshot taken after it sees it (I-ACK).
+    /// `Ok(None)`: committed, with no data layer, so no ts and no record (C-T0 §3.1 step 0).
     ///
     /// The transaction has ended when this returns, whatever it answers. A panic is not caught:
     /// the caller takes it as unknown too, since the phase has stopped the store (C-16).
@@ -445,13 +521,26 @@ where
     /// # Errors
     ///
     /// [`CommitError::Aborted`]: nothing was appended and nothing is left of the transaction:
-    /// a cancel (57014 and the other causes), 54000 for a record longer than the WAL's longest,
-    /// 53200 for the ops' `Vec`, the poison's error of a store that had stopped. In a stopped
-    /// store a transaction with no data is aborted too, since nothing was written (C-3).
+    /// an error of one of its operations ended it (25P02, K-1); a cancel (57014 and the other
+    /// causes), 54000 for a record longer than the WAL's longest, 53200 for the ops' `Vec`,
+    /// XX001 for a tree of its record that is not there (card B-1c-B-F1), the poison's error of
+    /// a store that had stopped. In a stopped store a transaction with no data is aborted too,
+    /// since nothing was written (C-3).
     /// [`CommitError::Unknown`]: every error from the call of the append on, with the class of
     /// the failure that stopped the store; the transaction is there after the next open, whole,
     /// or not at all.
-    pub fn commit(mut self, mode: CommitMode) -> Result<Option<u64>, CommitError> {
+    pub fn commit(self) -> Result<Option<u64>, CommitError> {
+        let mode = self.how.mode;
+        self.commit_as(mode)
+    }
+
+    /// [`Txn::commit`] in a given mode: what a test of `Off` calls, since `begin` refuses `Off`
+    /// until card A-7c-D builds it (K-10).
+    pub(crate) fn commit_as(mut self, mode: CommitMode) -> Result<Option<u64>, CommitError> {
+        // An operation failed: the transaction ended there, and nothing was appended (K-1).
+        if self.phase == Phase::Failed {
+            return Err(CommitError::Aborted(TxnError::Failed));
+        }
         // The one place that decides between aborted and unknown: the phase, set before the
         // append is called and never after it. Then `self` drops: in `Sent` it stops the store.
         match self.run(mode) {
@@ -476,11 +565,13 @@ where
             locks,
             memory,
             phase,
+            ..
         } = self;
         let (txns, n) = (&**txns, id.n);
         let wal = txns.wal();
         let stopped = |e: &StoreError| txns.waits.stop_with(e);
-        // Step 0's place (C-2): the deferred checks, a later card's, would stand here.
+        // Step 0's place (C-2, K-11): the deferred checks are card B-2d's. When it has them,
+        // they stand here, before anything is held and before `At::Begun`.
         txns.waits.check()?;
         session.check_cancelled()?;
         txns.at(n, At::Begun);
@@ -508,6 +599,24 @@ where
             locks.purge()?;
             *phase = Phase::Over;
             return Ok(None);
+        }
+        // What the apply must refuse is refused here (card B-1c-B-F1): the apply's error stops
+        // the store, and once this record is durable the next open replays it onto the same
+        // refusal. A tree that is not there is the one refusal a client can reach: every key
+        // was bounded by the store's own page size at `begin`. It is a read's error, XX001,
+        // and the store goes on. The ops are ascending by tree, so each tree is looked at once.
+        let mut last_tree = None;
+        for op in &ops {
+            let tree = match *op {
+                Op::Put { tree_id, .. } | Op::Delete { tree_id, .. } => tree_id,
+                // Not reached: `ops` gives puts and deletes alone.
+                _ => continue,
+            };
+            if last_tree == Some(tree) {
+                continue;
+            }
+            last_tree = Some(tree);
+            txns.tree_there(tree)?;
         }
         let record = Record {
             txn: *id,
@@ -578,14 +687,14 @@ where
     E::File: Send + Sync,
     P: Primitives,
 {
-    /// Dropped in `Open`, the transaction aborts: its session's transaction ends and its
-    /// entries are purged, errors ignored since nothing can be told. Dropped in `Sent`, a
-    /// thread has left the pipeline between the append and the release, by an error's `?` or by
-    /// a panic: the store stops, before anything of the transaction's changes (C-T0 §3.1 "No
+    /// Dropped in `Open` or `Failed`, the transaction aborts: its session's transaction ends
+    /// and its entries are purged, errors ignored since nothing can be told. Dropped in `Sent`,
+    /// a thread has left the pipeline between the append and the release, by an error's `?` or
+    /// by a panic: the store stops, before anything of the transaction's changes (C-T0 §3.1 "No
     /// abort, no skipping"; "The hole"). In `Over` nothing is left to do.
     fn drop(&mut self) {
         match self.phase {
-            Phase::Open => {
+            Phase::Open | Phase::Failed => {
                 // The session first: locks dropped with their entries while their owner lives
                 // stop the store (card B-1b-A, L-12), and an owner that has ended frees them.
                 let _ = self.session.end();

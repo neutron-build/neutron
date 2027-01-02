@@ -19,7 +19,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
 
 use super::super::{Txn, Txns};
-use super::{Std, limits, mem, put, two_trees};
+use super::{Std, how, mem, put, two_trees};
 use crate::TxnError;
 use crate::newest::Newest;
 use crate::write_set::Change;
@@ -144,7 +144,7 @@ where
         };
         put(&mut txn, 1, KEYS[*k], with).map_err(|e| fail(format!("the put: {e}")))?;
     }
-    match txn.commit(CommitMode::On) {
+    match txn.commit_as(CommitMode::On) {
         Ok(Some(ts)) => Ok(ts),
         Ok(None) => Err(fail("a commit with ops got no ts".into())),
         Err(e) => Err(fail(format!("the commit: {e}"))),
@@ -183,7 +183,7 @@ fn the_probe_is_the_map(commits: &[Vec<(usize, Op)>]) -> Result<(), TestCaseErro
         let ts = {
             let mut s = t.session().map_err(|e| fail(format!("the session: {e}")))?;
             let txn = t
-                .begin(&mut s, limits(), &mem(), &mem())
+                .begin(&mut s, &how(&mem(), &mem()))
                 .map_err(|e| fail(format!("the begin: {e}")))?;
             commit(txn, ops)?
         };
@@ -296,7 +296,7 @@ fn a_tree_that_is_not_there_is_a_reads_xx001() {
     assert_eq!(got.as_ref().unwrap_err().sqlstate(), "XX001");
     assert_eq!(t.store().pool.poison().class(), None);
     let mut s = t.session().unwrap();
-    let mut txn = t.begin(&mut s, limits(), &mem(), &mem()).unwrap();
+    let mut txn = t.begin(&mut s, &how(&mem(), &mem())).unwrap();
     put(
         &mut txn,
         2,
@@ -307,7 +307,7 @@ fn a_tree_that_is_not_there_is_a_reads_xx001() {
         },
     )
     .unwrap();
-    assert_eq!(txn.commit(CommitMode::On), Ok(Some(2)));
+    assert_eq!(txn.commit_as(CommitMode::On), Ok(Some(2)));
 }
 
 #[test]
