@@ -198,7 +198,7 @@ impl StorageSnapshot {
     /// a fabricated datum.
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let total = self.cache_hits + self.cache_misses;
-        (total > 0).then(|| self.cache_hits as f64 / total as f64)
+        (total > 0).then_some(self.cache_hits as f64 / total as f64)
     }
 
     /// Field-wise difference `self - earlier`, saturating at zero.
